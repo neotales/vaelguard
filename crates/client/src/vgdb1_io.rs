@@ -1,7 +1,6 @@
 //! Whole-file `VGDB1` container I/O, magic-byte sniffing, sidecar file locking, optimistic
 //! `generation` CAS, slot/hint header synchronization, and `Vgdb1Persister` implementation.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,8 +8,8 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use vaelguard_core::{
-    Id, KeyBytes, KeyStatus, LocalFactorKind, StoreError, VaultLocalFactorHint,
-    VaultLocalUnlockSlot, validate_local_factor_hint_json, validate_uuid_v7,
+    Id, KeyBytes, KeyStatus, StoreError, VaultLocalUnlockSlot, validate_local_factor_hint_json,
+    validate_uuid_v7,
 };
 use vaelguard_seal::{
     DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, KeyKind, MAX_VGDB1_HEADER_BYTES,
@@ -362,16 +361,17 @@ pub fn read_vgdb1_bytes_locked(
     Ok((header, bytes))
 }
 
-/// Convert SQLite `vault_local_unlock_slot` and `vault_local_factor_hint` rows into canonical
-/// `VGDB1` header slots, verifying `db_id`, `1..=64` active slots, `<= 256 KiB` encoded header
-/// ceiling, and `FIPS_MODE` slot policies.
+/// Convert SQLite `vault_local_unlock_slot` rows (plus in-memory factor hints supplied by the
+/// persister, since Mark 2 hints live only in the `VGDB1` header) into canonical `VGDB1` header
+/// slots, verifying `db_id`, `1..=64` active slots, `<= 256 KiB` encoded header ceiling, and
+/// `FIPS_MODE` slot policies.
 ///
 /// # Errors
 /// Returns [`StoreError`] if `db_id`, slot count, header size, or slot/hint validation fails.
 #[allow(clippy::too_many_lines)]
 pub fn build_vgdb1_slots_from_rows(
     slots: &[VaultLocalUnlockSlot],
-    hints: &[VaultLocalFactorHint],
+    hints: &[(Id, Vgdb1FactorHint)],
     expected_db_id: Option<[u8; 16]>,
     fips_mode: bool,
     kdf_policy: Vgdb1KdfPolicy,
@@ -392,16 +392,11 @@ pub fn build_vgdb1_slots_from_rows(
 
     let mut active_rows: Vec<&VaultLocalUnlockSlot> = slots
         .iter()
-        .filter(|s| s.status == KeyStatus::Active)
+        .filter(|s| s.status == KeyStatus::Active && s.wrapped_local_mk.is_some())
         .collect();
     active_rows.sort_by_key(|s| (s.created_at, s.id));
     if active_rows.is_empty() || active_rows.len() > MAX_VGDB1_SLOTS {
         return Err(StoreError::Invalid);
-    }
-
-    let mut hints_by_slot: BTreeMap<Id, Vec<&VaultLocalFactorHint>> = BTreeMap::new();
-    for h in hints {
-        hints_by_slot.entry(h.slot_id).or_default().push(h);
     }
 
     let limits = if fips_mode || kdf_policy == Vgdb1KdfPolicy::Fips {
@@ -420,62 +415,49 @@ pub fn build_vgdb1_slots_from_rows(
                 vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
                 _ => StoreError::Invalid,
             })?;
-        let env_hdr =
-            VgEnvelope::parse_header(&row.wrapped_local_mk, KeyKind::SymmetricKey, &limits)
-                .map_err(|e| match e {
-                    vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
-                    _ => StoreError::Invalid,
-                })?;
+        let wrapped_mk = row.wrapped_local_mk.as_deref().ok_or(StoreError::Corrupt)?;
+        let env_hdr = VgEnvelope::parse_header(wrapped_mk, KeyKind::SymmetricKey, &limits)
+            .map_err(|e| match e {
+                vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+                _ => StoreError::Invalid,
+            })?;
         if env_hdr.header_ext.slot_id != Some(row.id)
             || env_hdr.header_ext.dek_epoch != Some(1)
-            || env_hdr.ciphertext_len != 34
+            || env_hdr.ciphertext_len != 32
         {
             return Err(StoreError::Corrupt);
         }
 
-        let mut slot_hints = Vec::new();
-        if let Some(mut raw_hints) = hints_by_slot.remove(&row.id) {
-            raw_hints.sort_by_key(|h| h.factor_idx);
-            let mut prev_idx: Option<u8> = None;
-            for h in raw_hints {
-                let idx_usize = usize::from(h.factor_idx);
-                let Some(desc) = manifest.descriptors.get(idx_usize) else {
-                    return Err(StoreError::Invalid);
-                };
-                if desc.kind() != h.factor_kind
-                    || !matches!(
-                        h.factor_kind,
-                        LocalFactorKind::Fido2HmacSecret
-                            | LocalFactorKind::OsKeyring
-                            | LocalFactorKind::YubiKeyChallenge
-                    )
-                {
-                    return Err(StoreError::Invalid);
-                }
-                if prev_idx.is_some_and(|p| h.factor_idx <= p) {
-                    return Err(StoreError::Invalid);
-                }
-                prev_idx = Some(h.factor_idx);
-                validate_local_factor_hint_json(h.factor_kind, &h.hint_json)
-                    .map_err(|_| StoreError::Invalid)?;
-                let hint_wire = 4usize
-                    .checked_add(h.hint_json.len())
-                    .ok_or(StoreError::Invalid)?;
-                total_header_bytes = total_header_bytes
-                    .checked_add(hint_wire)
-                    .ok_or(StoreError::Invalid)?;
-                slot_hints.push(Vgdb1FactorHint {
-                    factor_idx: h.factor_idx,
-                    factor_kind: h.factor_kind,
-                    hint_json: h.hint_json.clone(),
-                });
+        let mut slot_hints: Vec<Vgdb1FactorHint> = hints
+            .iter()
+            .filter(|(slot_id, _)| *slot_id == row.id)
+            .map(|(_, h)| h.clone())
+            .collect();
+        slot_hints.sort_by_key(|h| h.factor_idx);
+        let mut prev_idx: Option<u8> = None;
+        for h in &slot_hints {
+            let idx_usize = usize::from(h.factor_idx);
+            let Some(desc) = manifest.descriptors.get(idx_usize) else {
+                return Err(StoreError::Invalid);
+            };
+            if desc.kind() != h.factor_kind {
+                return Err(StoreError::Invalid);
             }
+            if prev_idx.is_some_and(|p| h.factor_idx <= p) {
+                return Err(StoreError::Invalid);
+            }
+            prev_idx = Some(h.factor_idx);
+            validate_local_factor_hint_json(h.factor_kind, &h.hint_json)
+                .map_err(|_| StoreError::Invalid)?;
+            total_header_bytes = total_header_bytes
+                .checked_add(4 + h.hint_json.len())
+                .ok_or(StoreError::Invalid)?;
         }
 
         let slot_fixed_wire = 28usize
             .checked_add(row.slot_label.len())
             .and_then(|n| n.checked_add(row.factor_manifest.len()))
-            .and_then(|n| n.checked_add(row.wrapped_local_mk.len()))
+            .and_then(|n| n.checked_add(wrapped_mk.len()))
             .ok_or(StoreError::Invalid)?;
         total_header_bytes = total_header_bytes
             .checked_add(slot_fixed_wire)
@@ -490,7 +472,7 @@ pub fn build_vgdb1_slots_from_rows(
             status: VGDB1_SLOT_STATUS_ACTIVE,
             slot_label: row.slot_label.clone(),
             factor_manifest: row.factor_manifest.clone(),
-            wrapped_local_mk: row.wrapped_local_mk.clone(),
+            wrapped_local_mk: wrapped_mk.to_vec(),
             factor_hints: slot_hints,
         });
     }
@@ -501,6 +483,8 @@ pub fn build_vgdb1_slots_from_rows(
 struct PersisterMutableState {
     local_mk: Option<KeyBytes>,
     loaded_generation: u64,
+    /// Mark 2 factor hints (header-only; never persisted in SQLite tables).
+    hints: Vec<(Id, Vgdb1FactorHint)>,
 }
 
 /// Atomic whole-file `VGDB1` persister implementing [`Vgdb1Persister`] with sidecar locking and
@@ -561,6 +545,7 @@ impl Vgdb1DiskPersister {
             state: Mutex::new(PersisterMutableState {
                 local_mk: Some(local_mk),
                 loaded_generation,
+                hints: Vec::new(),
             }),
         })
     }
@@ -598,6 +583,48 @@ impl Vgdb1DiskPersister {
             .loaded_generation
     }
 
+    /// Seed header factor hints from an existing container header (unlock path).
+    pub fn seed_hints_from_header(&self, header: &Vgdb1Header) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.hints.clear();
+        for slot in &header.unlock_slots {
+            for hint in &slot.factor_hints {
+                guard.hints.push((slot.slot_id, hint.clone()));
+            }
+        }
+    }
+
+    /// Insert or replace one header factor hint (Mark 2 hints live only in the `VGDB1` header).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::InvalidInput`] if the hint JSON is invalid for its kind.
+    pub fn upsert_hint(&self, slot_id: Id, hint: Vgdb1FactorHint) -> Result<(), ClientError> {
+        validate_local_factor_hint_json(hint.factor_kind, &hint.hint_json)
+            .map_err(|_| ClientError::InvalidInput("invalid factor hint"))?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .hints
+            .retain(|(s, h)| !(*s == slot_id && h.factor_idx == hint.factor_idx));
+        guard.hints.push((slot_id, hint));
+        Ok(())
+    }
+
+    /// Snapshot current header factor hints.
+    #[must_use]
+    pub fn hints(&self) -> Vec<(Id, Vgdb1FactorHint)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hints
+            .clone()
+    }
+
     /// Wipe `local_mk` inside this persister (called on `LocalVaultClient::lock()`).
     pub fn wipe_mk(&self) {
         let mut guard = self
@@ -610,14 +637,11 @@ impl Vgdb1DiskPersister {
 
 #[async_trait]
 impl Vgdb1Persister for Vgdb1DiskPersister {
-    fn validate_pre_commit(
-        &self,
-        slots: &[VaultLocalUnlockSlot],
-        hints: &[VaultLocalFactorHint],
-    ) -> Result<(), StoreError> {
+    fn validate_pre_commit(&self, slots: &[VaultLocalUnlockSlot]) -> Result<(), StoreError> {
+        let hints = self.hints();
         let _ = build_vgdb1_slots_from_rows(
             slots,
-            hints,
+            &hints,
             Some(self.db_id),
             self.fips_mode(),
             self.kdf_policy,
@@ -639,12 +663,16 @@ impl Vgdb1Persister for Vgdb1DiskPersister {
         let cipher_suite = self.cipher_suite;
         let kdf_policy = self.kdf_policy;
         let chunk_size = self.chunk_size;
-        let (mk, expected_gen) = {
+        let (mk, expected_gen, hints) = {
             let guard = self.state.lock().map_err(|_| StoreError::Store)?;
             let Some(ref mk) = guard.local_mk else {
                 return Err(StoreError::Denied);
             };
-            (KeyBytes::new(*mk.expose()), guard.loaded_generation)
+            (
+                KeyBytes::new(*mk.expose()),
+                guard.loaded_generation,
+                guard.hints.clone(),
+            )
         };
 
         let next_gen = tokio::task::spawn_blocking(move || {
@@ -658,6 +686,7 @@ impl Vgdb1Persister for Vgdb1DiskPersister {
                 chunk_size,
                 &mk,
                 expected_gen,
+                &hints,
                 &snapshot,
             )
         })
@@ -681,6 +710,7 @@ fn persist_snapshot_blocking(
     chunk_size: u32,
     mk: &KeyBytes,
     expected_gen: u64,
+    hints: &[(Id, Vgdb1FactorHint)],
     snapshot: &RamSnapshot,
 ) -> Result<u64, StoreError> {
     ensure_vgdb_parent_dir(path).map_err(|_| StoreError::Invalid)?;
@@ -708,13 +738,8 @@ fn persist_snapshot_blocking(
 
     let next_gen = expected_gen.checked_add(1).ok_or(StoreError::Corrupt)?;
     let fips_mode = (flags & VGDB1_FLAG_FIPS_MODE) != 0;
-    let (_, unlock_slots) = build_vgdb1_slots_from_rows(
-        &snapshot.slots,
-        &snapshot.hints,
-        Some(db_id),
-        fips_mode,
-        kdf_policy,
-    )?;
+    let (_, unlock_slots) =
+        build_vgdb1_slots_from_rows(&snapshot.slots, hints, Some(db_id), fips_mode, kdf_policy)?;
 
     let params = Vgdb1SealParams {
         flags,

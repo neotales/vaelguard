@@ -17,12 +17,12 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use vaelguard_core::{
-    Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreKind, VaultLocalFactorHint,
-    VaultStore, validate_local_factor_hint_json,
+    Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreFormat, VaultStore,
+    validate_local_factor_hint_json,
 };
 use vaelguard_seal::{
-    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1Header,
-    Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
+    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1FactorHint,
+    Vgdb1Header, Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
 };
 use vaelguard_store::sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
 use zeroize::Zeroizing;
@@ -1191,7 +1191,7 @@ async fn list_unlock_slot_hints_plain(
     let file_store = open_with_options(
         path_ref,
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
+            store_format: StoreFormat::LocalSqlite,
             litestream_managed,
             ..OpenOptions::default()
         },
@@ -1199,7 +1199,7 @@ async fn list_unlock_slot_hints_plain(
     .await?;
     let store = SqliteVaultStore::with_options(
         VaultSqlitePool::File(file_store.provider().clone()),
-        StoreKind::LocalSingleUser,
+        StoreFormat::LocalSqlite,
         path_ref != Path::new(":memory:"),
         litestream_managed,
     );
@@ -1297,8 +1297,9 @@ fn build_factor_hint_info(
     Ok(info)
 }
 
+#[allow(clippy::unused_async)]
 async fn list_unlock_slot_hints_from_store(
-    store: &SqliteVaultStore<VaultSqlitePool>,
+    _store: &SqliteVaultStore<VaultSqlitePool>,
     slots: &[vaelguard_core::VaultLocalUnlockSlot],
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let root_slot = slots
@@ -1314,7 +1315,9 @@ async fn list_unlock_slot_hints_from_store(
             continue;
         }
         let manifest = FactorManifest::decode(&slot.factor_manifest, &limits)?;
-        let hints = store.list_local_factor_hints(slot.id).await?;
+        // Mark 2: factor hints live only in `VGDB1` headers, never in SQLite tables,
+        // so a plaintext store carries no persisted hint JSON.
+        let hints: Vec<Vgdb1FactorHint> = Vec::new();
         let mut factors = Vec::with_capacity(manifest.descriptors.len());
 
         for (idx, desc) in manifest.descriptors.iter().enumerate() {
@@ -1583,7 +1586,7 @@ async fn unlock_plain_with_providers(
     let file_store = open_with_options(
         path_ref,
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
+            store_format: StoreFormat::LocalSqlite,
             litestream_managed,
             ..OpenOptions::default()
         },
@@ -1592,7 +1595,7 @@ async fn unlock_plain_with_providers(
     let is_disk = path_ref != Path::new(":memory:");
     let store = SqliteVaultStore::with_options(
         VaultSqlitePool::File(file_store.provider().clone()),
-        StoreKind::LocalSingleUser,
+        StoreFormat::LocalSqlite,
         is_disk,
         litestream_managed,
     );
@@ -1601,11 +1604,13 @@ async fn unlock_plain_with_providers(
     let candidates: Vec<SlotCandidate<'_>> = slots
         .iter()
         .filter(|s| s.status == KeyStatus::Active)
-        .map(|s| SlotCandidate {
-            slot_id: s.id,
-            mk_epoch: 1,
-            factor_manifest: &s.factor_manifest,
-            wrapped_local_mk: &s.wrapped_local_mk,
+        .filter_map(|s| {
+            s.wrapped_local_mk.as_deref().map(|wrapped| SlotCandidate {
+                slot_id: s.id,
+                mk_epoch: 1,
+                factor_manifest: &s.factor_manifest,
+                wrapped_local_mk: wrapped,
+            })
         })
         .collect();
 
@@ -1625,13 +1630,19 @@ async fn unlock_plain_with_providers(
         .ok_or(ClientError::NotFound)?
         .db_id;
 
+    let (scope_id, vault_id) = LocalVaultClient::scope_and_vault_of(&store).await?;
     Ok(LocalVaultClient::from_parts(
         store,
+        scope_id,
+        vault_id,
         db_id,
         matched_slot_id,
-        Id::from_bytes(db_id),
         mk,
-        is_disk.then(|| path_ref.to_path_buf()),
+        false,
+        crate::local::VgdbContainerMode::PlainSqlite,
+        None,
+        path_ref.to_path_buf(),
+        None,
     ))
 }
 
@@ -1850,10 +1861,16 @@ async fn resolve_matching_slot_mk(
     Err(ClientError::AuthFailed)
 }
 
-/// Persist a non-secret discovery hint (`vault_local_factor_hint`) for an enrolled slot factor.
+/// Persist a non-secret discovery hint for an enrolled slot factor.
+///
+/// Mark 2 factor hints live only inside the `VGDB1` container header, so this
+/// registers the hint with the container persister (it is written on the next
+/// persisted snapshot). Plain-SQLite containers have no header to carry hints
+/// and fail closed with [`ClientError::Unsupported`].
 ///
 /// # Errors
-/// Returns [`ClientError`] if hint validation or DB write fails.
+/// Returns [`ClientError`] if hint validation fails or the container cannot
+/// carry header hints.
 pub async fn upsert_slot_factor_hint(
     client: &LocalVaultClient,
     slot_id: Id,
@@ -1861,13 +1878,17 @@ pub async fn upsert_slot_factor_hint(
     factor_kind: LocalFactorKind,
     hint_json: &str,
 ) -> Result<(), ClientError> {
-    let hint = VaultLocalFactorHint {
+    validate_local_factor_hint_json(factor_kind, hint_json)
+        .map_err(|_| ClientError::InvalidInput("invalid factor hint"))?;
+    let persister = client.vgdb1_persister().ok_or(ClientError::Unsupported(
+        "factor hints require a VGDB1 container (Mark 2 header-only hints)",
+    ))?;
+    persister.upsert_hint(
         slot_id,
-        factor_idx,
-        factor_kind,
-        hint_json: hint_json.to_owned(),
-    };
-    hint.validate()?;
-    client.store().upsert_local_factor_hint(&hint).await?;
-    Ok(())
+        Vgdb1FactorHint {
+            factor_idx,
+            factor_kind,
+            hint_json: hint_json.to_owned(),
+        },
+    )
 }

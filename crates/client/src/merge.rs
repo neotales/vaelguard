@@ -1,77 +1,89 @@
-//! Non-destructive `.vgdb` and `VGA1` archive merge engine.
+//! Non-destructive `.vgdb` and `VGA2` archive merge engine (Mark 2 singleton vaults).
 //!
 //! Enforces:
-//! - Monotonic key revocation (`revoked_at IS NOT NULL` wins under EVERY strategy)
-//! - Monotonic HOTP counter (`max(local, incoming)`)
-//! - Segmented folder path matching (supports `/` inside folder names)
+//! - Monotonic standalone-key revocation (`revoked_at` wins under EVERY strategy)
+//! - Monotonic HOTP counter (`max(local, incoming)` on `hotp` fields)
+//! - Group matching by `full_prefix`, secret matching by [`SecretKey`],
+//!   cert/key matching by `name`, template matching by `(secret_type, revision)`
 //! - Re-validation of icons via `validate_and_normalize_icon`
-//! - Re-sealing of entries and attachments under destination vault DEK with fresh nonces
-//! - UTF-8-safe conflict path truncation (`<= 1024` bytes)
-//! - Clean `"vault.merge"` audit entry in destination DB (never copies foreign `vault_audit` rows)
+//! - Re-sealing of secrets, attachments, certs, and keys under the destination
+//!   DEK with fresh seal ids (via the destination [`LocalVaultClient`])
+//! - UTF-8-safe conflict key truncation (`<= 1024` bytes)
+//! - Clean `"vault.merge"` audit entry in the destination DB (never copies
+//!   foreign `vault_audit` rows)
+//!
+//! [`SecretKey`]: vaelguard_core::SecretKey
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use vaelguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
+use vaelguard_core::api::{
+    Base64Bytes, CreateCertDto, CreateGroupDto, CreateSecretDto, SecretFieldDto,
+    SecretFieldUpdateDto, SecretTagDto, UpdateCertDto, UpdateSecretDto, WireSecretBytes,
+    WireSecretText,
+};
 use vaelguard_core::{
-    Id, KeyBytes, MAX_FOLDER_DEPTH, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, SecretText,
-    StoreError, Timestamp, VaultIconKind, VaultPath, VaultSecret, VaultSecretKind, VaultSlug,
-    VaultStore, floor_micros, format_rfc3339_micros, is_builtin_icon,
+    FieldTypeHint, Id, KeyBody, KeyBodyFormat, KeyVisibility, MAX_SECRET_KEY_BYTES, PatchField,
+    SecretBytes, SecretKey, SecretText, StoreError, Timestamp, VaultCertMeta, VaultGroup, VaultKey,
+    VaultKeyMeta, VaultSecret, VaultStore, Vgpm2Codec, Vgpm2Payload, floor_micros,
+    format_rfc3339_micros, is_builtin_icon, validate_and_normalize_icon,
 };
 
 use crate::archive::{
-    Vga1Archive, Vga1FolderRecord, Vga1SecretRecord, build_vga1_archive_from_vault,
+    Vga2Archive, Vga2CertRecord, Vga2FieldRecord, Vga2KeyRecord, Vga2SecretRecord, Vga2Tag,
+    build_vga2_archive_from_vault,
 };
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
 use crate::sync::SyncConflict;
 
-type AttCache<'a> = HashMap<Id, Vec<(Cow<'a, str>, [u8; 32], u64)>>;
-
-/// Conflict resolution strategy for [`merge_vgdb`] and [`merge_vga1_archive`].
+/// Conflict resolution strategy for [`merge_vgdb`] and [`merge_vga2_archive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MergeStrategy {
-    /// Keep local at `<path>` and save diverging incoming entry at `<path>-conflict-<ts>`.
+    /// Keep destination at its key and save the diverging incoming entry at `<key>-conflict-<ts>`.
     #[default]
     KeepBoth,
-    /// Keep the entry with the newer `updated_at` timestamp at `<path>` and save older as conflict copy.
+    /// Keep the entry with the newer `updated_at` at its key and save the older as a conflict copy.
     PreferNewer,
-    /// Keep local at `<path>` and save diverging incoming entry at `<path>-conflict-<ts>`.
+    /// Keep destination at its key and save the diverging incoming entry at `<key>-conflict-<ts>`.
     PreferLocal,
-    /// Overwrite `<path>` with incoming (preserving local as conflict copy + version history).
+    /// Overwrite with incoming (preserving destination as a conflict copy + version history).
     PreferIncoming,
 }
 
-/// Summary report returned by [`merge_vgdb`] and [`merge_vga1_archive`].
+/// Summary report returned by [`merge_vgdb`] and [`merge_vga2_archive`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MergeReport {
-    /// Number of newly created items in destination vault.
+    /// Number of newly created secrets in the destination vault.
     pub created: usize,
-    /// Number of existing items overwritten/updated in destination vault.
+    /// Number of existing secrets overwritten/updated in the destination vault.
     pub updated: usize,
-    /// Number of identical items deduplicated/skipped.
+    /// Number of identical entries deduplicated/skipped.
     pub skipped: usize,
-    /// Diverging items preserved as `<path>-conflict-<ts>` copies.
+    /// Diverging secrets preserved as `<key>-conflict-<ts>` copies.
     pub conflicts: Vec<SyncConflict>,
-    /// Number of folders created in destination vault.
-    pub folders_created: usize,
-    /// Number of custom icons imported into destination vault.
+    /// Number of groups created in the destination vault.
+    pub groups_created: usize,
+    /// Number of custom icons imported into the destination vault.
     pub icons_imported: usize,
-    /// Number of attachments re-sealed and imported into destination vault.
+    /// Number of attachments re-sealed and imported into the destination vault.
     pub attachments_imported: usize,
-    /// Number of item links imported into destination vault.
-    pub links_imported: usize,
+    /// Number of standalone certs created/updated in the destination vault.
+    pub certs_imported: usize,
+    /// Number of standalone keys created/updated in the destination vault.
+    pub keys_imported: usize,
+    /// Number of secret templates published into the destination vault.
+    pub templates_imported: usize,
 }
 
-/// UTF-8-safe conflict path builder guaranteed to fit within `1024` bytes and pass [`VaultPath::parse`].
+/// UTF-8-safe conflict key builder guaranteed to fit within `1024` bytes and pass [`SecretKey::parse`].
 ///
 /// # Errors
-/// Returns [`ClientError::Conflict`] if 100 collision suffixes all collide with existing paths.
-pub fn build_conflict_path<S: std::hash::BuildHasher>(
-    base_path: &str,
+/// Returns [`ClientError::Conflict`] if 100 collision suffixes all collide with existing keys.
+pub fn build_conflict_key<S: std::hash::BuildHasher>(
+    base_key: &str,
     ts_secs: i64,
-    existing_paths: &HashSet<String, S>,
+    existing_keys: &HashSet<String, S>,
 ) -> Result<String, ClientError> {
     for suffix_idx in 0..=100usize {
         let suffix = if suffix_idx == 0 {
@@ -79,12 +91,12 @@ pub fn build_conflict_path<S: std::hash::BuildHasher>(
         } else {
             format!("-conflict-{ts_secs}-{suffix_idx}")
         };
-        let max_base = MAX_VAULT_PATH_BYTES.saturating_sub(suffix.len());
-        let mut end = base_path.len().min(max_base);
-        while end > 0 && !base_path.is_char_boundary(end) {
+        let max_base = MAX_SECRET_KEY_BYTES.saturating_sub(suffix.len());
+        let mut end = base_key.len().min(max_base);
+        while end > 0 && !base_key.is_char_boundary(end) {
             end -= 1;
         }
-        let mut prefix = base_path[..end].trim_end_matches('/');
+        let mut prefix = base_key[..end].trim_end_matches('/');
         if prefix.is_empty() {
             prefix = "item";
         }
@@ -98,30 +110,40 @@ pub fn build_conflict_path<S: std::hash::BuildHasher>(
             }
         }
         let candidate = format!("{prefix}{suffix}");
-        if !existing_paths.contains(&candidate) && VaultPath::parse(&candidate).is_ok() {
+        if !existing_keys.contains(&candidate) && SecretKey::parse(&candidate).is_ok() {
             return Ok(candidate);
         }
     }
     Err(ClientError::Conflict)
 }
 
-/// Merge `vault_slug` from unlocked source `src` `.vgdb` into unlocked destination `dst` `.vgdb`.
+/// Alias for [`build_conflict_key`] (Mark 1 name retained for callers).
+///
+/// # Errors
+/// Returns [`ClientError::Conflict`] if all collision suffixes collide.
+pub fn build_conflict_path<S: std::hash::BuildHasher>(
+    base_key: &str,
+    ts_secs: i64,
+    existing_keys: &HashSet<String, S>,
+) -> Result<String, ClientError> {
+    build_conflict_key(base_key, ts_secs, existing_keys)
+}
+
+/// Merge the singleton vault of unlocked source `src` into unlocked destination `dst`.
 ///
 /// Never copies foreign `vault_audit` rows; appends a single `"vault.merge"` audit entry in `dst`.
 ///
 /// # Errors
-/// Returns [`ClientError`] on lock, missing source vault, decryption, or DB failure.
+/// Returns [`ClientError`] on lock, decryption, or DB failure.
 pub async fn merge_vgdb(
     dst: &LocalVaultClient,
     src: &LocalVaultClient,
-    vault_slug: &str,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
-    merge_vgdb_with_options(dst, src, vault_slug, strategy, false).await
+    merge_vgdb_with_options(dst, src, strategy, false).await
 }
 
-/// Merge `vault_slug` from unlocked source `src` `.vgdb` into unlocked destination `dst` `.vgdb`
-/// with optional strict `require_fips` policy enforcement.
+/// Merge the singleton vault of `src` into `dst` with optional strict `require_fips` enforcement.
 ///
 /// # Errors
 /// Returns [`ClientError::FipsDisallowed`] when `dst` is FIPS and `src` is non-FIPS (or
@@ -129,7 +151,6 @@ pub async fn merge_vgdb(
 pub async fn merge_vgdb_with_options(
     dst: &LocalVaultClient,
     src: &LocalVaultClient,
-    vault_slug: &str,
     strategy: MergeStrategy,
     require_fips: bool,
 ) -> Result<MergeReport, ClientError> {
@@ -145,472 +166,222 @@ pub async fn merge_vgdb_with_options(
             "cannot merge non-FIPS vault into a FIPS vault",
         ));
     }
-    let src_vault = src.get_vault_by_slug(vault_slug).await?;
-    let archive = build_vga1_archive_from_vault(src, src_vault.id).await?;
-    merge_vga1_archive_inner(dst, &archive, vault_slug, strategy).await
+    let archive = build_vga2_archive_from_vault(src).await?;
+    merge_vga2_archive_inner(dst, &archive, strategy).await
 }
 
-/// Merge a decoded [`Vga1Archive`] into `vault_slug` inside `dst`.
-///
-/// Creates the destination vault if `vault_slug` does not yet exist in `dst`.
+/// Merge a decoded [`Vga2Archive`] into the singleton vault of `dst`.
 ///
 /// # Errors
-/// Returns [`ClientError`] on lock, `FIPS_MODE` refusal, invalid data, or DB failure.
-pub async fn merge_vga1_archive(
+/// Returns [`ClientError`] on lock, FIPS-mode refusal, invalid data, or DB failure.
+pub async fn merge_vga2_archive(
     dst: &LocalVaultClient,
-    archive: &Vga1Archive,
-    vault_slug: &str,
+    archive: &Vga2Archive,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
     if dst.is_fips_mode() {
         return Err(ClientError::FipsDisallowed(
-            "VGA1 archive merge is disallowed in FIPS mode",
+            "VGA2 archive merge is disallowed in FIPS mode",
         ));
     }
-    merge_vga1_archive_inner(dst, archive, vault_slug, strategy).await
+    merge_vga2_archive_inner(dst, archive, strategy).await
 }
 
 #[allow(clippy::too_many_lines)]
-async fn merge_vga1_archive_inner(
+async fn merge_vga2_archive_inner(
     dst: &LocalVaultClient,
-    archive: &Vga1Archive,
-    vault_slug: &str,
+    archive: &Vga2Archive,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
     let _ = dst.require_mk()?;
     let batch = dst.begin_batch()?;
     let mut report = MergeReport::default();
-
-    let dst_vault = match dst.get_vault_by_slug(vault_slug).await {
-        Ok(v) => v,
-        Err(ClientError::Store(StoreError::NotFound)) => {
-            dst.create_vault(
-                vault_slug,
-                &archive.vault.name,
-                archive.vault.description.as_deref(),
-                archive.vault.kind,
-            )
-            .await?
-        }
-        Err(e) => return Err(e),
-    };
-
-    // 1. Icons (re-validate custom PNG bytes and deduplicate by SHA-256).
-    let icon_map = merge_icons(dst, dst_vault.id, archive, &mut report).await?;
-
-    // 2. Folders (segmented path matching, topological parent-first order).
-    let folder_map = merge_folders(dst, dst_vault.id, archive, &icon_map, &mut report).await?;
-
-    // 3. Secrets (dedup, conflict resolution, monotonic key revocation, monotonic HOTP counter).
-    let mut item_id_map: HashMap<Id, Id> = HashMap::new();
-    let dst_items = dst
-        .store()
-        .list_secrets(dst.tenant_id(), dst_vault.id, false)
-        .await?;
-    let mut by_kind_path: HashMap<(VaultSecretKind, String), VaultSecret> = HashMap::new();
-    let mut existing_paths: HashSet<String> = HashSet::new();
-    for it in dst_items {
-        existing_paths.insert(it.path.as_str().to_owned());
-        by_kind_path.insert((it.secret_kind, it.path.as_str().to_owned()), it);
-    }
-
+    let vault_id = dst.vault_id();
     let now = floor_micros(Timestamp::now_utc())?;
     let ts_secs = now.unix_timestamp();
 
-    for src_item in &archive.items {
-        let mapped_folder_id = src_item
-            .folder_id
-            .and_then(|fid| folder_map.get(&fid).copied());
-        let mapped_icon_id = map_icon_ref(src_item.icon_id.as_deref(), &icon_map);
-        let src_payload = PayloadCodec::decode_for_secret_kind(
-            src_item.payload_bytes.expose(),
-            src_item.secret_kind,
-        )?;
-        dst.validate_payload_for_fips(&src_payload)?;
-        let src_revoked = src_item
-            .key_meta
-            .as_ref()
-            .and_then(|km| km.revoked_at)
-            .is_some();
+    // 1. Icons (re-validate custom PNG bytes and deduplicate by SHA-256).
+    let icon_map = merge_icons(dst, archive, &mut report).await?;
 
-        let key = (src_item.secret_kind, src_item.path.as_str().to_owned());
-        let Some(dst_item) = by_kind_path.get(&key).cloned() else {
-            let created = create_merged_secret(
+    // 2. Templates (immutable revisions; publish only when absent, skip divergences).
+    merge_templates(dst, archive, &mut report).await?;
+
+    // 3. Groups (matched by full_prefix; ancestors materialized on demand).
+    // Secret addressing below is by full key, so the returned id map is not
+    // needed beyond guaranteeing the group tree exists in the destination.
+    let _group_map = merge_groups(dst, archive, &icon_map, &mut report).await?;
+
+    // Certification/key interdependency: keys first so certs can map `key_id`.
+    let key_map = merge_keys(dst, archive, strategy, ts_secs, &mut report).await?;
+
+    // 4. Certs (matched by name).
+    merge_certs(dst, archive, strategy, ts_secs, &key_map, &mut report).await?;
+
+    // 5. Secrets (matched by SecretKey; monotonic HOTP; conflict copies).
+    let mut secret_id_map: HashMap<Id, Id> = HashMap::new();
+    let prefixes = dst.group_prefix_map().await?;
+    let dst_secrets = dst.list_secrets(true).await?;
+    let mut by_key: HashMap<String, VaultSecret> = HashMap::new();
+    let mut existing_keys: HashSet<String> = HashSet::new();
+    for secret in dst_secrets {
+        if let Some(key) = LocalVaultClient::secret_key_for(&secret, &prefixes) {
+            existing_keys.insert(key.as_str().to_owned());
+            by_key.insert(key.as_str().to_owned(), secret);
+        }
+    }
+
+    for src in &archive.secrets {
+        let src_key_str = src.key.as_str().to_owned();
+        let mapped_icon = map_icon_ref(src.icon_id.as_deref(), &icon_map).map(str::to_owned);
+        let mut src_fields = src.fields.clone();
+
+        let Some(dst_secret) = by_key.get(&src_key_str).cloned() else {
+            let self_hotp = hotp_max_from_record(&src_fields);
+            apply_hotp_to_record_fields(&mut src_fields, self_hotp);
+            let created = create_secret_from_record(
                 dst,
-                dst_vault.id,
-                mapped_folder_id,
-                src_item.path.as_str(),
-                mapped_icon_id,
-                src_item,
-                src_payload,
+                src,
+                &src_key_str,
+                mapped_icon.as_deref(),
+                &src_fields,
             )
             .await?;
-            existing_paths.insert(created.path.as_str().to_owned());
-            by_kind_path.insert(key, created.clone());
-            item_id_map.insert(src_item.id, created.id);
+            existing_keys.insert(src_key_str.clone());
+            by_key.insert(src_key_str, created.clone());
+            secret_id_map.insert(src.id, created.id);
             report.created += 1;
             continue;
         };
 
-        // Destination secret exists at (secret_kind, path).
-        let dst_dek = dst
-            .unwrap_vault_dek(dst_vault.id, dst_item.dek_epoch)
-            .await?;
-        let dst_summary = LocalVaultClient::secret_to_summary_with_limits(
-            &dst_item,
-            &dst_dek,
-            &dst.open_limits(),
-        )?;
-        let dst_tags = dst.list_secret_tags(dst_vault.id, dst_item.id).await?;
+        // Destination secret exists at this key: compare content fingerprints
+        // (with HOTP counters already advanced to the monotonic maximum).
+        let dst_fields = dst_field_dtos(dst, dst_secret.id).await?;
+        let max_hotp = [
+            hotp_max_from_dtos(&dst_fields),
+            hotp_max_from_record(&src_fields),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        apply_hotp_to_record_fields(&mut src_fields, max_hotp);
+        let mut dst_fields_adj: Vec<SecretFieldDto> =
+            dst_fields.iter().map(clone_field_dto).collect();
+        apply_hotp_to_dtos(&mut dst_fields_adj, max_hotp);
 
-        let (dst_key_meta, dst_revoked) = if dst_item.secret_kind == VaultSecretKind::Key {
-            match dst
-                .store()
-                .read_key_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
-                .await
-            {
-                Ok(km) => {
-                    let rev = km.revoked_at.is_some();
-                    (Some(km), rev)
-                }
-                Err(StoreError::NotFound) => (None, false),
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            (None, false)
-        };
-
-        // Monotonic key revocation: incoming revocation ALWAYS applies to destination.
-        if src_revoked && !dst_revoked {
-            let km_ver = dst_key_meta.as_ref().map_or(1, |km| km.row_version);
-            let _ = dst
-                .revoke_key_secret(dst_vault.id, dst_item.id, km_ver)
-                .await?;
-        }
-        let effectively_revoked = dst_revoked || src_revoked;
-
-        let dst_payload_opt = match dst
-            .reveal_secret_payload_raw(dst_vault.id, dst_item.id, None, false)
-            .await
-        {
-            Ok(p) => Some(p),
-            Err(ClientError::KeyRevoked) => None,
-            Err(e) => return Err(e),
-        };
-
-        // Monotonic HOTP counter across both versions.
-        let src_hotp_counter = extract_hotp_counter(&src_payload);
-        let dst_hotp_counter = dst_payload_opt.as_ref().and_then(extract_hotp_counter);
-        let max_hotp = match (dst_hotp_counter, src_hotp_counter) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-
-        let same_payload = match &dst_payload_opt {
-            Some(dp) => {
-                let dst_bytes = PayloadCodec::encode(dp)?;
-                Sha256::digest(dst_bytes.expose())
-                    == Sha256::digest(src_item.payload_bytes.expose())
-            }
-            None => effectively_revoked && dst_item.secret_kind == VaultSecretKind::Key,
-        };
-
-        let dst_cert_meta = if dst_item.secret_kind == VaultSecretKind::Certificate {
-            match dst
-                .store()
-                .read_cert_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
-                .await
-            {
-                Ok(cm) => Some(cm),
-                Err(StoreError::NotFound) => None,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
+        // Trashed destination rows cannot be revealed; they never compare
+        // equal and are handled by the restore-then-update path below.
+        let dst_fp = if dst_secret.deleted_at.is_some() {
             None
+        } else {
+            Some(dst_secret_fingerprint(dst, &dst_secret, &dst_fields_adj).await?)
         };
-
-        let same_meta = secrets_metadata_equal(
-            &dst_item,
-            &dst_summary,
-            &dst_tags,
-            dst_key_meta.as_ref(),
-            dst_cert_meta.as_ref(),
-            src_item,
-            mapped_folder_id,
-            mapped_icon_id,
-        );
-
-        if same_payload && same_meta {
-            item_id_map.insert(src_item.id, dst_item.id);
-            if src_revoked && !dst_revoked {
-                report.updated += 1;
-            } else {
-                report.skipped += 1;
-            }
-            continue;
-        }
-
-        // If destination key is already revoked, NEVER overwrite/unrevoke it; record conflict or skip.
-        if effectively_revoked && dst_item.secret_kind == VaultSecretKind::Key {
-            if src_revoked && !dst_revoked {
-                report.updated += 1;
-            } else {
-                report.skipped += 1;
-            }
-            item_id_map.insert(src_item.id, dst_item.id);
+        let src_fp = src_secret_fingerprint(src, mapped_icon.as_deref(), &src_fields);
+        if dst_fp == Some(src_fp) {
+            secret_id_map.insert(src.id, dst_secret.id);
+            report.skipped += 1;
             continue;
         }
 
         let choose_incoming = match strategy {
             MergeStrategy::KeepBoth | MergeStrategy::PreferLocal => false,
             MergeStrategy::PreferIncoming => true,
-            MergeStrategy::PreferNewer => src_item.updated_at > dst_item.updated_at,
+            MergeStrategy::PreferNewer => src.updated_at > dst_secret.updated_at,
         };
 
         if choose_incoming {
-            // Preserve displaced local version as a conflict snapshot.
-            if let Some(dp) = dst_payload_opt {
-                let conflict_path =
-                    build_conflict_path(dst_item.path.as_str(), ts_secs, &existing_paths)?;
-                let mut dst_key_in = dst_key_meta.as_ref().map(|km| KeyMetaInputDto {
-                    key_usage: km.key_usage,
-                    key_kind: km.key_kind,
-                    visibility: km.visibility,
-                    algorithm: km.algorithm.clone(),
-                    fingerprint: km.fingerprint.clone(),
-                    public_blob: km.public_blob.clone().map(Base64Bytes),
-                    comment: km.comment.clone(),
-                });
-                let mut dst_cert_in = None;
-                if dst_item.secret_kind == VaultSecretKind::Certificate
-                    && let Ok(cm) = dst
-                        .store()
-                        .read_cert_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
-                        .await
-                {
-                    dst_cert_in = Some(CertMetaInputDto {
-                        encoding: Some(cm.encoding),
-                        fingerprint: Some(cm.fingerprint),
-                        subject: cm.subject,
-                        issuer: cm.issuer,
-                        serial: cm.serial,
-                        not_before: format_rfc3339_micros(cm.not_before)?,
-                        not_after: format_rfc3339_micros(cm.not_after)?,
-                    });
-                }
-                let _ = dst_key_in.as_mut();
-                let snap_payload = apply_hotp_counter(dp, max_hotp);
-                let snap = dst
-                    .create_secret_payload(
-                        dst_vault.id,
-                        dst_item.folder_id,
-                        &conflict_path,
-                        dst_summary.title.as_deref(),
-                        dst_summary.tags.clone(),
-                        dst_summary.summary.as_deref(),
-                        dst_item.icon_id.as_deref(),
-                        dst_item.disabled,
-                        dst_item.expires_at,
-                        snap_payload,
-                        dst_key_in.as_ref(),
-                        dst_cert_in.as_ref(),
-                    )
-                    .await?;
-                if !dst_tags.is_empty() {
-                    let tag_pairs: Vec<(&str, Option<&str>)> = dst_tags
-                        .iter()
-                        .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
-                        .collect();
-                    let _ = dst
-                        .set_secret_tags(dst_vault.id, snap.id, &tag_pairs)
-                        .await?;
-                }
-                existing_paths.insert(conflict_path.clone());
+            // Preserve the displaced destination version as a conflict copy
+            // (only when it is live; a trashed row has nothing to preserve).
+            if dst_secret.deleted_at.is_none() {
+                let conflict_key = build_conflict_key(&src_key_str, ts_secs, &existing_keys)?;
+                let _snap = create_secret_from_local(dst, &dst_secret, &conflict_key).await?;
+                existing_keys.insert(conflict_key.clone());
                 report.conflicts.push(SyncConflict {
-                    secret_kind: dst_item.secret_kind,
-                    path: dst_item.path.as_str().to_owned(),
-                    conflict_path,
+                    key: parse_key(&src_key_str)?,
+                    conflict_key: parse_key(&conflict_key)?,
+                    path: src_key_str.clone(),
+                    conflict_path: conflict_key,
                 });
             }
-
-            let winning_payload = apply_hotp_counter(src_payload, max_hotp);
-            let meta_tags: Vec<&str> = src_item.meta_tags.iter().map(SecretText::as_str).collect();
-            let key_meta_in = src_item.key_meta_input();
-            let cert_meta_in = src_item.cert_meta_input()?;
-            let mut updated_item = dst
-                .update_secret_payload_with_tags(
-                    dst_vault.id,
-                    dst_item.id,
-                    mapped_folder_id,
-                    src_item.path.as_str(),
-                    (!src_item.title.is_empty()).then_some(src_item.title.as_str()),
-                    &meta_tags,
-                    (!src_item.summary.is_empty()).then_some(src_item.summary.as_str()),
-                    winning_payload,
-                    key_meta_in.as_ref(),
-                    cert_meta_in.as_ref(),
-                    dst_item.row_version,
-                )
-                .await?;
-            if updated_item.icon_id.as_deref() != mapped_icon_id {
-                let _ = dst
-                    .set_secret_icon(
-                        dst_vault.id,
-                        updated_item.id,
-                        mapped_icon_id,
-                        updated_item.row_version,
-                    )
-                    .await?;
-                updated_item.row_version += 1;
+            // Restore first when the destination row is trashed, then update in place.
+            let mut current = dst_secret.clone();
+            if current.deleted_at.is_some() {
+                let _ = dst.restore_secret(current.id, current.row_version).await?;
+                current = dst.get_secret(current.id).await?;
             }
-            if updated_item.disabled != src_item.disabled
-                || updated_item.expires_at != src_item.expires_at
-            {
-                let _ = dst
-                    .set_secret_status(
-                        dst_vault.id,
-                        updated_item.id,
-                        src_item.disabled,
-                        src_item.expires_at,
-                        updated_item.row_version,
-                    )
+            let updated =
+                update_secret_from_record(dst, &current, src, mapped_icon.as_deref(), &src_fields)
                     .await?;
-            }
-            let tag_pairs: Vec<(&str, Option<&str>)> = src_item
-                .tags
-                .iter()
-                .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
-                .collect();
-            let _ = dst
-                .set_secret_tags(dst_vault.id, dst_item.id, &tag_pairs)
-                .await?;
-            item_id_map.insert(src_item.id, dst_item.id);
+            by_key.insert(src_key_str.clone(), updated);
+            secret_id_map.insert(src.id, dst_secret.id);
             report.updated += 1;
         } else {
-            // Keep local at `<path>`, write incoming to `<path>-conflict-<ts>`.
-            // Also if destination has HOTP and incoming had a higher HOTP counter, advance destination counter monotonically.
-            if let (Some(dp), Some(max_c), Some(dst_c)) =
-                (dst_payload_opt, max_hotp, dst_hotp_counter)
-                && max_c > dst_c
-            {
-                let advanced = apply_hotp_counter(dp, Some(max_c));
-                let _ = dst
-                    .update_secret_payload(
-                        dst_vault.id,
-                        dst_item.id,
-                        dst_item.folder_id,
-                        dst_item.path.as_str(),
-                        dst_summary.title.as_deref(),
-                        dst_summary.tags.clone(),
-                        dst_summary.summary.as_deref(),
-                        advanced,
-                        None,
-                        None,
-                        dst_item.row_version,
-                    )
-                    .await?;
+            // Keep destination at the key; advance its HOTP counter monotonically.
+            if dst_secret.deleted_at.is_none() {
+                advance_dst_hotp(dst, &dst_secret, &dst_fields, max_hotp).await?;
             }
-
-            let conflict_path =
-                build_conflict_path(src_item.path.as_str(), ts_secs, &existing_paths)?;
-            let incoming_payload = apply_hotp_counter(src_payload, max_hotp);
-            let created_conflict = create_merged_secret(
+            let conflict_key = build_conflict_key(&src_key_str, ts_secs, &existing_keys)?;
+            let created = create_secret_from_record(
                 dst,
-                dst_vault.id,
-                mapped_folder_id,
-                &conflict_path,
-                mapped_icon_id,
-                src_item,
-                incoming_payload,
+                src,
+                &conflict_key,
+                mapped_icon.as_deref(),
+                &src_fields,
             )
             .await?;
-            existing_paths.insert(conflict_path.clone());
-            item_id_map.insert(src_item.id, created_conflict.id);
+            existing_keys.insert(conflict_key.clone());
+            secret_id_map.insert(src.id, created.id);
             report.conflicts.push(SyncConflict {
-                secret_kind: src_item.secret_kind,
-                path: src_item.path.as_str().to_owned(),
-                conflict_path,
+                key: parse_key(&src_key_str)?,
+                conflict_key: parse_key(&conflict_key)?,
+                path: src_key_str.clone(),
+                conflict_path: conflict_key,
             });
         }
     }
 
-    // 4. Attachments (re-seal with fresh IDs and ContextAad::attachment; deduplicate by filename+sha256).
-    let mut att_cache: AttCache<'_> = HashMap::new();
+    // 6. Attachments (re-seal under destination DEK; deduplicate by name + SHA-256).
     for att in &archive.attachments {
-        let Some(&dst_item_id) = item_id_map.get(&att.secret_id) else {
+        let Some(&dst_secret_id) = secret_id_map.get(&att.secret_id) else {
             continue;
         };
-        let cached = match att_cache.entry(dst_item_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let metas = dst
-                    .list_secret_attachments(dst_vault.id, dst_item_id)
+        let existing = dst.list_secret_attachments(dst_secret_id).await?;
+        let mut skip = false;
+        for meta in &existing {
+            if meta.name.as_str() == att.name {
+                let data = dst
+                    .reveal_secret_attachment(dst_secret_id, meta.attachment_id)
                     .await?;
-                let list = metas
-                    .into_iter()
-                    .map(|ea| {
-                        (
-                            Cow::Owned(ea.filename.as_str().to_owned()),
-                            ea.sha256,
-                            ea.byte_len,
-                        )
-                    })
-                    .collect();
-                e.insert(list)
+                let digest: [u8; 32] = Sha256::digest(data.expose()).into();
+                skip = digest == att.sha256;
+                break;
             }
-        };
-        let att_len = att.data.len() as u64;
-        let already_exists = cached.iter().any(|(fname, sha, len)| {
-            *sha == att.sha256 && *len == att_len && fname.as_ref() == att.filename.as_str()
-        });
-        if already_exists {
+        }
+        if skip {
             continue;
         }
-        let _ = dst
-            .put_secret_attachment(
-                dst_vault.id,
-                dst_item_id,
-                att.filename.as_str(),
-                &att.content_type,
-                &att.data,
-            )
-            .await?;
-        cached.push((Cow::Borrowed(att.filename.as_str()), att.sha256, att_len));
-        report.attachments_imported += 1;
-    }
-
-    // 5. Links (remap item IDs; skip duplicates).
-    for l in &archive.links {
-        let (Some(&src_id), Some(&tgt_id)) =
-            (item_id_map.get(&l.source_id), item_id_map.get(&l.target_id))
-        else {
-            continue;
-        };
         match dst
-            .create_link(
-                dst_vault.id,
-                l.link_kind,
-                src_id,
-                l.source_kind,
-                tgt_id,
-                l.target_kind,
+            .put_secret_attachment(
+                dst_secret_id,
+                &att.name,
+                att.filename.clone(),
+                att.media_type.clone(),
+                att.sort_order,
+                att.data.expose(),
             )
             .await
         {
-            Ok(_) => report.links_imported += 1,
+            Ok(_) => report.attachments_imported += 1,
             Err(ClientError::Store(StoreError::Conflict)) => {}
             Err(e) => return Err(e),
         }
     }
 
-    // 6. Clean destination audit entry (never copy foreign audit rows).
+    // 7. Clean destination audit entry (never copy foreign audit rows).
     let audit = dst.make_audit(
-        Some(dst_vault.id),
+        Some(vault_id),
         "vault.merge",
         Some("vault"),
-        Some(dst_vault.id),
+        Some(vault_id),
         now,
     );
     dst.store().append_audit(audit).await?;
@@ -622,37 +393,33 @@ async fn merge_vga1_archive_inner(
     Ok(report)
 }
 
+fn parse_key(raw: &str) -> Result<SecretKey, ClientError> {
+    SecretKey::parse(raw).map_err(ClientError::from)
+}
+
 async fn merge_icons(
     dst: &LocalVaultClient,
-    dst_vault_id: Id,
-    archive: &Vga1Archive,
+    archive: &Vga2Archive,
     report: &mut MergeReport,
 ) -> Result<HashMap<String, String>, ClientError> {
-    let mut existing = dst.list_icons(dst_vault_id).await?;
+    let mut existing = dst.list_icons().await?;
     let mut map = HashMap::new();
     for ic in &archive.icons {
         match ic.kind {
-            VaultIconKind::BuiltIn => {
+            vaelguard_core::VaultIconKind::BuiltIn => {
                 if is_builtin_icon(&ic.id) {
                     map.insert(ic.id.clone(), ic.id.clone());
                 }
             }
-            VaultIconKind::CustomPng => {
-                let Some(raw) = &ic.bytes else {
+            vaelguard_core::VaultIconKind::CustomPng => {
+                let Some(raw) = &ic.png_bytes else {
                     continue;
                 };
-                let norm = vaelguard_core::validate_and_normalize_icon(raw)
-                    .map_err(|_| ClientError::Decode)?;
+                let norm = validate_and_normalize_icon(raw).map_err(|_| ClientError::Decode)?;
                 if let Some(found) = existing.iter().find(|e| e.sha256 == Some(norm.sha256)) {
                     map.insert(ic.id.clone(), found.id.clone());
                 } else {
-                    let stored = dst
-                        .upsert_custom_icon(
-                            dst_vault_id,
-                            ic.slug.as_ref().map(VaultSlug::as_str),
-                            raw,
-                        )
-                        .await?;
+                    let stored = dst.upsert_custom_icon(raw).await?;
                     map.insert(ic.id.clone(), stored.id.clone());
                     existing.push(stored);
                     report.icons_imported += 1;
@@ -675,306 +442,1018 @@ fn map_icon_ref<'a>(
     }
 }
 
-async fn load_dst_folders_by_id(
+async fn merge_templates(
     dst: &LocalVaultClient,
-    dst_vault_id: Id,
-) -> Result<HashMap<Id, (Option<Id>, String)>, ClientError> {
-    let dst_folders = dst
-        .store()
-        .list_folders(dst.tenant_id(), dst_vault_id, false)
-        .await?;
-    let mut dst_by_id: HashMap<Id, (Option<Id>, String)> = HashMap::new();
-    if !dst_folders.is_empty() {
-        let key_slots = dst
-            .store()
-            .list_key_slots(dst.tenant_id(), dst_vault_id)
-            .await?;
-        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
-        for f in &dst_folders {
-            let dek = dst.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
-            let dto = LocalVaultClient::folder_to_dto_with_limits(f, dek, &dst.open_limits())?;
-            if let Some(name) = dto.name {
-                dst_by_id.insert(f.id, (f.parent_id, name));
+    archive: &Vga2Archive,
+    report: &mut MergeReport,
+) -> Result<(), ClientError> {
+    for rec in &archive.templates {
+        let dto = &rec.dto;
+        match dst.get_template(&dto.secret_type, dto.revision).await {
+            Ok(existing) => {
+                let existing_dto = vaelguard_core::api::TemplateDto::from_manifest(&existing);
+                if existing_dto == *dto {
+                    continue;
+                }
+                // Published revisions are immutable: a diverging revision with
+                // the same coordinates is never overwritten.
+                report.skipped += 1;
             }
+            Err(ClientError::Store(StoreError::NotFound)) => {
+                let manifest = dto.to_manifest().map_err(|_| ClientError::Decode)?;
+                dst.publish_template(&manifest).await?;
+                report.templates_imported += 1;
+            }
+            Err(e) => return Err(e),
         }
     }
-    Ok(dst_by_id)
+    Ok(())
 }
 
-async fn merge_folders(
+async fn merge_groups(
     dst: &LocalVaultClient,
-    dst_vault_id: Id,
-    archive: &Vga1Archive,
+    archive: &Vga2Archive,
     icon_map: &HashMap<String, String>,
     report: &mut MergeReport,
 ) -> Result<HashMap<Id, Id>, ClientError> {
-    let dst_by_id = load_dst_folders_by_id(dst, dst_vault_id).await?;
-    let mut dst_by_segments: HashMap<Vec<Cow<'_, str>>, Id> = HashMap::new();
-    for &fid in dst_by_id.keys() {
-        let mut segs: Vec<Cow<'_, str>> = Vec::new();
-        let mut cur = Some(fid);
-        let mut visited = HashSet::new();
-        while let Some(id) = cur {
-            if visited.len() >= MAX_FOLDER_DEPTH || !visited.insert(id) {
-                return Err(ClientError::Store(StoreError::Corrupt));
-            }
-            if let Some((parent, name)) = dst_by_id.get(&id) {
-                segs.push(Cow::Borrowed(name.as_str()));
-                cur = *parent;
-            } else {
-                break;
-            }
-        }
-        segs.reverse();
-        dst_by_segments.insert(segs, fid);
+    let mut by_prefix: HashMap<String, Id> = HashMap::new();
+    for g in dst.list_groups().await? {
+        by_prefix.insert(g.full_prefix.as_str().to_owned(), g.id);
     }
+    let mut records: Vec<&crate::archive::Vga2GroupRecord> = archive.groups.iter().collect();
+    records.sort_by_key(|g| g.full_prefix.matches('/').count());
 
-    let src_by_id: HashMap<Id, &Vga1FolderRecord> =
-        archive.folders.iter().map(|f| (f.id, f)).collect();
-    let mut folder_map: HashMap<Id, Id> = HashMap::new();
-    let mut remaining: Vec<&Vga1FolderRecord> = archive.folders.iter().collect();
+    let mut map: HashMap<Id, Id> = HashMap::new();
+    for rec in records {
+        // Materialize any missing ancestors so the parent chain always exists.
+        let created_ancestors = ensure_group_chain(dst, &rec.full_prefix, &mut by_prefix).await?;
+        report.groups_created += created_ancestors;
+        if let Some(&existing_id) = by_prefix.get(&rec.full_prefix) {
+            map.insert(rec.id, existing_id);
+            continue;
+        }
+        let parent_id = rec
+            .full_prefix
+            .rsplit_once('/')
+            .and_then(|(parent, _)| by_prefix.get(parent).copied());
+        let created: VaultGroup = dst
+            .create_group(CreateGroupDto {
+                id: None,
+                parent_id,
+                name: rec.name.clone(),
+                slug: Some(rec.slug.clone()),
+                icon_id: map_icon_ref(rec.icon_id.as_deref(), icon_map).map(str::to_owned),
+                sort_order: rec.sort_order,
+            })
+            .await?;
+        by_prefix.insert(rec.full_prefix.clone(), created.id);
+        map.insert(rec.id, created.id);
+        report.groups_created += 1;
+    }
+    Ok(map)
+}
 
-    // Topological pass (max `MAX_FOLDER_DEPTH` depth).
-    for _ in 0..MAX_FOLDER_DEPTH {
-        if remaining.is_empty() {
+/// Ensure every ancestor prefix of `full_prefix` exists in `by_prefix`, creating
+/// missing groups (named by their leaf segment). Returns the number created.
+async fn ensure_group_chain(
+    dst: &LocalVaultClient,
+    full_prefix: &str,
+    by_prefix: &mut HashMap<String, Id>,
+) -> Result<usize, ClientError> {
+    let segments: Vec<&str> = full_prefix.split('/').collect();
+    let mut created = 0usize;
+    let mut prefix = String::new();
+    let mut parent_id: Option<Id> = None;
+    for seg in &segments {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if let Some(&id) = by_prefix.get(&prefix) {
+            parent_id = Some(id);
+            continue;
+        }
+        // Only ancestors are auto-created here; the leaf itself is created by
+        // the caller with its real display name. Detect the leaf by checking
+        // whether this prefix equals the full target.
+        if prefix == full_prefix {
             break;
         }
-        let mut next_remaining = Vec::new();
-        let mut progressed = false;
-        for f in remaining {
-            if f.parent_id == Some(f.id) {
-                return Err(ClientError::InvalidInput("folder cycle in archive"));
-            }
-            let parent_ready = match f.parent_id {
-                None => true,
-                Some(pid) => folder_map.contains_key(&pid) || !src_by_id.contains_key(&pid),
-            };
-            if !parent_ready {
-                next_remaining.push(f);
-                continue;
-            }
-            progressed = true;
-            let segs = folder_segments_src(f.id, &src_by_id)?;
-            if let Some(&existing_id) = dst_by_segments.get(&segs) {
-                folder_map.insert(f.id, existing_id);
-                continue;
-            }
-            let mapped_parent = f.parent_id.and_then(|pid| folder_map.get(&pid).copied());
-            let icon_text = (!f.icon.is_empty()).then_some(f.icon.as_str());
-            let notes_text = (!f.notes.is_empty()).then_some(f.notes.as_str());
-            let created = dst
-                .create_group(
-                    dst_vault_id,
-                    mapped_parent,
-                    f.name.as_str(),
-                    icon_text,
-                    notes_text,
-                )
-                .await?;
-            if let Some(mapped_icon) = map_icon_ref(f.icon_id.as_deref(), icon_map) {
-                let _ = dst
-                    .set_group_icon(
-                        dst_vault_id,
-                        created.id,
-                        Some(mapped_icon),
-                        created.row_version,
-                    )
-                    .await?;
-            }
-            dst_by_segments.insert(segs, created.id);
-            folder_map.insert(f.id, created.id);
-            report.folders_created += 1;
-        }
-        if !progressed {
-            return Err(ClientError::InvalidInput("folder cycle in archive"));
-        }
-        remaining = next_remaining;
-    }
-
-    if !remaining.is_empty() {
-        return Err(ClientError::InvalidInput(
-            "folder nesting exceeds max depth or contains cycle",
-        ));
-    }
-
-    Ok(folder_map)
-}
-
-fn folder_segments_src<'a>(
-    id: Id,
-    map: &HashMap<Id, &'a Vga1FolderRecord>,
-) -> Result<Vec<Cow<'a, str>>, ClientError> {
-    let mut segs = Vec::new();
-    let mut cur = Some(id);
-    let mut visited = HashSet::new();
-    while let Some(fid) = cur {
-        if visited.len() >= MAX_FOLDER_DEPTH || !visited.insert(fid) {
-            return Err(ClientError::InvalidInput(
-                "folder cycle or max depth exceeded in archive",
-            ));
-        }
-        let Some(rec) = map.get(&fid) else { break };
-        segs.push(Cow::Borrowed(rec.name.as_str()));
-        cur = rec.parent_id;
-    }
-    segs.reverse();
-    Ok(segs)
-}
-
-async fn create_merged_secret(
-    dst: &LocalVaultClient,
-    dst_vault_id: Id,
-    folder_id: Option<Id>,
-    path: &str,
-    icon_id: Option<&str>,
-    src_item: &Vga1SecretRecord,
-    payload: Payload,
-) -> Result<VaultSecret, ClientError> {
-    let meta_tags: Vec<&str> = src_item.meta_tags.iter().map(SecretText::as_str).collect();
-    let key_meta_in = src_item.key_meta_input();
-    let cert_meta_in = src_item.cert_meta_input()?;
-    let key_revoked_at = src_item.key_meta.as_ref().and_then(|km| km.revoked_at);
-    let created = dst
-        .create_secret_payload_with_revoked_at(
-            dst_vault_id,
-            folder_id,
-            path,
-            (!src_item.title.is_empty()).then_some(src_item.title.as_str()),
-            &meta_tags,
-            (!src_item.summary.is_empty()).then_some(src_item.summary.as_str()),
-            icon_id,
-            src_item.disabled,
-            src_item.expires_at,
-            payload,
-            key_meta_in.as_ref(),
-            cert_meta_in.as_ref(),
-            key_revoked_at,
-        )
-        .await?;
-    if !src_item.tags.is_empty() {
-        let tag_pairs: Vec<(&str, Option<&str>)> = src_item
-            .tags
-            .iter()
-            .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
-            .collect();
-        let _ = dst
-            .set_secret_tags(dst_vault_id, created.id, &tag_pairs)
+        let group = dst
+            .create_group(CreateGroupDto {
+                id: None,
+                parent_id,
+                name: (*seg).to_owned(),
+                slug: Some((*seg).to_owned()),
+                icon_id: None,
+                sort_order: 0,
+            })
             .await?;
+        by_prefix.insert(prefix.clone(), group.id);
+        parent_id = Some(group.id);
+        created += 1;
     }
     Ok(created)
 }
 
+// -- Secrets -------------------------------------------------------------------------
+
+/// Manual clone for [`SecretFieldDto`] (the wire DTO intentionally has no `Clone`).
+fn clone_field_dto(f: &SecretFieldDto) -> SecretFieldDto {
+    SecretFieldDto {
+        field_id: f.field_id,
+        name: f.name.clone(),
+        label: f.label.clone(),
+        type_hint: f.type_hint,
+        encrypted: f.encrypted,
+        sort_order: f.sort_order,
+        value: f.value.as_ref().map(WireSecretText::duplicate),
+        sealed_value: f.sealed_value.clone(),
+        seal_id: f.seal_id,
+        key_id: f.key_id,
+        outer_key_id: f.outer_key_id,
+    }
+}
+
+fn record_field_to_dto(f: &Vga2FieldRecord) -> SecretFieldDto {
+    SecretFieldDto {
+        field_id: Some(f.field_id),
+        name: f.name.clone(),
+        label: f.label.clone(),
+        type_hint: f.type_hint,
+        encrypted: f.encrypted,
+        sort_order: f.sort_order,
+        value: Some(WireSecretText::new(f.value.clone())),
+        sealed_value: None,
+        seal_id: None,
+        key_id: None,
+        outer_key_id: None,
+    }
+}
+
+async fn create_secret_from_record(
+    dst: &LocalVaultClient,
+    src: &Vga2SecretRecord,
+    key: &str,
+    icon_id: Option<&str>,
+    fields: &[Vga2FieldRecord],
+) -> Result<VaultSecret, ClientError> {
+    let dto = CreateSecretDto {
+        id: None,
+        group_id: None,
+        leaf_key: None,
+        key: Some(key.to_owned()),
+        create_missing_groups: true,
+        secret_type: src.secret_type.clone(),
+        template_revision: src.template_revision,
+        url: src.url.clone(),
+        username: src.username.clone(),
+        icon_id: icon_id.map(str::to_owned),
+        sort_order: src.sort_order,
+        disabled: src.disabled,
+        expires_at: match src.expires_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+            src.value.expose(),
+        ))),
+        notes: src.notes.as_ref().map(|n| WireSecretText::new(n.clone())),
+        fields: fields.iter().map(record_field_to_dto).collect(),
+        tags: src.tags.iter().map(Vga2Tag::to_dto).collect(),
+        ..CreateSecretDto::default()
+    };
+    dst.create_secret(dto).await
+}
+
+async fn create_secret_from_local(
+    dst: &LocalVaultClient,
+    current: &VaultSecret,
+    conflict_key: &str,
+) -> Result<VaultSecret, ClientError> {
+    let revealed = dst.reveal_secret(current.id).await?;
+    let field_dtos = dst_field_dtos(dst, current.id).await?;
+    let tags = dst
+        .list_secret_tags(current.id)
+        .await?
+        .into_iter()
+        .map(|t| SecretTagDto {
+            key: t.tag_key,
+            value: t.tag_value,
+        })
+        .collect();
+    let dto = CreateSecretDto {
+        id: None,
+        group_id: None,
+        leaf_key: None,
+        key: Some(conflict_key.to_owned()),
+        create_missing_groups: true,
+        secret_type: current.secret_type.clone(),
+        template_revision: current.template_revision,
+        url: current.url.clone(),
+        username: current.username.clone(),
+        icon_id: current.icon_id.clone(),
+        sort_order: current.sort_order,
+        disabled: current.disabled,
+        expires_at: match current.expires_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        value: Some(WireSecretBytes::new(revealed.value)),
+        notes: revealed.notes.map(WireSecretText::new),
+        fields: field_dtos,
+        tags,
+        ..CreateSecretDto::default()
+    };
+    dst.create_secret(dto).await
+}
+
+async fn update_secret_from_record(
+    dst: &LocalVaultClient,
+    current: &VaultSecret,
+    src: &Vga2SecretRecord,
+    icon_id: Option<&str>,
+    fields: &[Vga2FieldRecord],
+) -> Result<VaultSecret, ClientError> {
+    let dto = UpdateSecretDto {
+        expected_row_version: current.row_version,
+        group_id: None,
+        leaf_key: None,
+        key: Some(src.key.as_str().to_owned()),
+        create_missing_groups: true,
+        secret_type: Some(src.secret_type.clone()),
+        template_revision: Some(src.template_revision),
+        url: patch_opt_string(current.url.as_ref(), src.url.clone()),
+        username: patch_opt_string(current.username.as_ref(), src.username.clone()),
+        icon_id: patch_opt_string(current.icon_id.as_ref(), icon_id.map(str::to_owned)),
+        sort_order: Some(src.sort_order),
+        disabled: Some(src.disabled),
+        expires_at: match src.expires_at {
+            Some(ts) => PatchField::Set(format_rfc3339_micros(ts)?),
+            None => PatchField::Clear,
+        },
+        value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+            src.value.expose(),
+        ))),
+        notes: match &src.notes {
+            Some(n) => PatchField::Set(WireSecretText::new(n.clone())),
+            None => PatchField::Clear,
+        },
+        fields: Some(
+            fields
+                .iter()
+                .map(|f| SecretFieldUpdateDto::Set(Box::new(record_field_to_dto(f))))
+                .collect(),
+        ),
+        tags: Some(src.tags.iter().map(Vga2Tag::to_dto).collect()),
+        ..UpdateSecretDto::default()
+    };
+    dst.update_secret(current.id, dto).await
+}
+
+fn patch_opt_string(current: Option<&String>, incoming: Option<String>) -> PatchField<String> {
+    if current == incoming.as_ref() {
+        PatchField::Unchanged
+    } else {
+        match incoming {
+            Some(v) => PatchField::Set(v),
+            None => PatchField::Clear,
+        }
+    }
+}
+
+/// Destination field DTOs with revealed plaintext values (for fingerprints/copies).
+async fn dst_field_dtos(
+    dst: &LocalVaultClient,
+    secret_id: Id,
+) -> Result<Vec<SecretFieldDto>, ClientError> {
+    let mut out = Vec::new();
+    for row in dst.list_secret_fields(secret_id).await? {
+        let text = dst.field_text(secret_id, &row).await?;
+        out.push(SecretFieldDto {
+            field_id: Some(row.field_id),
+            name: row.field_key.as_str().to_owned(),
+            label: row.label.clone(),
+            type_hint: row.type_hint,
+            encrypted: row.storage == vaelguard_core::FieldStorage::Sealed,
+            sort_order: row.sort_order,
+            value: Some(WireSecretText::new(text)),
+            sealed_value: None,
+            seal_id: None,
+            key_id: None,
+            outer_key_id: None,
+        });
+    }
+    Ok(out)
+}
+
+fn hash_update(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&String>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hash_update(hasher, v.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn secrets_metadata_equal(
-    dst_item: &VaultSecret,
-    dst_summary: &vaelguard_core::api::SecretSummaryDto,
-    dst_tags: &[vaelguard_core::VaultSecretTag],
-    dst_key_meta: Option<&vaelguard_core::VaultKeyMeta>,
-    dst_cert_meta: Option<&vaelguard_core::VaultCertMeta>,
-    src_item: &Vga1SecretRecord,
-    mapped_folder_id: Option<Id>,
-    mapped_icon_id: Option<&str>,
-) -> bool {
-    let dst_title = dst_summary.title.as_deref().unwrap_or("");
-    let dst_sum = dst_summary.summary.as_deref().unwrap_or("");
-    if dst_title != src_item.title.as_str()
-        || dst_sum != src_item.summary.as_str()
-        || dst_item.disabled != src_item.disabled
-        || dst_item.expires_at != src_item.expires_at
-        || dst_item.folder_id != mapped_folder_id
-        || dst_item.icon_id.as_deref() != mapped_icon_id
-    {
-        return false;
-    }
-
-    let mut dst_meta_tags: Vec<&str> = dst_summary.tags.iter().map(String::as_str).collect();
-    let mut src_meta_tags: Vec<&str> = src_item
-        .meta_tags
-        .iter()
-        .map(vaelguard_core::SecretText::as_str)
-        .collect();
-    dst_meta_tags.sort_unstable();
-    src_meta_tags.sort_unstable();
-    if dst_meta_tags != src_meta_tags {
-        return false;
-    }
-
-    let key_meta_eq = match (dst_key_meta, src_item.key_meta.as_ref()) {
-        (None, None) => true,
-        (Some(d), Some(s)) => {
-            d.key_usage == s.key_usage
-                && d.visibility == s.visibility
-                && d.algorithm == s.algorithm
-                && d.fingerprint == s.fingerprint
-                && d.public_blob == s.public_blob
-                && d.comment == s.comment
-                && d.revoked_at == s.revoked_at
+fn fingerprint_parts(
+    secret_type: &str,
+    template_revision: i64,
+    url: Option<&String>,
+    username: Option<&String>,
+    icon_id: Option<&str>,
+    sort_order: i64,
+    disabled: bool,
+    expires_at: Option<Timestamp>,
+    value: &[u8],
+    notes: Option<&str>,
+    mut fields: Vec<(String, Option<String>, String, bool, i64, String)>,
+    mut tags: Vec<(String, String)>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"vaelguard-merge-secret-v2\0");
+    hash_update(&mut h, secret_type.as_bytes());
+    h.update(template_revision.to_le_bytes());
+    hash_opt_str(&mut h, url);
+    hash_opt_str(&mut h, username);
+    hash_opt_str(&mut h, icon_id.map(str::to_owned).as_ref());
+    h.update(sort_order.to_le_bytes());
+    h.update([u8::from(disabled)]);
+    match expires_at {
+        Some(ts) => {
+            h.update([1u8]);
+            let micros = vaelguard_core::timestamp_to_unix_micros(ts).unwrap_or(0);
+            h.update(micros.to_le_bytes());
         }
-        _ => false,
-    };
-    if !key_meta_eq {
-        return false;
+        None => h.update([0u8]),
     }
-
-    let cert_meta_eq = match (dst_cert_meta, src_item.cert_meta.as_ref()) {
-        (None, None) => true,
-        (Some(d), Some(s)) => {
-            d.encoding == s.encoding
-                && d.fingerprint == s.fingerprint
-                && d.subject == s.subject
-                && d.issuer == s.issuer
-                && d.serial == s.serial
-                && d.not_before == s.not_before
-                && d.not_after == s.not_after
-        }
-        _ => false,
-    };
-    if !cert_meta_eq {
-        return false;
+    hash_update(&mut h, value);
+    hash_opt_str(&mut h, notes.map(str::to_owned).as_ref());
+    fields.sort();
+    for (name, label, hint, encrypted, sort, text) in &fields {
+        hash_update(&mut h, name.as_bytes());
+        hash_opt_str(&mut h, label.as_ref());
+        hash_update(&mut h, hint.as_bytes());
+        h.update([u8::from(*encrypted)]);
+        h.update(sort.to_le_bytes());
+        hash_update(&mut h, text.as_bytes());
     }
-
-    let mut dst_tag_set: Vec<(&str, Option<&str>)> = dst_tags
-        .iter()
-        .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
-        .collect();
-    let mut src_tag_set: Vec<(&str, Option<&str>)> = src_item
-        .tags
-        .iter()
-        .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
-        .collect();
-    dst_tag_set.sort_unstable();
-    src_tag_set.sort_unstable();
-    dst_tag_set == src_tag_set
+    tags.sort();
+    for (k, v) in &tags {
+        hash_update(&mut h, k.as_bytes());
+        hash_update(&mut h, v.as_bytes());
+    }
+    h.finalize().into()
 }
 
-const fn extract_hotp_counter(payload: &Payload) -> Option<u64> {
-    match payload {
-        Payload::Extended { hotp: Some(h), .. } => Some(h.counter),
-        _ => None,
+async fn dst_secret_fingerprint(
+    dst: &LocalVaultClient,
+    secret: &VaultSecret,
+    field_dtos: &[SecretFieldDto],
+) -> Result<[u8; 32], ClientError> {
+    let revealed = dst.reveal_secret(secret.id).await?;
+    let tags = dst
+        .list_secret_tags(secret.id)
+        .await?
+        .into_iter()
+        .map(|t| (t.tag_key, t.tag_value))
+        .collect();
+    let fields = field_dtos
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.label.clone(),
+                f.type_hint.as_str().to_owned(),
+                f.encrypted,
+                f.sort_order,
+                f.value
+                    .as_ref()
+                    .map_or_else(String::new, |v| v.as_secret().as_str().to_owned()),
+            )
+        })
+        .collect();
+    Ok(fingerprint_parts(
+        &secret.secret_type,
+        secret.template_revision,
+        secret.url.as_ref(),
+        secret.username.as_ref(),
+        secret.icon_id.as_deref(),
+        secret.sort_order,
+        secret.disabled,
+        secret.expires_at,
+        revealed.value.expose(),
+        revealed.notes.as_ref().map(SecretText::as_str),
+        fields,
+        tags,
+    ))
+}
+
+fn src_secret_fingerprint(
+    src: &Vga2SecretRecord,
+    icon_id: Option<&str>,
+    fields: &[Vga2FieldRecord],
+) -> [u8; 32] {
+    let field_parts = fields
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.label.clone(),
+                f.type_hint.as_str().to_owned(),
+                f.encrypted,
+                f.sort_order,
+                f.value.as_str().to_owned(),
+            )
+        })
+        .collect();
+    fingerprint_parts(
+        &src.secret_type,
+        src.template_revision,
+        src.url.as_ref(),
+        src.username.as_ref(),
+        icon_id,
+        src.sort_order,
+        src.disabled,
+        src.expires_at,
+        src.value.expose(),
+        src.notes.as_ref().map(SecretText::as_str),
+        field_parts,
+        src.tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect(),
+    )
+}
+
+// -- Monotonic HOTP ----------------------------------------------------------------------
+
+fn hotp_counter(text: &str) -> Option<u64> {
+    let query = text.split('?').nth(1)?;
+    for pair in query.split('&') {
+        if let Some(v) = pair.strip_prefix("counter=") {
+            return v.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+fn with_hotp_counter(text: &str, counter: u64) -> String {
+    let Some(qpos) = text.find('?') else {
+        return text.to_owned();
+    };
+    let (head, query) = text.split_at(qpos + 1);
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|pair| {
+            if pair.starts_with("counter=") {
+                format!("counter={counter}")
+            } else {
+                pair.to_owned()
+            }
+        })
+        .collect();
+    format!("{head}{}", parts.join("&"))
+}
+
+fn hotp_max_from_record(fields: &[Vga2FieldRecord]) -> Option<u64> {
+    fields
+        .iter()
+        .filter(|f| f.type_hint == FieldTypeHint::Hotp)
+        .filter_map(|f| hotp_counter(f.value.as_str()))
+        .max()
+}
+
+fn hotp_max_from_dtos(fields: &[SecretFieldDto]) -> Option<u64> {
+    fields
+        .iter()
+        .filter(|f| f.type_hint == FieldTypeHint::Hotp)
+        .filter_map(|f| {
+            f.value
+                .as_ref()
+                .and_then(|v| hotp_counter(v.as_secret().as_str()))
+        })
+        .max()
+}
+
+fn apply_hotp_to_record_fields(fields: &mut [Vga2FieldRecord], max_counter: Option<u64>) {
+    let Some(max) = max_counter else {
+        return;
+    };
+    for f in fields.iter_mut() {
+        if f.type_hint == FieldTypeHint::Hotp
+            && hotp_counter(f.value.as_str()).is_some_and(|c| c < max)
+        {
+            f.value = SecretText::new(with_hotp_counter(f.value.as_str(), max));
+        }
     }
 }
 
-fn apply_hotp_counter(payload: Payload, counter: Option<u64>) -> Payload {
-    let Some(c) = counter else {
-        return payload;
+fn apply_hotp_to_dtos(fields: &mut [SecretFieldDto], max_counter: Option<u64>) {
+    let Some(max) = max_counter else {
+        return;
     };
-    match payload {
-        Payload::Extended {
-            inner,
-            custom_fields,
-            hotp: Some(mut h),
-            urls,
-            notes,
-        } => {
-            h.counter = c;
-            Payload::Extended {
-                inner,
-                custom_fields,
-                hotp: Some(h),
-                urls,
-                notes,
+    for f in fields.iter_mut() {
+        if f.type_hint == FieldTypeHint::Hotp
+            && let Some(v) = &f.value
+            && hotp_counter(v.as_secret().as_str()).is_some_and(|c| c < max)
+        {
+            let adjusted = with_hotp_counter(v.as_secret().as_str(), max);
+            f.value = Some(WireSecretText::from_str_slice(&adjusted));
+        }
+    }
+}
+
+async fn advance_dst_hotp(
+    dst: &LocalVaultClient,
+    dst_secret: &VaultSecret,
+    dst_fields: &[SecretFieldDto],
+    max_counter: Option<u64>,
+) -> Result<(), ClientError> {
+    let Some(max) = max_counter else {
+        return Ok(());
+    };
+    for f in dst_fields {
+        if f.type_hint != FieldTypeHint::Hotp {
+            continue;
+        }
+        let Some(value) = &f.value else {
+            continue;
+        };
+        if hotp_counter(value.as_secret().as_str()).is_some_and(|c| c < max) {
+            let mut dto = clone_field_dto(f);
+            dto.value = Some(WireSecretText::from_str_slice(&with_hotp_counter(
+                value.as_secret().as_str(),
+                max,
+            )));
+            let _ = dst.put_secret_field(dst_secret.id, dto).await?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+// -- Keys (direct store writes preserve exact VGPM2 bodies) ----------------------------
+
+fn decode_key_body(rec: &Vga2KeyRecord) -> Result<Option<KeyBody>, ClientError> {
+    match &rec.body_bytes {
+        None => Ok(None),
+        Some(raw) => {
+            match Vgpm2Codec::decode_expected(raw.expose(), vaelguard_core::vgpm2_tag::KEY) {
+                Ok(Vgpm2Payload::Key(body)) => Ok(Some(body)),
+                _ => Err(ClientError::Decode),
             }
         }
-        other => other,
+    }
+}
+
+fn placeholder_key_body(rec: &Vga2KeyRecord) -> KeyBody {
+    KeyBody {
+        key_usage: rec.key_usage,
+        visibility: rec.visibility,
+        algorithm: rec.algorithm.clone(),
+        format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"revoked-key")),
+    }
+}
+
+async fn create_key_direct(
+    dst: &LocalVaultClient,
+    rec: &Vga2KeyRecord,
+    name: &str,
+) -> Result<VaultKeyMeta, ClientError> {
+    let body = decode_key_body(rec)?;
+    let (dek_id, epoch, dek) = dst.current_dek().await?;
+    let key_id = Id::now_v7();
+    let (private_cipher, seal_id, key_id_dek) = if rec.visibility == KeyVisibility::Private {
+        let body = match body {
+            Some(b) => b,
+            None => placeholder_key_body(rec),
+        };
+        let seal_id = Id::now_v7();
+        let cipher = dst.seal_key(&dek, dek_id, epoch, key_id, seal_id, body)?;
+        (Some(cipher), Some(seal_id), Some(dek_id))
+    } else {
+        (None, None, None)
+    };
+    let key = VaultKey {
+        vault_id: dst.vault_id(),
+        id: key_id,
+        name: name.to_owned(),
+        description: rec.description.clone(),
+        key_usage: rec.key_usage,
+        key_kind: rec.key_kind,
+        visibility: rec.visibility,
+        algorithm: rec.algorithm.clone(),
+        fingerprint: rec.fingerprint.clone(),
+        public_blob: rec.public_blob.clone(),
+        comment: rec.comment.clone(),
+        private_cipher,
+        seal_id,
+        key_id_dek,
+        outer_key_id: None,
+        revoked_at: rec.revoked_at,
+        disabled: rec.disabled,
+        expires_at: rec.expires_at,
+        deleted_at: None,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+        row_version: 1,
+    };
+    key.validate()?;
+    let audit = dst.make_audit(
+        Some(dst.vault_id()),
+        "key.create",
+        Some("key"),
+        Some(key_id),
+        rec.updated_at,
+    );
+    dst.store()
+        .create_key(dst.scope_id(), &key, Some(audit))
+        .await?;
+    Ok(key.meta())
+}
+
+async fn update_key_direct(
+    dst: &LocalVaultClient,
+    current: &VaultKey,
+    rec: &Vga2KeyRecord,
+) -> Result<VaultKeyMeta, ClientError> {
+    let mut updated = current.clone();
+    updated.description = rec.description.clone();
+    updated.key_usage = rec.key_usage;
+    updated.key_kind = rec.key_kind;
+    updated.visibility = rec.visibility;
+    updated.algorithm = rec.algorithm.clone();
+    updated.fingerprint = rec.fingerprint.clone();
+    updated.public_blob = rec.public_blob.clone();
+    updated.comment = rec.comment.clone();
+    updated.disabled = rec.disabled;
+    updated.expires_at = rec.expires_at;
+    if rec.visibility == KeyVisibility::Private
+        && let Some(body) = decode_key_body(rec)?
+    {
+        let (dek_id, epoch, dek) = dst.current_dek().await?;
+        let seal_id = Id::now_v7();
+        updated.private_cipher =
+            Some(dst.seal_key(&dek, dek_id, epoch, current.id, seal_id, body)?);
+        updated.seal_id = Some(seal_id);
+        updated.key_id_dek = Some(dek_id);
+        updated.outer_key_id = None;
+    }
+    updated.updated_at = rec.updated_at;
+    updated.validate()?;
+    let audit = dst.make_audit(
+        Some(dst.vault_id()),
+        "key.update",
+        Some("key"),
+        Some(current.id),
+        rec.updated_at,
+    );
+    dst.store()
+        .update_key(dst.scope_id(), &updated, current.row_version, Some(audit))
+        .await?;
+    dst.get_key_meta(current.id).await
+}
+
+fn key_meta_equal(a: &VaultKeyMeta, rec: &Vga2KeyRecord) -> bool {
+    a.name == rec.name
+        && a.description == rec.description
+        && a.key_usage == rec.key_usage
+        && a.key_kind == rec.key_kind
+        && a.visibility == rec.visibility
+        && a.algorithm == rec.algorithm
+        && a.fingerprint == rec.fingerprint
+        && a.public_blob == rec.public_blob
+        && a.comment == rec.comment
+        && a.disabled == rec.disabled
+        && a.expires_at == rec.expires_at
+}
+
+fn conflict_domain_name(name: &str, ts_secs: i64) -> String {
+    let suffix = format!("-conflict-{ts_secs}");
+    let max_base = 128usize.saturating_sub(suffix.len());
+    let mut end = name.len().min(max_base);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let base = name[..end].trim_end();
+    if base.is_empty() {
+        format!("item{suffix}")
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
+async fn merge_keys(
+    dst: &LocalVaultClient,
+    archive: &Vga2Archive,
+    strategy: MergeStrategy,
+    ts_secs: i64,
+    report: &mut MergeReport,
+) -> Result<HashMap<Id, Id>, ClientError> {
+    let mut by_name: HashMap<String, VaultKeyMeta> = HashMap::new();
+    for meta in dst.list_keys(true).await? {
+        by_name.insert(meta.name.clone(), meta);
+    }
+    let mut map: HashMap<Id, Id> = HashMap::new();
+
+    for rec in &archive.keys {
+        let src_revoked = rec.revoked_at.is_some() && rec.visibility == KeyVisibility::Private;
+        let Some(current_meta) = by_name.get(&rec.name).cloned() else {
+            let created = create_key_direct(dst, rec, &rec.name).await?;
+            by_name.insert(rec.name.clone(), created.clone());
+            map.insert(rec.id, created.id);
+            report.keys_imported += 1;
+            continue;
+        };
+        let dst_revoked =
+            current_meta.revoked_at.is_some() && current_meta.visibility == KeyVisibility::Private;
+
+        // Monotonic revocation: an incoming revocation always applies; a
+        // destination revocation is never undone.
+        if src_revoked && !dst_revoked {
+            let _ = dst
+                .revoke_key(current_meta.id, current_meta.row_version)
+                .await?;
+            report.keys_imported += 1;
+            map.insert(rec.id, current_meta.id);
+            if let Ok(fresh) = dst.get_key_meta(current_meta.id).await {
+                by_name.insert(rec.name.clone(), fresh);
+            }
+            continue;
+        }
+        if dst_revoked {
+            report.skipped += 1;
+            map.insert(rec.id, current_meta.id);
+            continue;
+        }
+
+        // Equality: metadata plus (for private keys) the revealed body bytes.
+        let body_equal = if rec.visibility == KeyVisibility::Private {
+            match (decode_key_body(rec), dst.reveal_key(current_meta.id).await) {
+                (Ok(Some(src_body)), Ok(dst_body)) => {
+                    let src_enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(src_body))?;
+                    let dst_enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(dst_body))?;
+                    Sha256::digest(src_enc.expose()) == Sha256::digest(dst_enc.expose())
+                }
+                _ => rec.body_bytes.is_none(),
+            }
+        } else {
+            true
+        };
+        if key_meta_equal(&current_meta, rec) && body_equal {
+            report.skipped += 1;
+            map.insert(rec.id, current_meta.id);
+            continue;
+        }
+
+        let choose_incoming = match strategy {
+            MergeStrategy::KeepBoth | MergeStrategy::PreferLocal => false,
+            MergeStrategy::PreferIncoming => true,
+            MergeStrategy::PreferNewer => rec.updated_at > current_meta.updated_at,
+        };
+        if choose_incoming {
+            // Preserve the destination key under a conflict name first.
+            let conflict_name = conflict_domain_name(&rec.name, ts_secs);
+            if !by_name.contains_key(&conflict_name) {
+                let snap_rec = Vga2KeyRecord {
+                    id: current_meta.id,
+                    name: current_meta.name.clone(),
+                    description: current_meta.description.clone(),
+                    key_usage: current_meta.key_usage,
+                    key_kind: current_meta.key_kind,
+                    visibility: current_meta.visibility,
+                    algorithm: current_meta.algorithm.clone(),
+                    fingerprint: current_meta.fingerprint.clone(),
+                    public_blob: current_meta.public_blob.clone(),
+                    comment: current_meta.comment.clone(),
+                    disabled: current_meta.disabled,
+                    revoked_at: current_meta.revoked_at,
+                    expires_at: current_meta.expires_at,
+                    created_at: current_meta.created_at,
+                    updated_at: current_meta.updated_at,
+                    row_version: current_meta.row_version,
+                    body_bytes: match dst.reveal_key(current_meta.id).await {
+                        Ok(body) => Some(Vgpm2Codec::encode(&Vgpm2Payload::Key(body))?),
+                        Err(_) => None,
+                    },
+                };
+                let _ = create_key_direct(dst, &snap_rec, &conflict_name).await?;
+            }
+            // Re-fetch to pick up the current row_version after the snapshot write.
+            let current = dst.get_key(current_meta.id).await?;
+            let updated = update_key_direct(dst, &current, rec).await?;
+            by_name.insert(rec.name.clone(), updated);
+            map.insert(rec.id, current_meta.id);
+            report.keys_imported += 1;
+        } else {
+            let conflict_name = conflict_domain_name(&rec.name, ts_secs);
+            let created = create_key_direct(dst, rec, &conflict_name).await?;
+            map.insert(rec.id, created.id);
+            report.keys_imported += 1;
+        }
+    }
+    Ok(map)
+}
+
+// -- Certs -------------------------------------------------------------------------------
+
+fn cert_create_dto(
+    rec: &Vga2CertRecord,
+    name: &str,
+    key_id: Option<Id>,
+) -> Result<CreateCertDto, ClientError> {
+    Ok(CreateCertDto {
+        id: None,
+        name: name.to_owned(),
+        description: rec.description.clone(),
+        encoding: rec.encoding,
+        fingerprint: Some(rec.fingerprint.clone()),
+        subject: rec.subject.clone(),
+        issuer: rec.issuer.clone(),
+        serial: rec.serial.clone(),
+        not_before: format_rfc3339_micros(rec.not_before)?,
+        not_after: format_rfc3339_micros(rec.not_after)?,
+        key_id,
+        leaf: Some(Base64Bytes(rec.leaf.clone())),
+        chain: rec.chain.iter().map(|c| Base64Bytes(c.clone())).collect(),
+        cert_cipher: None,
+        seal_id: None,
+        key_id_dek: None,
+        outer_key_id: None,
+        disabled: rec.disabled,
+        expires_at: match rec.expires_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+    })
+}
+
+fn cert_meta_equal(a: &VaultCertMeta, rec: &Vga2CertRecord) -> bool {
+    a.name == rec.name
+        && a.description == rec.description
+        && a.encoding == rec.encoding
+        && a.fingerprint == rec.fingerprint
+        && a.subject == rec.subject
+        && a.issuer == rec.issuer
+        && a.serial == rec.serial
+        && a.not_before == rec.not_before
+        && a.not_after == rec.not_after
+        && a.disabled == rec.disabled
+        && a.expires_at == rec.expires_at
+}
+
+async fn merge_certs(
+    dst: &LocalVaultClient,
+    archive: &Vga2Archive,
+    strategy: MergeStrategy,
+    ts_secs: i64,
+    key_map: &HashMap<Id, Id>,
+    report: &mut MergeReport,
+) -> Result<(), ClientError> {
+    let mut by_name: HashMap<String, VaultCertMeta> = HashMap::new();
+    for meta in dst.list_certs(true).await? {
+        by_name.insert(meta.name.clone(), meta);
+    }
+
+    for rec in &archive.certs {
+        let mapped_key_id = rec.key_id.and_then(|kid| key_map.get(&kid).copied());
+        let Some(current_meta) = by_name.get(&rec.name).cloned() else {
+            let created = dst
+                .create_cert(cert_create_dto(rec, &rec.name, mapped_key_id)?)
+                .await?;
+            by_name.insert(rec.name.clone(), created);
+            report.certs_imported += 1;
+            continue;
+        };
+        let body = dst.reveal_cert(current_meta.id).await?;
+        let body_equal = body.leaf == rec.leaf && body.chain == rec.chain;
+        if cert_meta_equal(&current_meta, rec) && body_equal && current_meta.key_id == mapped_key_id
+        {
+            report.skipped += 1;
+            continue;
+        }
+        let choose_incoming = match strategy {
+            MergeStrategy::KeepBoth | MergeStrategy::PreferLocal => false,
+            MergeStrategy::PreferIncoming => true,
+            MergeStrategy::PreferNewer => rec.updated_at > current_meta.updated_at,
+        };
+        if choose_incoming {
+            // Preserve the destination cert under a conflict name first.
+            let conflict_name = conflict_domain_name(&rec.name, ts_secs);
+            if !by_name.contains_key(&conflict_name) {
+                let snap = Vga2CertRecord {
+                    id: current_meta.id,
+                    name: current_meta.name.clone(),
+                    description: current_meta.description.clone(),
+                    encoding: current_meta.encoding,
+                    fingerprint: current_meta.fingerprint.clone(),
+                    subject: current_meta.subject.clone(),
+                    issuer: current_meta.issuer.clone(),
+                    serial: current_meta.serial.clone(),
+                    not_before: current_meta.not_before,
+                    not_after: current_meta.not_after,
+                    key_id: current_meta.key_id,
+                    disabled: current_meta.disabled,
+                    expires_at: current_meta.expires_at,
+                    created_at: current_meta.created_at,
+                    updated_at: current_meta.updated_at,
+                    row_version: current_meta.row_version,
+                    leaf: body.leaf.clone(),
+                    chain: body.chain.clone(),
+                };
+                let _ = dst
+                    .create_cert(cert_create_dto(&snap, &conflict_name, snap.key_id)?)
+                    .await?;
+            }
+            let fresh = dst.get_cert_meta(current_meta.id).await?;
+            let dto = UpdateCertDto {
+                expected_row_version: fresh.row_version,
+                name: Some(rec.name.clone()),
+                description: rec.description.clone(),
+                encoding: Some(rec.encoding),
+                fingerprint: Some(rec.fingerprint.clone()),
+                subject: Some(rec.subject.clone()),
+                issuer: Some(rec.issuer.clone()),
+                serial: Some(rec.serial.clone()),
+                not_before: Some(format_rfc3339_micros(rec.not_before)?),
+                not_after: Some(format_rfc3339_micros(rec.not_after)?),
+                key_id: mapped_key_id,
+                leaf: Some(Base64Bytes(rec.leaf.clone())),
+                chain: Some(rec.chain.iter().map(|c| Base64Bytes(c.clone())).collect()),
+                cert_cipher: None,
+                seal_id: None,
+                key_id_dek: None,
+                outer_key_id: None,
+                disabled: Some(rec.disabled),
+                expires_at: match rec.expires_at {
+                    Some(ts) => Some(format_rfc3339_micros(ts)?),
+                    None => None,
+                },
+            };
+            let updated = dst.update_cert(current_meta.id, dto).await?;
+            by_name.insert(rec.name.clone(), updated);
+            report.certs_imported += 1;
+        } else {
+            let conflict_name = conflict_domain_name(&rec.name, ts_secs);
+            let _ = dst
+                .create_cert(cert_create_dto(rec, &conflict_name, mapped_key_id)?)
+                .await?;
+            report.certs_imported += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_key_is_utf8_safe_and_bounded() {
+        // Valid near-limit key: seven 128-byte groups + a 121-byte leaf = 1024 bytes.
+        let group = "é".repeat(64); // 128 bytes at 2 bytes/char
+        let mut long_base = (0..7).map(|_| group.as_str()).collect::<Vec<_>>().join("/");
+        long_base.push('/');
+        long_base.push_str(&"x".repeat(121));
+        assert_eq!(long_base.len(), MAX_SECRET_KEY_BYTES);
+        assert!(SecretKey::parse(&long_base).is_ok());
+        let mut existing = HashSet::new();
+        let candidate = build_conflict_key(&long_base, 1_700_000_000, &existing).unwrap();
+        assert!(candidate.len() <= MAX_SECRET_KEY_BYTES);
+        assert!(SecretKey::parse(&candidate).is_ok());
+        existing.insert(candidate.clone());
+        let second = build_conflict_key(&long_base, 1_700_000_000, &existing).unwrap();
+        assert_ne!(candidate, second);
+        assert!(SecretKey::parse(&second).is_ok());
+    }
+
+    #[test]
+    fn conflict_key_appends_timestamp_suffix() {
+        let existing = HashSet::new();
+        let candidate = build_conflict_key("prod/db", 42, &existing).unwrap();
+        assert_eq!(candidate, "prod/db-conflict-42");
+        assert_eq!(
+            build_conflict_path("prod/db", 42, &existing).unwrap(),
+            candidate
+        );
+    }
+
+    #[test]
+    fn hotp_counter_parse_and_replace() {
+        let uri = "otpauth://hotp/x?secret=ABC&counter=7";
+        assert_eq!(hotp_counter(uri), Some(7));
+        assert_eq!(
+            with_hotp_counter(uri, 9),
+            "otpauth://hotp/x?secret=ABC&counter=9"
+        );
+        assert_eq!(hotp_counter("otpauth://totp/x?secret=ABC"), None);
     }
 }

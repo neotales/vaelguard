@@ -2,18 +2,21 @@
 //!
 //! Supports:
 //! - [`RemoteClient`]: async HTTP client for `vaelguard-server` using session+CSRF or Bearer API key auth.
-//! - [`LocalVaultClient`]: standalone 1-file SQLite (`StoreKind::LocalSingleUser`) multi-vault client
-//!   with composite multi-factor unlock (`1..=8` AND-combined factors), rich local CRUD (groups,
+//! - [`LocalVaultClient`]: standalone 1-file SQLite singleton-vault client
+//!   (`StoreFormat::LocalSqlite`, exactly one vault per `.vgdb`) with composite
+//!   multi-factor unlock (`1..=8` AND-combined factors), rich local CRUD (groups,
 //!   KV tags, icons, attachments, custom fields, passkeys, TOTP/HOTP, agent policies), `VACUUM INTO`
 //!   backups, and [`generate_litestream_config`].
 //! - [`config`]: non-secret XDG `config.json` and multi-`.vgdb` profile management.
 //! - [`providers`]: hardware (`YubiKeyProvider`, `Fido2PrfProvider`) and OS keyring (`OsKeyringProvider`)
 //!   factor providers + two-phase discovery/unlock.
-//! - [`archive`]: `age` encrypted `VGA1` portable vault archive export/import.
-//! - [`merge`]: non-destructive `.vgdb` and `VGA1` merge engine.
+//! - [`archive`]: `age` encrypted `VGA2` portable vault archive export/import.
+//! - [`merge`]: non-destructive `.vgdb` and `VGA2` merge engine.
 //! - [`clipboard`]: timed keyed-BLAKE3-verified clipboard manager.
 //! - [`hibp`]: offline SHA-1 hashlist and strictly opt-in online HIBP k-anonymity range checks.
 //! - [`sync_vault`]: bidirectional local ↔ remote vault sync with non-destructive conflict copies.
+
+#![forbid(unsafe_code)]
 
 pub mod archive;
 pub mod clipboard;
@@ -32,9 +35,10 @@ pub mod vgdb1_io;
 
 pub use archive::{
     AgeExportTarget, AgeImportIdentity, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ITEMS,
-    MAX_SCRYPT_WORK_FACTOR, Vga1Archive, Vga1AttachmentRecord, Vga1CertMeta, Vga1FolderRecord,
-    Vga1IconRecord, Vga1KeyMeta, Vga1LinkRecord, Vga1SecretRecord, Vga1Tag, Vga1VaultHeader,
-    build_vga1_archive_from_vault, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
+    MAX_ARCHIVE_RECORD_BYTES, MAX_SCRYPT_WORK_FACTOR, VGA2_MAGIC, VGA2_VERSION, Vga2Archive,
+    Vga2AttachmentRecord, Vga2CertRecord, Vga2FieldRecord, Vga2GroupRecord, Vga2IconRecord,
+    Vga2KeyRecord, Vga2SecretRecord, Vga2Tag, Vga2TemplateRecord, Vga2VaultHeader,
+    build_vga2_archive_from_vault, decode_vga2_archive, decrypt_age_bytes, encode_vga2_archive,
     encrypt_age_bytes, export_vault_age, import_vault_age,
 };
 pub use clipboard::{
@@ -55,13 +59,15 @@ pub use hibp::{
     check_password_offline, check_password_offline_for_mode, check_password_online_hibp,
     check_password_online_hibp_for_mode,
 };
+pub use local::agent::parse_and_hash_agent_token;
 pub use local::{
     AttachmentMetaSummary, ImportBundleOutcome, ImportPassphraseSource, InitVgdbOptions,
-    KeyOrCertExportFormat, LocalVaultClient, VgdbContainerMode, generate_litestream_config,
+    KeyOrCertExportFormat, LocalSecretMetadataPatch, LocalSshIdentity, LocalVaultClient,
+    RevealedLocalField, RevealedLocalSecret, VgdbContainerMode, generate_litestream_config,
 };
 pub use merge::{
-    MergeReport, MergeStrategy, build_conflict_path, merge_vga1_archive, merge_vgdb,
-    merge_vgdb_with_options,
+    MergeReport, MergeStrategy, build_conflict_key, build_conflict_path, merge_vga2_archive,
+    merge_vgdb, merge_vgdb_with_options,
 };
 pub use providers::{
     FactorHintInfo, Fido2PrfProvider, Fido2TokenCliProvider, InMemoryKeyringProvider,
@@ -73,8 +79,10 @@ pub use providers::{
     upsert_slot_factor_hint,
 };
 pub use remote::{
-    AuthModeDto, RemoteClient, RemoteSearchHit, RemoteSearchQuery, RemoteSearchResponse,
-    RemoteSearchTag,
+    AuthModeDto, CreateVaultMemberDto, IconMetaDto, ListAttachmentsResponseDto,
+    MemberShareCreatedDto, MemberShareSummaryDto, MembershipDto, RemoteClient, RemoteSearchFacets,
+    RemoteSearchHit, RemoteSearchQuery, RemoteSearchResponse, RemoteSshIdentity,
+    RetiredTemplateDto, SearchResponseDto, SecretVersionDetailDto, UpdateVaultMemberDto,
 };
 pub use shell_trust::{
     MAX_EXPORTED_VARS_BYTES, MAX_EXPORTED_VARS_COUNT, MAX_SHELL_CONFIG_BYTES,

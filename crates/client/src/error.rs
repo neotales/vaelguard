@@ -53,6 +53,9 @@ pub enum ClientError {
     FipsDisallowed(&'static str),
     /// A passphrase is required to decrypt an encrypted key/bundle or encrypt an exported artifact.
     PassphraseRequired,
+    /// Operation is not supported by this client/store mode (e.g. a remote
+    /// `~<mount>` URI addressed to a local singleton vault).
+    Unsupported(&'static str),
 }
 
 impl fmt::Display for ClientError {
@@ -82,6 +85,7 @@ impl fmt::Display for ClientError {
             Self::PassphraseRequired => {
                 f.write_str("passphrase required for encrypted key or bundle")
             }
+            Self::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
         }
     }
 }
@@ -111,7 +115,21 @@ impl From<StoreError> for ClientError {
 
 impl From<OpenError> for ClientError {
     fn from(err: OpenError) -> Self {
-        Self::Open(err)
+        // Mark 2 store-mode/schema mismatches surface as the canonical
+        // `StoreError` categories so local clients fail closed uniformly
+        // (`remote_server` DBs and pre-Mark-2 schemas are never reinterpreted).
+        match err {
+            OpenError::StoreModeMismatch => Self::Store(StoreError::StoreModeMismatch),
+            OpenError::CorruptSchema => Self::Store(StoreError::CorruptSchema),
+            OpenError::UnsupportedSchemaVersion {
+                schema_version,
+                min_reader_version,
+            } => Self::Store(StoreError::UnsupportedSchemaVersion {
+                schema_version,
+                min_reader_version,
+            }),
+            other => Self::Open(other),
+        }
     }
 }
 

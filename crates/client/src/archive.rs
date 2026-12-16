@@ -1,12 +1,17 @@
-//! `VGA1` binary portable vault archive format and `neotales-age` encrypted import/export.
+//! `VGA2` binary portable vault archive format and `neotales-age` encrypted import/export.
 //!
-//! Supports:
+//! `VGA2` is a clean-slate Mark 2 format: the magic header is `"VGA2"` and
+//! pre-Mark-2 `VGA1` archives fail closed with [`ClientError::Decode`] instead
+//! of being misparsed. Supports:
 //! - Native `age` X25519 recipients/identities (`age1...` / `AGE-SECRET-KEY-1...`)
 //! - SSH recipients/identities (`ssh-ed25519` / `ssh-rsa`)
 //! - Scrypt passphrase encryption/decryption (work factor strictly capped `<= 20` against `DoS`)
 //! - Direct streaming encryption to `0600` temp file + `fsync` + atomic rename (zero plaintext temp files)
+//!
+//! The archive is built from (and merged into) the singleton
+//! [`LocalVaultClient`] vault.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufReader, Read, Write};
@@ -16,16 +21,14 @@ use neotales_age::{
     AgeArmor, AgeDecryptReader, AgeEncryptWriter, AgeIdentity, AgeReadOptions, AgeRecipient,
 };
 use sha2::{Digest, Sha256};
-use vaelguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
+use vaelguard_core::api::TemplateDto;
 use vaelguard_core::{
-    AttachmentMetaBody, CertEncoding, FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes,
-    KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes,
-    SecretLinkKind, SecretText, StoreError, Timestamp, VaultIcon, VaultIconKind, VaultKind,
-    VaultPath, VaultSecretKind, VaultSlug, VaultStore, floor_micros, format_rfc3339_micros,
-    timestamp_to_unix_micros, validate_and_normalize_icon, validate_icon_id, validate_tag_key,
-    validate_tag_value,
+    AttachmentKey, CertEncoding, FieldKey, FieldTypeHint, GroupPrefix, Id, KeyBody, KeyKind,
+    KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, MAX_PAYLOAD_BYTES, PathSegment, SecretBytes,
+    SecretKey, SecretText, Timestamp, VaultIconKind, VaultKind, VaultSlug, Vgpm2Codec,
+    Vgpm2Payload, floor_micros, timestamp_to_unix_micros, validate_and_normalize_icon,
+    validate_display_name, validate_domain_name, validate_icon_id, vgpm2_tag,
 };
-use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, VgEnvelope};
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -33,29 +36,35 @@ use crate::config::current_uid;
 use crate::config::validate_config_path;
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
-use crate::merge::{MergeReport, MergeStrategy, merge_vga1_archive};
+use crate::merge::{MergeReport, MergeStrategy, merge_vga2_archive};
 
-/// 4-byte `VGA1` binary archive magic header.
-pub const VGA1_MAGIC: [u8; 4] = *b"VGA1";
-/// Supported `VGA1` binary archive format version (`1`).
-pub const VGA1_VERSION: u8 = 1;
-/// Maximum uncompressed `VGA1` archive byte length (`64 MiB`).
+/// 4-byte `VGA2` binary archive magic header (clean-slate Mark 2 magic).
+pub const VGA2_MAGIC: [u8; 4] = *b"VGA2";
+/// Supported `VGA2` binary archive format version (`2`).
+pub const VGA2_VERSION: u8 = 2;
+/// Maximum uncompressed `VGA2` archive byte length (`64 MiB`).
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum number of items permitted in a `VGA1` archive (`10_000`).
+/// Maximum number of items permitted in a `VGA2` archive (`10_000`).
 pub const MAX_ARCHIVE_ITEMS: usize = 10_000;
-/// Maximum single `VGA1` record body length (`17 MiB`).
+/// Maximum single `VGA2` record body length (`17 MiB`).
 pub const MAX_ARCHIVE_RECORD_BYTES: usize = 17 * 1024 * 1024;
 /// Maximum accepted scrypt work factor (`log2(N) = 20`, 1 GiB RAM anti-DoS cap).
 pub const MAX_SCRYPT_WORK_FACTOR: u8 = 20;
 /// Maximum SSH identity file size read into memory (`64 KiB`).
 const MAX_SSH_IDENTITY_FILE_BYTES: usize = 64 * 1024;
+/// Maximum number of icon records in one archive.
+const MAX_ARCHIVE_ICONS: usize = 512;
+/// Maximum template JSON bytes in one record.
+const MAX_TEMPLATE_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 const REC_VAULT_HEADER: u8 = 0x01;
 const REC_ICON: u8 = 0x02;
-const REC_FOLDER: u8 = 0x03;
-const REC_ITEM: u8 = 0x04;
+const REC_GROUP: u8 = 0x03;
+const REC_SECRET: u8 = 0x04;
 const REC_ATTACHMENT: u8 = 0x05;
-const REC_LINK: u8 = 0x06;
+const REC_CERT: u8 = 0x06;
+const REC_KEY: u8 = 0x07;
+const REC_TEMPLATE: u8 = 0x08;
 const REC_END_OF_ARCHIVE: u8 = 0xFF;
 
 /// Export encryption target for [`export_vault_age`] / [`encrypt_age_bytes`].
@@ -113,9 +122,9 @@ impl fmt::Debug for AgeImportIdentity {
     }
 }
 
-/// `0x01` vault header record inside a `VGA1` archive.
+/// `0x01` vault header record inside a `VGA2` archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vga1VaultHeader {
+pub struct Vga2VaultHeader {
     /// Validated vault slug.
     pub slug: VaultSlug,
     /// Vault display name.
@@ -126,947 +135,848 @@ pub struct Vga1VaultHeader {
     pub description: Option<String>,
 }
 
-/// `0x02` icon record inside a `VGA1` archive.
+/// `0x02` icon record inside a `VGA2` archive.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Vga1IconRecord {
+pub struct Vga2IconRecord {
     /// Built-in slug or `UUIDv7` string.
     pub id: String,
     /// Built-in or custom PNG.
     pub kind: VaultIconKind,
-    /// Optional slug alias.
-    pub slug: Option<VaultSlug>,
-    /// Validated PNG bytes (empty for built-in).
-    pub bytes: Option<Vec<u8>>,
+    /// Validated canonical PNG bytes (`None` for built-in).
+    pub png_bytes: Option<Vec<u8>>,
     /// Creation timestamp.
     pub created_at: Timestamp,
 }
 
-impl fmt::Debug for Vga1IconRecord {
+impl fmt::Debug for Vga2IconRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1IconRecord")
+        f.debug_struct("Vga2IconRecord")
             .field("id", &self.id)
             .field("kind", &self.kind)
-            .field("slug", &self.slug)
-            .field("bytes_len", &self.bytes.as_ref().map(Vec::len))
+            .field("png_bytes_len", &self.png_bytes.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
 }
 
-/// `0x03` encrypted folder record inside a `VGA1` archive.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Vga1FolderRecord {
-    /// Source folder ID.
+/// `0x03` group record inside a `VGA2` archive.
+///
+/// Group names and slugs are plaintext metadata in Mark 2 (never sealed), so
+/// this record carries no secret material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vga2GroupRecord {
+    /// Source group ID.
     pub id: Id,
-    /// Optional parent folder ID.
+    /// Optional parent group ID.
     pub parent_id: Option<Id>,
     /// Optional icon ID.
     pub icon_id: Option<String>,
-    /// Decrypted folder name.
-    pub name: SecretText,
-    /// Decrypted folder icon hint text.
-    pub icon: SecretText,
-    /// Decrypted folder notes.
-    pub notes: SecretText,
+    /// Human display label.
+    pub name: String,
+    /// Validated path segment.
+    pub slug: String,
+    /// Canonical joined group prefix.
+    pub full_prefix: String,
+    /// Sibling ordering position.
+    pub sort_order: i64,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Optimistic concurrency version at export time.
+    pub row_version: u64,
 }
 
-impl fmt::Debug for Vga1FolderRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1FolderRecord")
-            .field("id", &self.id)
-            .field("parent_id", &self.parent_id)
-            .field("icon_id", &self.icon_id)
-            .field("name", &"[redacted]")
-            .finish_non_exhaustive()
+/// Exported strict `key=value` tag pair inside a [`Vga2SecretRecord`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vga2Tag {
+    /// Tag key (`[a-z0-9][a-z0-9._-]{0,63}`).
+    pub key: String,
+    /// Tag value (`1..=128` NFC bytes).
+    pub value: String,
+}
+
+impl Vga2Tag {
+    /// Tag key.
+    #[must_use]
+    pub fn tag_key(&self) -> &str {
+        &self.key
+    }
+
+    /// Tag value.
+    #[must_use]
+    pub fn tag_value(&self) -> &str {
+        &self.value
+    }
+
+    /// Convert into the wire [`vaelguard_core::api::SecretTagDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> vaelguard_core::api::SecretTagDto {
+        vaelguard_core::api::SecretTagDto {
+            key: self.key.clone(),
+            value: self.value.clone(),
+        }
     }
 }
 
-/// Exported tag pair inside a [`Vga1SecretRecord`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vga1Tag {
-    /// Tag key (`1..=64` bytes).
-    pub tag_key: String,
-    /// Optional tag value (`0..=128` bytes).
-    pub tag_value: Option<String>,
+/// Exported custom-field record inside a [`Vga2SecretRecord`] (value held zeroized).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Vga2FieldRecord {
+    /// Immutable field identifier.
+    pub field_id: Id,
+    /// Immutable field key (`[a-z][a-z0-9_]{0,63}`).
+    pub name: String,
+    /// Optional display label.
+    pub label: Option<String>,
+    /// Value type hint.
+    pub type_hint: FieldTypeHint,
+    /// Whether the field is stored sealed in the vault.
+    pub encrypted: bool,
+    /// Ordering position.
+    pub sort_order: i64,
+    /// Decrypted field value (zeroized on drop).
+    pub value: SecretText,
 }
 
-/// Exported key metadata inside a [`Vga1SecretRecord`], preserving `revoked_at` monotonically.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vga1KeyMeta {
-    /// Key usage classification.
-    pub key_usage: KeyUsage,
-    /// Visibility (`public` or `private`).
-    pub visibility: KeyVisibility,
-    /// Algorithm string.
-    pub algorithm: String,
-    /// Lowercase SHA-256 fingerprint.
-    pub fingerprint: String,
-    /// Optional public blob.
-    pub public_blob: Option<Vec<u8>>,
-    /// Optional comment.
-    pub comment: Option<String>,
-    /// Monotonic key revocation timestamp (`Some` means permanently revoked).
-    pub revoked_at: Option<Timestamp>,
+impl fmt::Debug for Vga2FieldRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vga2FieldRecord")
+            .field("field_id", &self.field_id)
+            .field("name", &self.name)
+            .field("label", &self.label)
+            .field("type_hint", &self.type_hint)
+            .field("encrypted", &self.encrypted)
+            .field("sort_order", &self.sort_order)
+            .field("value", &"[redacted]")
+            .finish()
+    }
 }
 
-/// Exported certificate metadata inside a [`Vga1SecretRecord`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vga1CertMeta {
-    /// Certificate encoding.
-    pub encoding: CertEncoding,
-    /// Fingerprint.
-    pub fingerprint: String,
-    /// Subject.
-    pub subject: String,
-    /// Issuer.
-    pub issuer: String,
-    /// Serial number.
-    pub serial: String,
-    /// Validity start.
-    pub not_before: Timestamp,
-    /// Validity end.
-    pub not_after: Timestamp,
-}
-
-/// `0x04` secret record inside a `VGA1` archive.
-pub struct Vga1SecretRecord {
+/// `0x04` secret record inside a `VGA2` archive (value/notes/fields zeroized).
+pub struct Vga2SecretRecord {
     /// Source secret ID.
     pub id: Id,
-    /// Optional source folder ID.
-    pub folder_id: Option<Id>,
-    /// Closed secret kind.
-    pub secret_kind: VaultSecretKind,
-    /// Validated hierarchical secret path.
-    pub path: VaultPath,
+    /// Optional source group ID.
+    pub group_id: Option<Id>,
+    /// Full canonical secret key (`group_prefix/leaf_key` or the leaf at root).
+    pub key: SecretKey,
+    /// Template identifier (`login`, `ssh`, ..., or `custom_<32 lowercase hex>`).
+    pub secret_type: String,
+    /// Pinned template revision.
+    pub template_revision: i64,
+    /// Plaintext URL, when set.
+    pub url: Option<String>,
+    /// Plaintext username, when set.
+    pub username: Option<String>,
     /// Optional icon ID.
     pub icon_id: Option<String>,
-    /// Decrypted title (`""` if absent).
-    pub title: SecretText,
-    /// Decrypted summary (`""` if absent).
-    pub summary: SecretText,
-    /// Secret metadata tags (from `SecretMetadataBody.tags`).
-    pub meta_tags: Vec<SecretText>,
-    /// Creation timestamp.
-    pub created_at: Timestamp,
-    /// Last update timestamp (used by `PreferNewer`).
-    pub updated_at: Timestamp,
-    /// Administrative disable flag.
+    /// Sibling ordering position.
+    pub sort_order: i64,
+    /// Whether the secret is administratively disabled.
     pub disabled: bool,
     /// Optional expiry timestamp.
     pub expires_at: Option<Timestamp>,
-    /// Indexed KV/plain tags (`vault_secret_tags`).
-    pub tags: Vec<Vga1Tag>,
-    /// Key metadata including monotonic `revoked_at` (when `secret_kind == Key`).
-    pub key_meta: Option<Vga1KeyMeta>,
-    /// Certificate metadata (when `secret_kind == Certificate`).
-    pub cert_meta: Option<Vga1CertMeta>,
-    /// Canonical `PayloadCodec::encode` bytes (zeroizing).
-    pub payload_bytes: SecretBytes,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp (used by `PreferNewer` merges).
+    pub updated_at: Timestamp,
+    /// Optimistic concurrency version at export time.
+    pub row_version: u64,
+    /// Primary plaintext value bytes (zeroizing).
+    pub value: SecretBytes,
+    /// Plaintext notes, when present (zeroizing).
+    pub notes: Option<SecretText>,
+    /// Custom fields with decrypted values (zeroizing).
+    pub fields: Vec<Vga2FieldRecord>,
+    /// Strict `key=value` tags.
+    pub tags: Vec<Vga2Tag>,
 }
 
-impl fmt::Debug for Vga1SecretRecord {
+impl fmt::Debug for Vga2SecretRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1SecretRecord")
+        f.debug_struct("Vga2SecretRecord")
             .field("id", &self.id)
-            .field("folder_id", &self.folder_id)
-            .field("secret_kind", &self.secret_kind)
-            .field("path", &self.path)
-            .field("title", &"[redacted]")
+            .field("group_id", &self.group_id)
+            .field("key", &self.key)
+            .field("secret_type", &self.secret_type)
+            .field("icon_id", &self.icon_id)
             .field("updated_at", &self.updated_at)
             .field("disabled", &self.disabled)
-            .field("payload_bytes", &"[redacted]")
+            .field("value", &"[redacted]")
+            .field("has_notes", &self.notes.is_some())
+            .field("field_count", &self.fields.len())
+            .field("tag_count", &self.tags.len())
             .finish_non_exhaustive()
     }
 }
 
-/// `0x05` attachment record inside a `VGA1` archive.
-pub struct Vga1AttachmentRecord {
+/// `0x05` attachment record inside a `VGA2` archive (data held zeroized).
+pub struct Vga2AttachmentRecord {
     /// Source attachment ID.
     pub id: Id,
     /// Owning source secret ID.
     pub secret_id: Id,
-    /// Attachment filename (`SecretText`).
-    pub filename: SecretText,
-    /// MIME content type.
-    pub content_type: String,
-    /// Plaintext SHA-256 digest.
+    /// Stable selector name (`#attachment:<name>`).
+    pub name: String,
+    /// Optional sanitized download basename.
+    pub filename: Option<String>,
+    /// Advisory media type.
+    pub media_type: Option<String>,
+    /// Ordering position.
+    pub sort_order: i64,
+    /// Plaintext SHA-256 digest (verified against `data` on decode).
     pub sha256: [u8; 32],
-    /// Raw plaintext attachment bytes (`<= 16 MiB`).
+    /// Plaintext attachment bytes (`<= 16 MiB`, zeroizing).
     pub data: SecretBytes,
-    /// Creation timestamp.
-    pub created_at: Timestamp,
 }
 
-impl fmt::Debug for Vga1AttachmentRecord {
+impl fmt::Debug for Vga2AttachmentRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1AttachmentRecord")
+        f.debug_struct("Vga2AttachmentRecord")
             .field("id", &self.id)
             .field("secret_id", &self.secret_id)
-            .field("filename", &"[redacted]")
-            .field("content_type", &self.content_type)
+            .field("name", &self.name)
+            .field("sort_order", &self.sort_order)
             .field("data_len", &self.data.len())
             .finish_non_exhaustive()
     }
 }
 
-/// `0x06` directional secret link record inside a `VGA1` archive.
+/// `0x06` standalone certificate record inside a `VGA2` archive (public material only).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vga1LinkRecord {
-    /// Link kind.
-    pub link_kind: SecretLinkKind,
-    /// Source secret ID.
-    pub source_id: Id,
-    /// Source secret kind.
-    pub source_kind: VaultSecretKind,
-    /// Target secret ID.
-    pub target_id: Id,
-    /// Target secret kind.
-    pub target_kind: VaultSecretKind,
+pub struct Vga2CertRecord {
+    /// Source cert ID.
+    pub id: Id,
+    /// Per-vault cert label.
+    pub name: String,
+    /// Optional description.
+    pub description: Option<String>,
+    /// Certificate encoding.
+    pub encoding: CertEncoding,
+    /// SHA-256 hex fingerprint.
+    pub fingerprint: String,
+    /// Certificate subject.
+    pub subject: String,
+    /// Certificate issuer.
+    pub issuer: String,
+    /// Certificate serial.
+    pub serial: String,
+    /// Validity start.
+    pub not_before: Timestamp,
+    /// Validity end.
+    pub not_after: Timestamp,
+    /// Optional paired standalone key ID (source-vault identifier).
+    pub key_id: Option<Id>,
+    /// Whether the cert is administratively disabled.
+    pub disabled: bool,
+    /// Optional expiry timestamp.
+    pub expires_at: Option<Timestamp>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Optimistic concurrency version at export time.
+    pub row_version: u64,
+    /// Public leaf certificate bytes.
+    pub leaf: Vec<u8>,
+    /// Public intermediate/root chain entries.
+    pub chain: Vec<Vec<u8>>,
 }
 
-/// Decoded `VGA1` vault archive (redacted `Debug`).
-pub struct Vga1Archive {
+/// `0x07` standalone key record inside a `VGA2` archive.
+///
+/// `body_bytes` is the `VGPM2` tag-`5` encoded [`KeyBody`] (zeroizing); it is
+/// `None` for public keys and for revoked private keys whose material can no
+/// longer be revealed (the monotonic `revoked_at` is still preserved).
+pub struct Vga2KeyRecord {
+    /// Source key ID.
+    pub id: Id,
+    /// Per-vault key label.
+    pub name: String,
+    /// Optional description.
+    pub description: Option<String>,
+    /// Key usage classification.
+    pub key_usage: KeyUsage,
+    /// Optional concrete key algorithm kind.
+    pub key_kind: Option<KeyKind>,
+    /// Visibility (`public` or `private`).
+    pub visibility: KeyVisibility,
+    /// Algorithm label.
+    pub algorithm: String,
+    /// SHA-256 hex fingerprint.
+    pub fingerprint: String,
+    /// Optional public key blob.
+    pub public_blob: Option<Vec<u8>>,
+    /// Optional non-secret comment.
+    pub comment: Option<String>,
+    /// Whether the key is administratively disabled.
+    pub disabled: bool,
+    /// Monotonic revocation timestamp (`Some` means permanently revoked).
+    pub revoked_at: Option<Timestamp>,
+    /// Optional expiry timestamp.
+    pub expires_at: Option<Timestamp>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Optimistic concurrency version at export time.
+    pub row_version: u64,
+    /// `VGPM2`-encoded key body (zeroizing, redacted in `Debug`).
+    pub body_bytes: Option<SecretBytes>,
+}
+
+impl fmt::Debug for Vga2KeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vga2KeyRecord")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key_usage", &self.key_usage)
+            .field("visibility", &self.visibility)
+            .field("algorithm", &self.algorithm)
+            .field("fingerprint", &self.fingerprint)
+            .field("revoked_at", &self.revoked_at)
+            .field("has_body", &self.body_bytes.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `0x08` template record inside a `VGA2` archive (wire DTO, JSON-encoded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vga2TemplateRecord {
+    /// Template revision DTO (no secret material).
+    pub dto: TemplateDto,
+}
+
+/// Decoded `VGA2` vault archive (redacted `Debug`).
+pub struct Vga2Archive {
     /// Export timestamp.
     pub exported_at: Timestamp,
     /// Vault metadata header.
-    pub vault: Vga1VaultHeader,
-    /// Icons referenced by folders/secrets.
-    pub icons: Vec<Vga1IconRecord>,
-    /// Folders in the exported vault.
-    pub folders: Vec<Vga1FolderRecord>,
+    pub vault: Vga2VaultHeader,
+    /// Icons referenced by groups/secrets.
+    pub icons: Vec<Vga2IconRecord>,
+    /// Groups in the exported vault.
+    pub groups: Vec<Vga2GroupRecord>,
     /// Secret entries in the exported vault.
-    pub items: Vec<Vga1SecretRecord>,
-    /// Encrypted-at-rest attachment plaintexts (re-sealed on import).
-    pub attachments: Vec<Vga1AttachmentRecord>,
-    /// Directional secret links.
-    pub links: Vec<Vga1LinkRecord>,
+    pub secrets: Vec<Vga2SecretRecord>,
+    /// Attachment plaintexts (re-sealed on import).
+    pub attachments: Vec<Vga2AttachmentRecord>,
+    /// Standalone certificates.
+    pub certs: Vec<Vga2CertRecord>,
+    /// Standalone keys.
+    pub keys: Vec<Vga2KeyRecord>,
+    /// Secret template revisions.
+    pub templates: Vec<Vga2TemplateRecord>,
 }
 
-impl fmt::Debug for Vga1Archive {
+impl fmt::Debug for Vga2Archive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1Archive")
+        f.debug_struct("Vga2Archive")
             .field("exported_at", &self.exported_at)
             .field("vault", &self.vault)
             .field("icons_len", &self.icons.len())
-            .field("folders_len", &self.folders.len())
-            .field("items_len", &self.items.len())
+            .field("groups_len", &self.groups.len())
+            .field("secrets_len", &self.secrets.len())
             .field("attachments_len", &self.attachments.len())
-            .field("links_len", &self.links.len())
+            .field("certs_len", &self.certs.len())
+            .field("keys_len", &self.keys.len())
+            .field("templates_len", &self.templates.len())
             .finish()
     }
 }
 
-impl Vga1SecretRecord {
-    /// Convert key metadata into [`KeyMetaInputDto`] for re-creation.
+impl Vga2Archive {
+    /// Total number of records across all collections (bounded by [`MAX_ARCHIVE_ITEMS`]).
     #[must_use]
-    pub fn key_meta_input(&self) -> Option<KeyMetaInputDto> {
-        self.key_meta.as_ref().map(|km| KeyMetaInputDto {
-            key_usage: km.key_usage,
-            key_kind: None,
-            visibility: km.visibility,
-            algorithm: km.algorithm.clone(),
-            fingerprint: km.fingerprint.clone(),
-            public_blob: km.public_blob.clone().map(Base64Bytes),
-            comment: km.comment.clone(),
-        })
-    }
-
-    /// Convert cert metadata into [`CertMetaInputDto`] for re-creation.
-    ///
-    /// # Errors
-    /// Returns [`ClientError::Decode`] if timestamp formatting fails.
-    pub fn cert_meta_input(&self) -> Result<Option<CertMetaInputDto>, ClientError> {
-        self.cert_meta
-            .as_ref()
-            .map(|cm| {
-                Ok(CertMetaInputDto {
-                    encoding: Some(cm.encoding),
-                    fingerprint: Some(cm.fingerprint.clone()),
-                    subject: cm.subject.clone(),
-                    issuer: cm.issuer.clone(),
-                    serial: cm.serial.clone(),
-                    not_before: format_rfc3339_micros(cm.not_before)?,
-                    not_after: format_rfc3339_micros(cm.not_after)?,
-                })
-            })
-            .transpose()
+    pub fn item_count(&self) -> usize {
+        self.icons.len()
+            + self.groups.len()
+            + self.secrets.len()
+            + self.attachments.len()
+            + self.certs.len()
+            + self.keys.len()
+            + self.templates.len()
     }
 }
 
-/// Extract an unlocked vault into an in-memory [`Vga1Archive`] ready for `VGA1` + `age` encoding.
+/// Extract the singleton vault into an in-memory [`Vga2Archive`] ready for `VGA2` + `age` encoding.
 ///
 /// # Errors
-/// Returns [`ClientError`] on lock, decryption failure, or DB failure.
+/// Returns [`ClientError`] on lock, decryption failure, or DB failure, and
+/// [`ClientError::InvalidInput`] when the vault exceeds the archive bounds.
 #[allow(clippy::too_many_lines)]
-pub async fn build_vga1_archive_from_vault(
+pub async fn build_vga2_archive_from_vault(
     client: &LocalVaultClient,
-    vault_id: Id,
-) -> Result<Vga1Archive, ClientError> {
-    let vault = client.get_vault(vault_id).await?;
-    let tenant_id = client.tenant_id();
+) -> Result<Vga2Archive, ClientError> {
+    let vault = client.vault().await?;
     let exported_at = floor_micros(Timestamp::now_utc())?;
 
-    let icons_raw = client.store().list_icons(tenant_id, vault_id).await?;
-    let mut running_bytes: usize = 15 + 5 + 128; // header + EndOfArchive + vault header headroom
-    let mut icons = Vec::with_capacity(icons_raw.len());
-    for ic in icons_raw {
-        let icon_bytes_len = ic.bytes.as_ref().map_or(0, Vec::len);
+    let mut running_bytes: usize = 15 + 5 + 256; // header + EndOfArchive + vault header headroom
+    let mut icons = Vec::new();
+    for ic in client.list_icons().await? {
+        let icon_bytes_len = ic.png_bytes.as_ref().map_or(0, Vec::len);
         running_bytes = running_bytes
-            .checked_add(32 + ic.id.len() + icon_bytes_len)
+            .checked_add(48 + ic.id.len() + icon_bytes_len)
             .filter(|&b| b <= MAX_ARCHIVE_BYTES)
             .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        icons.push(Vga1IconRecord {
+        icons.push(Vga2IconRecord {
             id: ic.id,
             kind: ic.kind,
-            slug: ic.slug,
-            bytes: ic.bytes,
+            png_bytes: ic.png_bytes,
             created_at: ic.created_at,
         });
     }
 
-    let key_slots = client.store().list_key_slots(tenant_id, vault_id).await?;
-    let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
-    let open_limits = client.open_limits();
-
-    let folders_raw = client
-        .store()
-        .list_folders(tenant_id, vault_id, false)
-        .await?;
-    let mut folders = Vec::with_capacity(folders_raw.len());
-    for f in folders_raw {
-        let dek = client.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
-        let aad =
-            ContextAad::folder_label(f.tenant_id, f.vault_id, f.id, f.dek_epoch, f.row_version)?;
-        let (_hdr, pt) = VgEnvelope::open(
-            KeyMaterial::Symmetric(dek),
-            KeyKind::SymmetricKey,
-            &open_limits,
-            &aad,
-            &f.label_cipher,
-        )?;
-        let Payload::FolderLabel(label) = PayloadCodec::decode(pt.expose())? else {
-            return Err(ClientError::Store(StoreError::Corrupt));
-        };
+    let mut groups = Vec::new();
+    for g in client.list_groups().await? {
         running_bytes = running_bytes
-            .checked_add(48 + label.name.len() + label.icon.len() + label.notes.len())
+            .checked_add(96 + g.name.len() + g.full_prefix.as_str().len())
             .filter(|&b| b <= MAX_ARCHIVE_BYTES)
             .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        folders.push(Vga1FolderRecord {
-            id: f.id,
-            parent_id: f.parent_id,
-            icon_id: f.icon_id,
-            name: label.name,
-            icon: label.icon,
-            notes: label.notes,
+        groups.push(Vga2GroupRecord {
+            id: g.id,
+            parent_id: g.parent_id,
+            icon_id: g.icon_id,
+            name: g.name,
+            slug: g.slug.as_str().to_owned(),
+            full_prefix: g.full_prefix.as_str().to_owned(),
+            sort_order: g.sort_order,
+            created_at: g.created_at,
+            updated_at: g.updated_at,
+            row_version: g.row_version,
         });
     }
 
-    let items_raw = client
-        .store()
-        .list_secrets(tenant_id, vault_id, false)
-        .await?;
-    if items_raw.len() > MAX_ARCHIVE_ITEMS {
+    let secrets_raw = client.list_secrets(false).await?;
+    if secrets_raw.len() > MAX_ARCHIVE_ITEMS {
         return Err(ClientError::InvalidInput("vault exceeds max archive items"));
     }
-
-    let mut items = Vec::with_capacity(items_raw.len());
+    let prefixes = client.group_prefix_map().await?;
+    let mut secrets = Vec::with_capacity(secrets_raw.len());
     let mut attachments = Vec::new();
-    for item in items_raw {
-        let dek = client.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, item.dek_epoch)?;
-        let meta_aad = ContextAad::secret_metadata(
-            item.tenant_id,
-            item.vault_id,
-            item.folder_id,
-            item.secret_kind,
-            item.id,
-            item.dek_epoch,
-            item.row_version,
-        )?;
-        let (_hdr, meta_pt) = VgEnvelope::open(
-            KeyMaterial::Symmetric(dek),
-            KeyKind::SymmetricKey,
-            &open_limits,
-            &meta_aad,
-            &item.metadata_cipher,
-        )?;
-        let Payload::SecretMetadata(meta_body) = PayloadCodec::decode(meta_pt.expose())? else {
-            return Err(ClientError::Store(StoreError::Corrupt));
-        };
-
-        let key_meta = if item.secret_kind == VaultSecretKind::Key {
-            match client
-                .store()
-                .read_key_meta(tenant_id, vault_id, item.id)
-                .await
-            {
-                Ok(km) => Some(Vga1KeyMeta {
-                    key_usage: km.key_usage,
-                    visibility: km.visibility,
-                    algorithm: km.algorithm,
-                    fingerprint: km.fingerprint,
-                    public_blob: km.public_blob,
-                    comment: km.comment,
-                    revoked_at: km.revoked_at,
-                }),
-                Err(StoreError::NotFound) => None,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            None
-        };
-
-        let cert_meta = if item.secret_kind == VaultSecretKind::Certificate {
-            match client
-                .store()
-                .read_cert_meta(tenant_id, vault_id, item.id)
-                .await
-            {
-                Ok(cm) => Some(Vga1CertMeta {
-                    encoding: cm.encoding,
-                    fingerprint: cm.fingerprint,
-                    subject: cm.subject,
-                    issuer: cm.issuer,
-                    serial: cm.serial,
-                    not_before: cm.not_before,
-                    not_after: cm.not_after,
-                }),
-                Err(StoreError::NotFound) => None,
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            None
-        };
-
-        let payload_bytes = match client
-            .reveal_secret_payload_raw(vault_id, item.id, None, false)
-            .await
-        {
-            Ok(payload) => SecretBytes::from_slice(PayloadCodec::encode(&payload)?.expose()),
-            Err(ClientError::KeyRevoked) => {
-                // Key is revoked: export a public placeholder payload while preserving `key_meta.revoked_at`.
-                let km = key_meta.as_ref().ok_or(ClientError::KeyRevoked)?;
-                let placeholder = match km.key_usage {
-                    KeyUsage::Ssh => {
-                        let ssh_parsed = km.public_blob.as_ref().and_then(|blob| {
-                            let alg = if km.algorithm.contains("ed25519") {
-                                Some(vaelguard_core::SshKeyAlg::Ed25519)
-                            } else if km.algorithm.contains("ecdsa")
-                                || km.algorithm.contains("nistp256")
-                            {
-                                Some(vaelguard_core::SshKeyAlg::EcdsaNistP256)
-                            } else if km.algorithm.contains("rsa") {
-                                Some(vaelguard_core::SshKeyAlg::Rsa)
-                            } else {
-                                None
-                            }?;
-                            Some(Payload::Key(KeyBody {
-                                key_usage: KeyUsage::Ssh,
-                                visibility: KeyVisibility::Public,
-                                algorithm: km.algorithm.clone(),
-                                format: KeyBodyFormat::SshParsed {
-                                    alg,
-                                    pub_blob: blob.clone(),
-                                    comment: km.comment.clone().unwrap_or_default(),
-                                    private: None,
-                                },
-                            }))
-                        });
-                        ssh_parsed.unwrap_or_else(|| {
-                            Payload::Key(KeyBody {
-                                key_usage: KeyUsage::Signing,
-                                visibility: KeyVisibility::Public,
-                                algorithm: km.algorithm.clone(),
-                                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
-                                    b"revoked-key",
-                                )),
-                            })
-                        })
-                    }
-                    other => Payload::Key(KeyBody {
-                        key_usage: other,
-                        visibility: KeyVisibility::Public,
-                        algorithm: km.algorithm.clone(),
-                        format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"revoked-key")),
-                    }),
-                };
-                SecretBytes::from_slice(PayloadCodec::encode(&placeholder)?.expose())
-            }
-            Err(e) => return Err(e),
-        };
-
-        let tags_raw = client
-            .store()
-            .list_secret_tags(tenant_id, vault_id, item.id)
-            .await?;
-        let tags = tags_raw
-            .into_iter()
-            .map(|t| Vga1Tag {
-                tag_key: t.tag_key,
-                tag_value: t.tag_value,
-            })
-            .collect();
-
-        let att_metas = client.list_secret_attachments(vault_id, item.id).await?;
-        for am in att_metas {
-            running_bytes = running_bytes
-                .checked_add(128 + usize::try_from(am.byte_len).unwrap_or(usize::MAX))
-                .filter(|&b| b <= MAX_ARCHIVE_BYTES)
-                .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-            let (summary, data) = client.get_secret_attachment(vault_id, am.id).await?;
-            attachments.push(Vga1AttachmentRecord {
-                id: summary.id,
-                secret_id: summary.secret_id,
-                filename: summary.filename,
-                content_type: summary.content_type,
-                sha256: summary.sha256,
-                data,
-                created_at: summary.created_at,
+    for secret in secrets_raw {
+        let key = LocalVaultClient::secret_key_for(&secret, &prefixes)
+            .ok_or(ClientError::Store(vaelguard_core::StoreError::Corrupt))?;
+        let revealed = client.reveal_secret(secret.id).await?;
+        let mut fields = Vec::new();
+        for row in client.list_secret_fields(secret.id).await? {
+            let text = client.field_text(secret.id, &row).await?;
+            fields.push(Vga2FieldRecord {
+                field_id: row.field_id,
+                name: row.field_key.as_str().to_owned(),
+                label: row.label.clone(),
+                type_hint: row.type_hint,
+                encrypted: row.storage == vaelguard_core::FieldStorage::Sealed,
+                sort_order: row.sort_order,
+                value: text,
             });
         }
-
-        let item_est = 128
-            + item.path.as_str().len()
-            + meta_body.title.len()
-            + meta_body.summary.len()
-            + payload_bytes.len();
+        let tags = client
+            .list_secret_tags(secret.id)
+            .await?
+            .into_iter()
+            .map(|t| Vga2Tag {
+                key: t.tag_key,
+                value: t.tag_value,
+            })
+            .collect();
+        for meta in client.list_secret_attachments(secret.id).await? {
+            let data = client
+                .reveal_secret_attachment(secret.id, meta.attachment_id)
+                .await?;
+            running_bytes = running_bytes
+                .checked_add(128 + data.len())
+                .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+                .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+            let sha256: [u8; 32] = Sha256::digest(data.expose()).into();
+            attachments.push(Vga2AttachmentRecord {
+                id: meta.attachment_id,
+                secret_id: meta.secret_id,
+                name: meta.name.as_str().to_owned(),
+                filename: meta.filename,
+                media_type: meta.media_type,
+                sort_order: meta.sort_order,
+                sha256,
+                data,
+            });
+        }
         running_bytes = running_bytes
-            .checked_add(item_est)
+            .checked_add(
+                128 + key.as_str().len()
+                    + revealed.value.len()
+                    + revealed.notes.as_ref().map_or(0, |n| n.as_bytes().len()),
+            )
             .filter(|&b| b <= MAX_ARCHIVE_BYTES)
             .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-
-        items.push(Vga1SecretRecord {
-            id: item.id,
-            folder_id: item.folder_id,
-            secret_kind: item.secret_kind,
-            path: item.path,
-            icon_id: item.icon_id,
-            title: meta_body.title,
-            summary: meta_body.summary,
-            meta_tags: meta_body.tags,
-            created_at: item.created_at,
-            updated_at: item.updated_at,
-            disabled: item.disabled,
-            expires_at: item.expires_at,
+        secrets.push(Vga2SecretRecord {
+            id: secret.id,
+            group_id: secret.group_id,
+            key,
+            secret_type: secret.secret_type,
+            template_revision: secret.template_revision,
+            url: secret.url,
+            username: secret.username,
+            icon_id: secret.icon_id,
+            sort_order: secret.sort_order,
+            disabled: secret.disabled,
+            expires_at: secret.expires_at,
+            created_at: secret.created_at,
+            updated_at: secret.updated_at,
+            row_version: secret.row_version,
+            value: revealed.value,
+            notes: revealed.notes,
+            fields,
             tags,
-            key_meta,
-            cert_meta,
-            payload_bytes,
         });
     }
 
-    let links_raw = client.store().list_vault_links(tenant_id, vault_id).await?;
-    running_bytes = running_bytes
-        .checked_add(links_raw.len().saturating_mul(40))
-        .filter(|&b| b <= MAX_ARCHIVE_BYTES)
-        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-    let _ = running_bytes;
-    let links = links_raw
-        .into_iter()
-        .map(|l| Vga1LinkRecord {
-            link_kind: l.link_kind,
-            source_id: l.source_id,
-            source_kind: l.source_kind,
-            target_id: l.target_id,
-            target_kind: l.target_kind,
-        })
-        .collect();
+    let mut certs = Vec::new();
+    for meta in client.list_certs(false).await? {
+        let body = client.reveal_cert(meta.id).await?;
+        running_bytes = running_bytes
+            .checked_add(256 + body.leaf.len() + body.chain.iter().map(Vec::len).sum::<usize>())
+            .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        certs.push(Vga2CertRecord {
+            id: meta.id,
+            name: meta.name,
+            description: meta.description,
+            encoding: meta.encoding,
+            fingerprint: meta.fingerprint,
+            subject: meta.subject,
+            issuer: meta.issuer,
+            serial: meta.serial,
+            not_before: meta.not_before,
+            not_after: meta.not_after,
+            key_id: meta.key_id,
+            disabled: meta.disabled,
+            expires_at: meta.expires_at,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+            row_version: meta.row_version,
+            leaf: body.leaf,
+            chain: body.chain,
+        });
+    }
 
-    Ok(Vga1Archive {
+    let mut keys = Vec::new();
+    for meta in client.list_keys(false).await? {
+        // Revoked private keys cannot be revealed; preserve the monotonic
+        // `revoked_at` with no body instead of failing the whole export.
+        let body_bytes = if meta.visibility == KeyVisibility::Private && meta.revoked_at.is_none() {
+            let body: KeyBody = client.reveal_key(meta.id).await?;
+            Some(Vgpm2Codec::encode(&Vgpm2Payload::Key(body))?)
+        } else {
+            None
+        };
+        running_bytes = running_bytes
+            .checked_add(
+                256 + body_bytes.as_ref().map_or(0, SecretBytes::len)
+                    + meta.public_blob.as_ref().map_or(0, Vec::len),
+            )
+            .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        keys.push(Vga2KeyRecord {
+            id: meta.id,
+            name: meta.name,
+            description: meta.description,
+            key_usage: meta.key_usage,
+            key_kind: meta.key_kind,
+            visibility: meta.visibility,
+            algorithm: meta.algorithm,
+            fingerprint: meta.fingerprint,
+            public_blob: meta.public_blob,
+            comment: meta.comment,
+            disabled: meta.disabled,
+            revoked_at: meta.revoked_at,
+            expires_at: meta.expires_at,
+            created_at: meta.created_at,
+            updated_at: meta.updated_at,
+            row_version: meta.row_version,
+            body_bytes,
+        });
+    }
+
+    let mut templates = Vec::new();
+    for manifest in client.list_templates(false).await? {
+        templates.push(Vga2TemplateRecord {
+            dto: TemplateDto::from_manifest(&manifest),
+        });
+    }
+
+    let archive = Vga2Archive {
         exported_at,
-        vault: Vga1VaultHeader {
+        vault: Vga2VaultHeader {
             slug: vault.slug,
             name: vault.name,
             kind: vault.vault_kind,
             description: vault.description,
         },
         icons,
-        folders,
-        items,
+        groups,
+        secrets,
         attachments,
-        links,
-    })
+        certs,
+        keys,
+        templates,
+    };
+    if archive.item_count() > MAX_ARCHIVE_ITEMS {
+        return Err(ClientError::InvalidInput("vault exceeds max archive items"));
+    }
+    Ok(archive)
 }
 
-/// Encode a [`Vga1Archive`] into a single exact-sized zeroizing `VGA1` binary buffer (`<= 64 MiB`,
-/// zero heap reallocations after writing secrets).
+/// Encode a [`Vga2Archive`] into a single zeroizing `VGA2` binary buffer (`<= 64 MiB`).
 ///
 /// # Errors
 /// Returns [`ClientError`] on oversized archive or invalid fields.
-#[allow(clippy::too_many_lines)]
-pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    if archive.items.len() > MAX_ARCHIVE_ITEMS {
+pub fn encode_vga2_archive(archive: &Vga2Archive) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    if archive.item_count() > MAX_ARCHIVE_ITEMS {
         return Err(ClientError::InvalidInput("archive item limit exceeded"));
     }
-
     let exported_at_micros = timestamp_to_unix_micros(archive.exported_at)?;
 
-    let check_u16 = |len: usize| -> Result<usize, ClientError> {
-        u16::try_from(len)
-            .map(|_| len)
-            .map_err(|_| ClientError::InvalidInput("field exceeds u16"))
-    };
-    let check_u32 = |len: usize| -> Result<usize, ClientError> {
-        u32::try_from(len)
-            .map(|_| len)
-            .map_err(|_| ClientError::InvalidInput("field exceeds u32"))
-    };
-    let check_rec = |len: usize| -> Result<usize, ClientError> {
-        if len > MAX_ARCHIVE_RECORD_BYTES {
-            return Err(ClientError::InvalidInput("archive record exceeds bound"));
-        }
-        let _ = u32::try_from(len)
-            .map_err(|_| ClientError::InvalidInput("archive record too large"))?;
-        Ok(len)
-    };
-    let opt_u16_str_len = |s: Option<&str>| -> Result<usize, ClientError> {
-        match s {
-            Some(v) => Ok(1 + 2 + check_u16(v.len())?),
-            None => Ok(1),
-        }
-    };
-
-    let mut total_len: usize = 15; // magic(4) + version(1) + flags(2) + exported_at(8)
-
-    // 0x01 VaultHeader size
-    let vault_rec_len = check_rec(
-        2 + check_u16(archive.vault.slug.as_str().len())?
-            + 2
-            + check_u16(archive.vault.name.len())?
-            + 1
-            + opt_u16_str_len(archive.vault.description.as_deref())?,
-    )?;
-    total_len = total_len
-        .checked_add(5 + vault_rec_len)
-        .filter(|&n| n <= MAX_ARCHIVE_BYTES)
-        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-
-    // 0x02 IconRecord sizes
-    let mut icon_rec_lens = Vec::with_capacity(archive.icons.len());
+    let mut records: Vec<(u8, Zeroizing<Vec<u8>>)> = Vec::new();
+    let vault_rec = encode_vault_header_record(archive)?;
+    records.push((REC_VAULT_HEADER, vault_rec));
     for ic in &archive.icons {
-        let bytes_len = ic.bytes.as_deref().unwrap_or(&[]).len();
-        let rec_len = check_rec(
-            2 + check_u16(ic.id.len())?
-                + 1
-                + opt_u16_str_len(ic.slug.as_ref().map(VaultSlug::as_str))?
-                + 4
-                + check_u32(bytes_len)?
-                + 8,
-        )?;
-        let _ = timestamp_to_unix_micros(ic.created_at)?;
-        total_len = total_len
-            .checked_add(5 + rec_len)
-            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
-            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        icon_rec_lens.push(rec_len);
+        records.push((REC_ICON, encode_icon_record(ic)?));
+    }
+    for g in &archive.groups {
+        records.push((REC_GROUP, encode_group_record(g)?));
+    }
+    for s in &archive.secrets {
+        records.push((REC_SECRET, encode_secret_record(s)?));
+    }
+    for a in &archive.attachments {
+        records.push((REC_ATTACHMENT, encode_attachment_record(a)?));
+    }
+    for c in &archive.certs {
+        records.push((REC_CERT, encode_cert_record(c)?));
+    }
+    for k in &archive.keys {
+        records.push((REC_KEY, encode_key_record(k)?));
+    }
+    for t in &archive.templates {
+        records.push((REC_TEMPLATE, encode_template_record(t)?));
     }
 
-    // 0x03 FolderRecord sizes (pre-encode folder labels into SecretBytes)
-    let mut encoded_folder_labels = Vec::with_capacity(archive.folders.len());
-    let mut folder_rec_lens = Vec::with_capacity(archive.folders.len());
-    for f in &archive.folders {
-        let label_bytes = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
-            name: f.name.clone(),
-            icon: f.icon.clone(),
-            notes: f.notes.clone(),
-        }))?;
-        let rec_len = check_rec(
-            16 + if f.parent_id.is_some() { 17 } else { 1 }
-                + opt_u16_str_len(f.icon_id.as_deref())?
-                + 4
-                + check_u32(label_bytes.expose().len())?,
-        )?;
+    let mut total_len: usize = 15 + 5; // header + EndOfArchive
+    for (_tag, body) in &records {
         total_len = total_len
-            .checked_add(5 + rec_len)
+            .checked_add(5 + body.len())
             .filter(|&n| n <= MAX_ARCHIVE_BYTES)
             .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        encoded_folder_labels.push(label_bytes);
-        folder_rec_lens.push(rec_len);
     }
 
-    // 0x04 ItemRecord sizes
-    let mut item_rec_lens = Vec::with_capacity(archive.items.len());
-    for it in &archive.items {
-        let _ = u16::try_from(it.meta_tags.len())
-            .map_err(|_| ClientError::InvalidInput("too many meta tags"))?;
-        let _ = u16::try_from(it.tags.len())
-            .map_err(|_| ClientError::InvalidInput("too many item tags"))?;
-        let _ = timestamp_to_unix_micros(it.created_at)?;
-        let _ = timestamp_to_unix_micros(it.updated_at)?;
-        if let Some(exp) = it.expires_at {
-            let _ = timestamp_to_unix_micros(exp)?;
-        }
-
-        let mut rec_len = 16
-            + if it.folder_id.is_some() { 17 } else { 1 }
-            + 1
-            + 2
-            + check_u16(it.path.as_str().len())?
-            + opt_u16_str_len(it.icon_id.as_deref())?
-            + 2
-            + check_u16(it.title.as_bytes().len())?
-            + 2
-            + check_u16(it.summary.as_bytes().len())?
-            + 2;
-        for mt in &it.meta_tags {
-            rec_len += 2 + check_u16(mt.as_bytes().len())?;
-        }
-        rec_len += 8 + 8 + 1 + if it.expires_at.is_some() { 9 } else { 1 } + 2;
-        for t in &it.tags {
-            rec_len += 2 + check_u16(t.tag_key.len())? + opt_u16_str_len(t.tag_value.as_deref())?;
-        }
-        rec_len += match &it.key_meta {
-            Some(km) => {
-                if let Some(ts) = km.revoked_at {
-                    let _ = timestamp_to_unix_micros(ts)?;
-                }
-                1 + 1
-                    + 1
-                    + 2
-                    + check_u16(km.algorithm.len())?
-                    + 2
-                    + check_u16(km.fingerprint.len())?
-                    + match &km.public_blob {
-                        Some(b) => 1 + 4 + check_u32(b.len())?,
-                        None => 1,
-                    }
-                    + opt_u16_str_len(km.comment.as_deref())?
-                    + if km.revoked_at.is_some() { 9 } else { 1 }
-            }
-            None => 1,
-        };
-        rec_len += match &it.cert_meta {
-            Some(cm) => {
-                let _ = timestamp_to_unix_micros(cm.not_before)?;
-                let _ = timestamp_to_unix_micros(cm.not_after)?;
-                1 + 1
-                    + 2
-                    + check_u16(cm.fingerprint.len())?
-                    + 2
-                    + check_u16(cm.subject.len())?
-                    + 2
-                    + check_u16(cm.issuer.len())?
-                    + 2
-                    + check_u16(cm.serial.len())?
-                    + 8
-                    + 8
-            }
-            None => 1,
-        };
-        rec_len += 4 + check_u32(it.payload_bytes.expose().len())?;
-        let rec_len = check_rec(rec_len)?;
-        total_len = total_len
-            .checked_add(5 + rec_len)
-            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
-            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        item_rec_lens.push(rec_len);
-    }
-
-    // 0x05 AttachmentRecord sizes
-    let mut att_rec_lens = Vec::with_capacity(archive.attachments.len());
-    for att in &archive.attachments {
-        let _ = u8::try_from(att.content_type.len())
-            .map_err(|_| ClientError::InvalidInput("content_type too long"))?;
-        let _ = timestamp_to_unix_micros(att.created_at)?;
-        let rec_len = check_rec(
-            16 + 16
-                + 2
-                + check_u16(att.filename.as_bytes().len())?
-                + 1
-                + att.content_type.len()
-                + 32
-                + 4
-                + check_u32(att.data.expose().len())?
-                + 8,
-        )?;
-        total_len = total_len
-            .checked_add(5 + rec_len)
-            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
-            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-        att_rec_lens.push(rec_len);
-    }
-
-    // 0x06 LinkRecord sizes (35B each) + 0xFF EndOfArchive (5B)
-    let links_bytes = archive
-        .links
-        .len()
-        .checked_mul(5 + 35)
-        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-    total_len = total_len
-        .checked_add(links_bytes)
-        .and_then(|n| n.checked_add(5))
-        .filter(|&n| n <= MAX_ARCHIVE_BYTES)
-        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-
-    // Single exact-sized Zeroizing<Vec<u8>> allocation — zero reallocations!
     let mut out = Zeroizing::new(Vec::with_capacity(total_len));
-    out.extend_from_slice(&VGA1_MAGIC);
-    out.push(VGA1_VERSION);
+    out.extend_from_slice(&VGA2_MAGIC);
+    out.push(VGA2_VERSION);
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&exported_at_micros.to_le_bytes());
-
-    // 0x01 VaultHeader
-    push_record_header(&mut out, REC_VAULT_HEADER, vault_rec_len)?;
-    push_u16_str(&mut out, archive.vault.slug.as_str())?;
-    push_u16_str(&mut out, &archive.vault.name)?;
-    out.push(vault_kind_to_u8(archive.vault.kind));
-    push_opt_u16_str(&mut out, archive.vault.description.as_deref())?;
-
-    // 0x02 IconRecord
-    for (ic, rec_len) in archive.icons.iter().zip(icon_rec_lens) {
-        push_record_header(&mut out, REC_ICON, rec_len)?;
-        push_u16_str(&mut out, &ic.id)?;
-        out.push(match ic.kind {
-            VaultIconKind::BuiltIn => 0,
-            VaultIconKind::CustomPng => 1,
-        });
-        push_opt_u16_str(&mut out, ic.slug.as_ref().map(VaultSlug::as_str))?;
-        let bytes = ic.bytes.as_deref().unwrap_or(&[]);
-        push_u32_bytes(&mut out, bytes)?;
-        out.extend_from_slice(&timestamp_to_unix_micros(ic.created_at)?.to_le_bytes());
+    for (tag, body) in &records {
+        push_record_header(&mut out, *tag, body.len())?;
+        out.extend_from_slice(body);
     }
-
-    // 0x03 FolderRecord
-    for ((f, label_bytes), rec_len) in archive
-        .folders
-        .iter()
-        .zip(encoded_folder_labels.iter())
-        .zip(folder_rec_lens)
-    {
-        push_record_header(&mut out, REC_FOLDER, rec_len)?;
-        out.extend_from_slice(f.id.as_bytes());
-        push_opt_id(&mut out, f.parent_id);
-        push_opt_u16_str(&mut out, f.icon_id.as_deref())?;
-        push_u32_bytes(&mut out, label_bytes.expose())?;
-    }
-
-    // 0x04 SecretRecord
-    for (it, rec_len) in archive.items.iter().zip(item_rec_lens) {
-        push_record_header(&mut out, REC_ITEM, rec_len)?;
-        out.extend_from_slice(it.id.as_bytes());
-        push_opt_id(&mut out, it.folder_id);
-        out.push(it.secret_kind.profile_tag());
-        push_u16_str(&mut out, it.path.as_str())?;
-        push_opt_u16_str(&mut out, it.icon_id.as_deref())?;
-        push_u16_bytes(&mut out, it.title.as_bytes())?;
-        push_u16_bytes(&mut out, it.summary.as_bytes())?;
-        let meta_tag_cnt = u16::try_from(it.meta_tags.len())
-            .map_err(|_| ClientError::InvalidInput("too many meta tags"))?;
-        out.extend_from_slice(&meta_tag_cnt.to_le_bytes());
-        for mt in &it.meta_tags {
-            push_u16_bytes(&mut out, mt.as_bytes())?;
-        }
-        out.extend_from_slice(&timestamp_to_unix_micros(it.created_at)?.to_le_bytes());
-        out.extend_from_slice(&timestamp_to_unix_micros(it.updated_at)?.to_le_bytes());
-        out.push(u8::from(it.disabled));
-        match it.expires_at {
-            Some(exp) => {
-                out.push(1);
-                out.extend_from_slice(&timestamp_to_unix_micros(exp)?.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        let tag_cnt = u16::try_from(it.tags.len())
-            .map_err(|_| ClientError::InvalidInput("too many item tags"))?;
-        out.extend_from_slice(&tag_cnt.to_le_bytes());
-        for t in &it.tags {
-            push_u16_str(&mut out, &t.tag_key)?;
-            push_opt_u16_str(&mut out, t.tag_value.as_deref())?;
-        }
-        match &it.key_meta {
-            Some(km) => {
-                out.push(1);
-                out.push(km.key_usage.to_byte());
-                out.push(match km.visibility {
-                    KeyVisibility::Public => 0,
-                    KeyVisibility::Private => 1,
-                });
-                push_u16_str(&mut out, &km.algorithm)?;
-                push_u16_str(&mut out, &km.fingerprint)?;
-                match &km.public_blob {
-                    Some(b) => {
-                        out.push(1);
-                        push_u32_bytes(&mut out, b)?;
-                    }
-                    None => out.push(0),
-                }
-                push_opt_u16_str(&mut out, km.comment.as_deref())?;
-                match km.revoked_at {
-                    Some(ts) => {
-                        out.push(1);
-                        out.extend_from_slice(&timestamp_to_unix_micros(ts)?.to_le_bytes());
-                    }
-                    None => out.push(0),
-                }
-            }
-            None => out.push(0),
-        }
-        match &it.cert_meta {
-            Some(cm) => {
-                out.push(1);
-                out.push(cm.encoding.to_byte());
-                push_u16_str(&mut out, &cm.fingerprint)?;
-                push_u16_str(&mut out, &cm.subject)?;
-                push_u16_str(&mut out, &cm.issuer)?;
-                push_u16_str(&mut out, &cm.serial)?;
-                out.extend_from_slice(&timestamp_to_unix_micros(cm.not_before)?.to_le_bytes());
-                out.extend_from_slice(&timestamp_to_unix_micros(cm.not_after)?.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        push_u32_bytes(&mut out, it.payload_bytes.expose())?;
-    }
-
-    // 0x05 AttachmentRecord
-    for (att, rec_len) in archive.attachments.iter().zip(att_rec_lens) {
-        push_record_header(&mut out, REC_ATTACHMENT, rec_len)?;
-        out.extend_from_slice(att.id.as_bytes());
-        out.extend_from_slice(att.secret_id.as_bytes());
-        push_u16_bytes(&mut out, att.filename.as_bytes())?;
-        let ct_len = u8::try_from(att.content_type.len())
-            .map_err(|_| ClientError::InvalidInput("content_type too long"))?;
-        out.push(ct_len);
-        out.extend_from_slice(att.content_type.as_bytes());
-        out.extend_from_slice(&att.sha256);
-        push_u32_bytes(&mut out, att.data.expose())?;
-        out.extend_from_slice(&timestamp_to_unix_micros(att.created_at)?.to_le_bytes());
-    }
-
-    // 0x06 LinkRecord
-    for l in &archive.links {
-        push_record_header(&mut out, REC_LINK, 35)?;
-        out.push(match l.link_kind {
-            SecretLinkKind::CertKey => 1,
-            SecretLinkKind::LoginSshKey => 2,
-            SecretLinkKind::RotatesWith => 3,
-            SecretLinkKind::Passphrase => 4,
-            SecretLinkKind::LoginPasskey => 5,
-        });
-        out.extend_from_slice(l.source_id.as_bytes());
-        out.push(l.source_kind.profile_tag());
-        out.extend_from_slice(l.target_id.as_bytes());
-        out.push(l.target_kind.profile_tag());
-    }
-
-    // 0xFF EndOfArchive
     push_record_header(&mut out, REC_END_OF_ARCHIVE, 0)?;
-
     debug_assert_eq!(out.len(), total_len);
     Ok(out)
 }
 
-/// Pure, bounded decoder for `VGA1` archive byte streams (`<= 64 MiB`, `<= 10_000` items).
+fn encode_vault_header_record(archive: &Vga2Archive) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    push_u16_str(&mut out, archive.vault.slug.as_str())?;
+    push_u16_str(&mut out, &archive.vault.name)?;
+    push_u16_str(&mut out, archive.vault.kind.as_str())?;
+    push_opt_u16_str(&mut out, archive.vault.description.as_deref())?;
+    Ok(out)
+}
+
+fn encode_icon_record(ic: &Vga2IconRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    push_u16_str(&mut out, &ic.id)?;
+    out.push(match ic.kind {
+        VaultIconKind::BuiltIn => 0,
+        VaultIconKind::CustomPng => 1,
+    });
+    push_u32_bytes(&mut out, ic.png_bytes.as_deref().unwrap_or(&[]))?;
+    out.extend_from_slice(&timestamp_to_unix_micros(ic.created_at)?.to_le_bytes());
+    Ok(out)
+}
+
+fn encode_group_record(g: &Vga2GroupRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.extend_from_slice(g.id.as_bytes());
+    push_opt_id(&mut out, g.parent_id);
+    push_opt_u16_str(&mut out, g.icon_id.as_deref())?;
+    push_u16_str(&mut out, &g.name)?;
+    push_u16_str(&mut out, &g.slug)?;
+    push_u16_str(&mut out, &g.full_prefix)?;
+    out.extend_from_slice(&g.sort_order.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(g.created_at)?.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(g.updated_at)?.to_le_bytes());
+    out.extend_from_slice(&g.row_version.to_le_bytes());
+    Ok(out)
+}
+
+fn encode_secret_record(s: &Vga2SecretRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.extend_from_slice(s.id.as_bytes());
+    push_opt_id(&mut out, s.group_id);
+    push_u16_str(&mut out, s.key.as_str())?;
+    push_u16_str(&mut out, &s.secret_type)?;
+    out.extend_from_slice(&s.template_revision.to_le_bytes());
+    push_opt_u16_str(&mut out, s.url.as_deref())?;
+    push_opt_u16_str(&mut out, s.username.as_deref())?;
+    push_opt_u16_str(&mut out, s.icon_id.as_deref())?;
+    out.extend_from_slice(&s.sort_order.to_le_bytes());
+    out.push(u8::from(s.disabled));
+    push_opt_ts(&mut out, s.expires_at)?;
+    out.extend_from_slice(&timestamp_to_unix_micros(s.created_at)?.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(s.updated_at)?.to_le_bytes());
+    out.extend_from_slice(&s.row_version.to_le_bytes());
+    push_u32_bytes(&mut out, s.value.expose())?;
+    match &s.notes {
+        Some(notes) => {
+            out.push(1);
+            push_u32_bytes(&mut out, notes.as_bytes())?;
+        }
+        None => out.push(0),
+    }
+    let field_cnt =
+        u16::try_from(s.fields.len()).map_err(|_| ClientError::InvalidInput("too many fields"))?;
+    out.extend_from_slice(&field_cnt.to_le_bytes());
+    for f in &s.fields {
+        out.extend_from_slice(f.field_id.as_bytes());
+        push_u16_str(&mut out, &f.name)?;
+        push_opt_u16_str(&mut out, f.label.as_deref())?;
+        push_u16_str(&mut out, f.type_hint.as_str())?;
+        out.push(u8::from(f.encrypted));
+        out.extend_from_slice(&f.sort_order.to_le_bytes());
+        push_u32_bytes(&mut out, f.value.as_bytes())?;
+    }
+    let tag_cnt =
+        u16::try_from(s.tags.len()).map_err(|_| ClientError::InvalidInput("too many tags"))?;
+    out.extend_from_slice(&tag_cnt.to_le_bytes());
+    for t in &s.tags {
+        push_u16_str(&mut out, &t.key)?;
+        push_u16_str(&mut out, &t.value)?;
+    }
+    Ok(out)
+}
+
+fn encode_attachment_record(a: &Vga2AttachmentRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let actual: [u8; 32] = Sha256::digest(a.data.expose()).into();
+    if actual != a.sha256 {
+        return Err(ClientError::InvalidInput("attachment sha256 mismatch"));
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    out.extend_from_slice(a.id.as_bytes());
+    out.extend_from_slice(a.secret_id.as_bytes());
+    push_u16_str(&mut out, &a.name)?;
+    push_opt_u16_str(&mut out, a.filename.as_deref())?;
+    push_opt_u16_str(&mut out, a.media_type.as_deref())?;
+    out.extend_from_slice(&a.sort_order.to_le_bytes());
+    out.extend_from_slice(&a.sha256);
+    push_u32_bytes(&mut out, a.data.expose())?;
+    Ok(out)
+}
+
+fn encode_cert_record(c: &Vga2CertRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.extend_from_slice(c.id.as_bytes());
+    push_u16_str(&mut out, &c.name)?;
+    push_opt_u16_str(&mut out, c.description.as_deref())?;
+    push_u16_str(&mut out, c.encoding.as_str())?;
+    push_u16_str(&mut out, &c.fingerprint)?;
+    push_u16_str(&mut out, &c.subject)?;
+    push_u16_str(&mut out, &c.issuer)?;
+    push_u16_str(&mut out, &c.serial)?;
+    out.extend_from_slice(&timestamp_to_unix_micros(c.not_before)?.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(c.not_after)?.to_le_bytes());
+    push_opt_id(&mut out, c.key_id);
+    out.push(u8::from(c.disabled));
+    push_opt_ts(&mut out, c.expires_at)?;
+    out.extend_from_slice(&timestamp_to_unix_micros(c.created_at)?.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(c.updated_at)?.to_le_bytes());
+    out.extend_from_slice(&c.row_version.to_le_bytes());
+    push_u32_bytes(&mut out, &c.leaf)?;
+    let chain_cnt = u16::try_from(c.chain.len())
+        .map_err(|_| ClientError::InvalidInput("cert chain too long"))?;
+    out.extend_from_slice(&chain_cnt.to_le_bytes());
+    for entry in &c.chain {
+        push_u32_bytes(&mut out, entry)?;
+    }
+    Ok(out)
+}
+
+fn encode_key_record(k: &Vga2KeyRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut out = Zeroizing::new(Vec::new());
+    out.extend_from_slice(k.id.as_bytes());
+    push_u16_str(&mut out, &k.name)?;
+    push_opt_u16_str(&mut out, k.description.as_deref())?;
+    push_u16_str(&mut out, k.key_usage.as_str())?;
+    match k.key_kind {
+        Some(kind) => {
+            out.push(1);
+            push_u16_str(&mut out, kind.as_str())?;
+        }
+        None => out.push(0),
+    }
+    out.push(match k.visibility {
+        KeyVisibility::Public => 0,
+        KeyVisibility::Private => 1,
+    });
+    push_u16_str(&mut out, &k.algorithm)?;
+    push_u16_str(&mut out, &k.fingerprint)?;
+    match &k.public_blob {
+        Some(blob) => {
+            out.push(1);
+            push_u32_bytes(&mut out, blob)?;
+        }
+        None => out.push(0),
+    }
+    push_opt_u16_str(&mut out, k.comment.as_deref())?;
+    out.push(u8::from(k.disabled));
+    push_opt_ts(&mut out, k.revoked_at)?;
+    push_opt_ts(&mut out, k.expires_at)?;
+    out.extend_from_slice(&timestamp_to_unix_micros(k.created_at)?.to_le_bytes());
+    out.extend_from_slice(&timestamp_to_unix_micros(k.updated_at)?.to_le_bytes());
+    out.extend_from_slice(&k.row_version.to_le_bytes());
+    match &k.body_bytes {
+        Some(body) => {
+            out.push(1);
+            push_u32_bytes(&mut out, body.expose())?;
+        }
+        None => out.push(0),
+    }
+    Ok(out)
+}
+
+fn encode_template_record(t: &Vga2TemplateRecord) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let json = serde_json::to_vec(&t.dto)
+        .map_err(|_| ClientError::InvalidInput("template encoding failed"))?;
+    let mut out = Zeroizing::new(Vec::new());
+    push_u32_bytes(&mut out, &json)?;
+    Ok(out)
+}
+
+/// Pure, bounded decoder for `VGA2` archive byte streams (`<= 64 MiB`, `<= 10_000` items).
 ///
-/// Re-validates every decoded `FolderLabelBody`, `Payload`, `AttachmentMetaBody`, custom PNG icon
-/// (`validate_and_normalize_icon`), tag, path, slug, and `EndOfArchive` sentinel (zero trailing bytes).
+/// Pre-Mark-2 `VGA1` streams fail closed: the magic/version check rejects
+/// them with [`ClientError::Decode`] before any record parsing. Every decoded
+/// group, secret key, field, tag, icon, certificate, key body, and template
+/// manifest is re-validated, and the `EndOfArchive` sentinel must terminate
+/// the stream with zero trailing bytes.
 ///
 /// # Errors
-/// Returns [`ClientError`] on malformed framing, oversized records, invalid images/payloads, or
-/// missing `EndOfArchive`.
+/// Returns [`ClientError`] on malformed framing, oversized records, invalid
+/// payloads/manifests, or missing `EndOfArchive`.
 #[allow(clippy::too_many_lines)]
-pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
+pub fn decode_vga2_archive(bytes: &[u8]) -> Result<Vga2Archive, ClientError> {
     if bytes.len() < 15 || bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(ClientError::Decode);
     }
-    if bytes[..4] != VGA1_MAGIC || bytes[4] != VGA1_VERSION {
+    if bytes[..4] != VGA2_MAGIC || bytes[4] != VGA2_VERSION {
         return Err(ClientError::Decode);
     }
     let flags = u16::from_le_bytes([bytes[5], bytes[6]]);
@@ -1078,12 +988,14 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
     ))?;
 
     let mut pos = 15usize;
-    let mut vault: Option<Vga1VaultHeader> = None;
+    let mut vault: Option<Vga2VaultHeader> = None;
     let mut icons = Vec::new();
-    let mut folders = Vec::new();
-    let mut items = Vec::new();
+    let mut groups = Vec::new();
+    let mut secrets = Vec::new();
     let mut attachments = Vec::new();
-    let mut links = Vec::new();
+    let mut certs = Vec::new();
+    let mut keys = Vec::new();
+    let mut templates = Vec::new();
     let mut saw_end = false;
 
     while pos < bytes.len() {
@@ -1111,17 +1023,13 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                     return Err(ClientError::Decode);
                 }
                 let mut r = SliceReader::new(rec);
-                let slug_s = r.read_u16_str(1, 64)?;
-                let slug = VaultSlug::parse(&slug_s)?;
-                let name = r.read_u16_str(1, 128)?;
-                let kind = u8_to_vault_kind(r.read_u8()?)?;
-                let description = match r.read_u8()? {
-                    0 => None,
-                    1 => Some(r.read_u16_str(0, 512)?),
-                    _ => return Err(ClientError::Decode),
-                };
+                let slug = VaultSlug::parse(&r.read_u16_str(1, 64)?)?;
+                let name = r.read_u16_str(1, 512)?;
+                let kind =
+                    VaultKind::parse(&r.read_u16_str(1, 32)?).map_err(|_| ClientError::Decode)?;
+                let description = r.read_opt_u16_str(0, 512)?;
                 r.finish()?;
-                vault = Some(Vga1VaultHeader {
+                vault = Some(Vga2VaultHeader {
                     slug,
                     name,
                     kind,
@@ -1129,67 +1037,42 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 });
             }
             REC_ICON => {
-                if icons.len() >= 512 {
+                if icons.len() >= MAX_ARCHIVE_ICONS {
                     return Err(ClientError::Decode);
                 }
                 let mut r = SliceReader::new(rec);
                 let id = r.read_u16_str(1, 64)?;
-                validate_icon_id(&id)?;
+                validate_icon_id(&id).map_err(|_| ClientError::Decode)?;
                 let kind = match r.read_u8()? {
                     0 => VaultIconKind::BuiltIn,
                     1 => VaultIconKind::CustomPng,
                     _ => return Err(ClientError::Decode),
                 };
-                let slug = match r.read_u8()? {
-                    0 => None,
-                    1 => Some(VaultSlug::parse(&r.read_u16_str(1, 64)?)?),
-                    _ => return Err(ClientError::Decode),
-                };
                 let raw_bytes = r.read_u32_bytes(131_072)?;
                 let created_at = micros_to_timestamp(r.read_i64()?)?;
                 r.finish()?;
-
-                let (norm_bytes, width, height, sha256) = match kind {
+                let png_bytes = match kind {
                     VaultIconKind::BuiltIn => {
-                        if !raw_bytes.is_empty() {
+                        if !raw_bytes.is_empty() || !vaelguard_core::icon::is_builtin_icon(&id) {
                             return Err(ClientError::Decode);
                         }
-                        (None, None, None, None)
+                        None
                     }
                     VaultIconKind::CustomPng => {
                         let norm = validate_and_normalize_icon(&raw_bytes)
                             .map_err(|_| ClientError::Decode)?;
-                        (
-                            Some(norm.png_bytes),
-                            Some(norm.width),
-                            Some(norm.height),
-                            Some(norm.sha256),
-                        )
+                        Some(norm.png_bytes)
                     }
                 };
-                let check_icon = VaultIcon {
-                    id: id.clone(),
-                    tenant_id: Id::nil(),
-                    vault_id: Id::nil(),
-                    kind,
-                    slug: slug.clone(),
-                    sha256,
-                    width,
-                    height,
-                    bytes: norm_bytes.clone(),
-                    created_at,
-                };
-                check_icon.validate().map_err(|_| ClientError::Decode)?;
-                icons.push(Vga1IconRecord {
+                icons.push(Vga2IconRecord {
                     id,
                     kind,
-                    slug,
-                    bytes: norm_bytes,
+                    png_bytes,
                     created_at,
                 });
             }
-            REC_FOLDER => {
-                if folders.len() >= MAX_ARCHIVE_ITEMS {
+            REC_GROUP => {
+                if groups.len() >= MAX_ARCHIVE_ITEMS {
                     return Err(ClientError::Decode);
                 }
                 let mut r = SliceReader::new(rec);
@@ -1197,164 +1080,151 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 let parent_id = r.read_opt_id()?;
                 let icon_id = r.read_opt_u16_str(1, 64)?;
                 if let Some(ref ic) = icon_id {
-                    validate_icon_id(ic)?;
+                    validate_icon_id(ic).map_err(|_| ClientError::Decode)?;
                 }
-                let label_bytes = r.read_u32_bytes(65_536)?;
-                r.finish()?;
-                let Payload::FolderLabel(label) = PayloadCodec::decode(&label_bytes)? else {
+                let name = r.read_u16_str(1, 128)?;
+                validate_display_name(&name).map_err(|_| ClientError::Decode)?;
+                let slug_seg = PathSegment::parse(&r.read_u16_str(1, 128)?)
+                    .map_err(|_| ClientError::Decode)?;
+                let full_prefix = GroupPrefix::parse(&r.read_u16_str(1, 1024)?)
+                    .map_err(|_| ClientError::Decode)?;
+                if full_prefix.segments().last() != Some(&slug_seg) {
                     return Err(ClientError::Decode);
-                };
-                folders.push(Vga1FolderRecord {
+                }
+                let sort_order = r.read_i64()?;
+                let created_at = micros_to_timestamp(r.read_i64()?)?;
+                let updated_at = micros_to_timestamp(r.read_i64()?)?;
+                let row_version = r.read_u64()?;
+                r.finish()?;
+                groups.push(Vga2GroupRecord {
                     id,
                     parent_id,
                     icon_id,
-                    name: label.name,
-                    icon: label.icon,
-                    notes: label.notes,
+                    name,
+                    slug: slug_seg.as_str().to_owned(),
+                    full_prefix: full_prefix.as_str().to_owned(),
+                    sort_order,
+                    created_at,
+                    updated_at,
+                    row_version,
                 });
             }
-            REC_ITEM => {
-                if items.len() >= MAX_ARCHIVE_ITEMS {
+            REC_SECRET => {
+                if secrets.len() >= MAX_ARCHIVE_ITEMS {
                     return Err(ClientError::Decode);
                 }
                 let mut r = SliceReader::new(rec);
                 let id = r.read_id()?;
-                let folder_id = r.read_opt_id()?;
-                let secret_kind = u8_to_secret_kind(r.read_u8()?)?;
-                let path = VaultPath::parse(&r.read_u16_str(1, 1024)?)?;
-                let icon_id = r.read_opt_u16_str(1, 64)?;
-                if let Some(ref ic) = icon_id {
-                    validate_icon_id(ic)?;
-                }
-                let title = r.read_u16_secret_text(0, 512)?;
-                let summary = r.read_u16_secret_text(0, 512)?;
-                let meta_tag_cnt = usize::from(r.read_u16()?);
-                if meta_tag_cnt > 32 {
+                let group_id = r.read_opt_id()?;
+                let key = SecretKey::parse(&r.read_u16_str(1, 1024)?)?;
+                let secret_type = r.read_u16_str(1, 64)?;
+                if !secret_type
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
                     return Err(ClientError::Decode);
                 }
-                let mut meta_tags = Vec::with_capacity(meta_tag_cnt);
-                for _ in 0..meta_tag_cnt {
-                    meta_tags.push(r.read_u16_secret_text(0, 128)?);
+                let template_revision = r.read_i64()?;
+                if template_revision < 1 {
+                    return Err(ClientError::Decode);
                 }
-                let created_at = micros_to_timestamp(r.read_i64()?)?;
-                let updated_at = micros_to_timestamp(r.read_i64()?)?;
+                let url = r.read_opt_u16_str(0, 2048)?;
+                let username = r.read_opt_u16_str(0, 1024)?;
+                let icon_id = r.read_opt_u16_str(1, 64)?;
+                if let Some(ref ic) = icon_id {
+                    validate_icon_id(ic).map_err(|_| ClientError::Decode)?;
+                }
+                let sort_order = r.read_i64()?;
                 let disabled = match r.read_u8()? {
                     0 => false,
                     1 => true,
                     _ => return Err(ClientError::Decode),
                 };
-                let expires_at = match r.read_u8()? {
+                let expires_at = r.read_opt_ts()?;
+                let created_at = micros_to_timestamp(r.read_i64()?)?;
+                let updated_at = micros_to_timestamp(r.read_i64()?)?;
+                let row_version = r.read_u64()?;
+                let max_payload = MAX_PAYLOAD_BYTES;
+                let value = r.read_u32_secret_bytes(max_payload)?;
+                let notes = match r.read_u8()? {
                     0 => None,
-                    1 => Some(micros_to_timestamp(r.read_i64()?)?),
+                    1 => {
+                        let raw = r.read_u32_bytes(max_payload)?;
+                        Some(SecretText::from_utf8(&raw).map_err(|_| ClientError::Decode)?)
+                    }
                     _ => return Err(ClientError::Decode),
                 };
+                let field_cnt = usize::from(r.read_u16()?);
+                if field_cnt > 64 {
+                    return Err(ClientError::Decode);
+                }
+                let mut fields = Vec::with_capacity(field_cnt);
+                let mut seen_fields: HashSet<String> = HashSet::new();
+                for _ in 0..field_cnt {
+                    let field_id = r.read_id()?;
+                    let name = r.read_u16_str(1, 64)?;
+                    FieldKey::parse(&name).map_err(|_| ClientError::Decode)?;
+                    if !seen_fields.insert(name.clone()) {
+                        return Err(ClientError::Decode);
+                    }
+                    let label = r.read_opt_u16_str(0, 1024)?;
+                    let type_hint = FieldTypeHint::parse(&r.read_u16_str(1, 32)?)
+                        .map_err(|_| ClientError::Decode)?;
+                    let encrypted = match r.read_u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(ClientError::Decode),
+                    };
+                    if type_hint.must_be_sealed() && !encrypted {
+                        return Err(ClientError::Decode);
+                    }
+                    let sort_order_f = r.read_i64()?;
+                    let max_field = type_hint.max_value_bytes();
+                    let raw_field = r.read_u32_bytes(max_field)?;
+                    let text =
+                        SecretText::from_utf8(&raw_field).map_err(|_| ClientError::Decode)?;
+                    fields.push(Vga2FieldRecord {
+                        field_id,
+                        name,
+                        label,
+                        type_hint,
+                        encrypted,
+                        sort_order: sort_order_f,
+                        value: text,
+                    });
+                }
                 let tag_cnt = usize::from(r.read_u16()?);
                 if tag_cnt > 32 {
                     return Err(ClientError::Decode);
                 }
                 let mut tags = Vec::with_capacity(tag_cnt);
                 for _ in 0..tag_cnt {
-                    let tag_key = r.read_u16_str(1, 64)?;
-                    validate_tag_key(&tag_key)?;
-                    let tag_value = match r.read_u8()? {
-                        0 => None,
-                        1 => {
-                            let val = r.read_u16_str(0, 128)?;
-                            validate_tag_value(&val)?;
-                            Some(val)
-                        }
-                        _ => return Err(ClientError::Decode),
-                    };
-                    tags.push(Vga1Tag { tag_key, tag_value });
+                    let k = r.read_u16_str(1, 64)?;
+                    let v = r.read_u16_str(1, 128)?;
+                    vaelguard_core::api::SecretTagDto::parse_pair(&format!("{k}={v}"))
+                        .map_err(|_| ClientError::Decode)?;
+                    tags.push(Vga2Tag { key: k, value: v });
                 }
-                let key_meta = match r.read_u8()? {
-                    0 => None,
-                    1 => {
-                        let key_usage =
-                            KeyUsage::from_byte(r.read_u8()?).ok_or(ClientError::Decode)?;
-                        let visibility = match r.read_u8()? {
-                            0 => KeyVisibility::Public,
-                            1 => KeyVisibility::Private,
-                            _ => return Err(ClientError::Decode),
-                        };
-                        let algorithm = r.read_u16_str(1, 64)?;
-                        let fingerprint = r.read_u16_str(1, 128)?;
-                        let public_blob = match r.read_u8()? {
-                            0 => None,
-                            1 => Some(r.read_u32_bytes(16_384)?),
-                            _ => return Err(ClientError::Decode),
-                        };
-                        let comment = r.read_opt_u16_str(0, 256)?;
-                        let revoked_at = match r.read_u8()? {
-                            0 => None,
-                            1 => Some(micros_to_timestamp(r.read_i64()?)?),
-                            _ => return Err(ClientError::Decode),
-                        };
-                        Some(Vga1KeyMeta {
-                            key_usage,
-                            visibility,
-                            algorithm,
-                            fingerprint,
-                            public_blob,
-                            comment,
-                            revoked_at,
-                        })
-                    }
-                    _ => return Err(ClientError::Decode),
-                };
-                let cert_meta = match r.read_u8()? {
-                    0 => None,
-                    1 => {
-                        let encoding =
-                            CertEncoding::from_byte(r.read_u8()?).ok_or(ClientError::Decode)?;
-                        let fingerprint = r.read_u16_str(1, 128)?;
-                        let subject = r.read_u16_str(0, 512)?;
-                        let issuer = r.read_u16_str(0, 512)?;
-                        let serial = r.read_u16_str(0, 128)?;
-                        let not_before = micros_to_timestamp(r.read_i64()?)?;
-                        let not_after = micros_to_timestamp(r.read_i64()?)?;
-                        Some(Vga1CertMeta {
-                            encoding,
-                            fingerprint,
-                            subject,
-                            issuer,
-                            serial,
-                            not_before,
-                            not_after,
-                        })
-                    }
-                    _ => return Err(ClientError::Decode),
-                };
-                let raw_payload = r.read_u32_secret_bytes(65_536)?;
                 r.finish()?;
-                if key_meta.is_some() && secret_kind != VaultSecretKind::Key {
-                    return Err(ClientError::Decode);
-                }
-                if cert_meta.is_some() && secret_kind != VaultSecretKind::Certificate {
-                    return Err(ClientError::Decode);
-                }
-                // Validate payload matches secret_kind and canonical binary codec rules.
-                let decoded_payload =
-                    PayloadCodec::decode_for_secret_kind(raw_payload.expose(), secret_kind)?;
-                let canonical_payload = PayloadCodec::encode(&decoded_payload)?;
-
-                items.push(Vga1SecretRecord {
+                secrets.push(Vga2SecretRecord {
                     id,
-                    folder_id,
-                    secret_kind,
-                    path,
+                    group_id,
+                    key,
+                    secret_type,
+                    template_revision,
+                    url,
+                    username,
                     icon_id,
-                    title,
-                    summary,
-                    meta_tags,
-                    created_at,
-                    updated_at,
+                    sort_order,
                     disabled,
                     expires_at,
+                    created_at,
+                    updated_at,
+                    row_version,
+                    value,
+                    notes,
+                    fields,
                     tags,
-                    key_meta,
-                    cert_meta,
-                    payload_bytes: canonical_payload,
                 });
             }
             REC_ATTACHMENT => {
@@ -1364,64 +1234,191 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 let mut r = SliceReader::new(rec);
                 let id = r.read_id()?;
                 let secret_id = r.read_id()?;
-                let filename = r.read_u16_secret_text(1, 256)?;
-                let ct_len = usize::from(r.read_u8()?);
-                let content_type = r.read_str_len(ct_len, 1, 128)?;
+                let name = r.read_u16_str(1, 64)?;
+                AttachmentKey::parse(&name).map_err(|_| ClientError::Decode)?;
+                let filename = r.read_opt_u16_str(0, 255)?;
+                let media_type = r.read_opt_u16_str(0, 255)?;
+                let sort_order = r.read_i64()?;
                 let sha256 = r.read_bytes32()?;
                 let max_att =
                     usize::try_from(MAX_ATTACHMENT_BYTES).map_err(|_| ClientError::Decode)?;
                 let data = r.read_u32_secret_bytes(max_att)?;
-                let created_at = micros_to_timestamp(r.read_i64()?)?;
                 r.finish()?;
-
-                // Validate attachment filename & content_type via AttachmentMetaBody codec.
-                let meta_check = AttachmentMetaBody {
-                    filename: filename.clone(),
-                    content_type: content_type.clone(),
-                    byte_len: data.len() as u64,
-                    sha256,
-                };
-                let _ = PayloadCodec::encode(&Payload::AttachmentMeta(meta_check))?;
-                let actual_sha: [u8; 32] = Sha256::digest(data.expose()).into();
-                if actual_sha != sha256 {
+                let actual: [u8; 32] = Sha256::digest(data.expose()).into();
+                if actual != sha256 {
                     return Err(ClientError::Decode);
                 }
-
-                attachments.push(Vga1AttachmentRecord {
+                attachments.push(Vga2AttachmentRecord {
                     id,
                     secret_id,
+                    name,
                     filename,
-                    content_type,
+                    media_type,
+                    sort_order,
                     sha256,
                     data,
-                    created_at,
                 });
             }
-            REC_LINK => {
-                if links.len() >= MAX_ARCHIVE_ITEMS {
+            REC_CERT => {
+                if certs.len() >= MAX_ARCHIVE_ITEMS {
                     return Err(ClientError::Decode);
                 }
                 let mut r = SliceReader::new(rec);
-                let link_kind = match r.read_u8()? {
-                    1 => SecretLinkKind::CertKey,
-                    2 => SecretLinkKind::LoginSshKey,
-                    3 => SecretLinkKind::RotatesWith,
-                    4 => SecretLinkKind::Passphrase,
-                    5 => SecretLinkKind::LoginPasskey,
+                let id = r.read_id()?;
+                let name = r.read_u16_str(1, 128)?;
+                validate_domain_name(&name).map_err(|_| ClientError::Decode)?;
+                let description = r.read_opt_u16_str(0, 512)?;
+                let encoding = CertEncoding::parse(&r.read_u16_str(1, 16)?)
+                    .map_err(|_| ClientError::Decode)?;
+                let fingerprint = r.read_u16_str(64, 64)?;
+                if !valid_fingerprint(&fingerprint) {
+                    return Err(ClientError::Decode);
+                }
+                let subject = r.read_u16_str(0, 512)?;
+                let issuer = r.read_u16_str(0, 512)?;
+                let serial = r.read_u16_str(0, 128)?;
+                let not_before = micros_to_timestamp(r.read_i64()?)?;
+                let not_after = micros_to_timestamp(r.read_i64()?)?;
+                if not_after < not_before {
+                    return Err(ClientError::Decode);
+                }
+                let key_id = r.read_opt_id()?;
+                let disabled = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
                     _ => return Err(ClientError::Decode),
                 };
-                let source_id = r.read_id()?;
-                let source_kind = u8_to_secret_kind(r.read_u8()?)?;
-                let target_id = r.read_id()?;
-                let target_kind = u8_to_secret_kind(r.read_u8()?)?;
+                let expires_at = r.read_opt_ts()?;
+                let created_at = micros_to_timestamp(r.read_i64()?)?;
+                let updated_at = micros_to_timestamp(r.read_i64()?)?;
+                let row_version = r.read_u64()?;
+                let leaf = r.read_u32_bytes(65_520)?;
+                let chain_cnt = usize::from(r.read_u16()?);
+                if chain_cnt > 16 {
+                    return Err(ClientError::Decode);
+                }
+                let mut chain = Vec::with_capacity(chain_cnt);
+                for _ in 0..chain_cnt {
+                    chain.push(r.read_u32_bytes(65_520)?);
+                }
                 r.finish()?;
-                links.push(Vga1LinkRecord {
-                    link_kind,
-                    source_id,
-                    source_kind,
-                    target_id,
-                    target_kind,
+                certs.push(Vga2CertRecord {
+                    id,
+                    name,
+                    description,
+                    encoding,
+                    fingerprint,
+                    subject,
+                    issuer,
+                    serial,
+                    not_before,
+                    not_after,
+                    key_id,
+                    disabled,
+                    expires_at,
+                    created_at,
+                    updated_at,
+                    row_version,
+                    leaf,
+                    chain,
                 });
+            }
+            REC_KEY => {
+                if keys.len() >= MAX_ARCHIVE_ITEMS {
+                    return Err(ClientError::Decode);
+                }
+                let mut r = SliceReader::new(rec);
+                let id = r.read_id()?;
+                let name = r.read_u16_str(1, 128)?;
+                validate_domain_name(&name).map_err(|_| ClientError::Decode)?;
+                let description = r.read_opt_u16_str(0, 512)?;
+                let key_usage =
+                    KeyUsage::parse(&r.read_u16_str(1, 16)?).map_err(|_| ClientError::Decode)?;
+                let key_kind = match r.read_u8()? {
+                    0 => None,
+                    1 => Some(
+                        KeyKind::parse(&r.read_u16_str(1, 32)?).map_err(|_| ClientError::Decode)?,
+                    ),
+                    _ => return Err(ClientError::Decode),
+                };
+                let visibility = match r.read_u8()? {
+                    0 => KeyVisibility::Public,
+                    1 => KeyVisibility::Private,
+                    _ => return Err(ClientError::Decode),
+                };
+                let algorithm = r.read_u16_str(1, 64)?;
+                let fingerprint = r.read_u16_str(64, 64)?;
+                if !valid_fingerprint(&fingerprint) {
+                    return Err(ClientError::Decode);
+                }
+                let public_blob = match r.read_u8()? {
+                    0 => None,
+                    1 => Some(r.read_u32_bytes(32_768)?),
+                    _ => return Err(ClientError::Decode),
+                };
+                let comment = r.read_opt_u16_str(0, 256)?;
+                let disabled = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ClientError::Decode),
+                };
+                let revoked_at = r.read_opt_ts()?;
+                let expires_at = r.read_opt_ts()?;
+                let created_at = micros_to_timestamp(r.read_i64()?)?;
+                let updated_at = micros_to_timestamp(r.read_i64()?)?;
+                let row_version = r.read_u64()?;
+                let body_bytes = match r.read_u8()? {
+                    0 => None,
+                    1 => {
+                        let raw = r.read_u32_secret_bytes(65_536)?;
+                        // The body must be a well-formed VGPM2 key payload whose
+                        // usage/visibility agree with the record metadata.
+                        match Vgpm2Codec::decode_expected(raw.expose(), vgpm2_tag::KEY) {
+                            Ok(Vgpm2Payload::Key(body)) => {
+                                if body.key_usage != key_usage || body.visibility != visibility {
+                                    return Err(ClientError::Decode);
+                                }
+                            }
+                            _ => return Err(ClientError::Decode),
+                        }
+                        Some(raw)
+                    }
+                    _ => return Err(ClientError::Decode),
+                };
+                r.finish()?;
+                keys.push(Vga2KeyRecord {
+                    id,
+                    name,
+                    description,
+                    key_usage,
+                    key_kind,
+                    visibility,
+                    algorithm,
+                    fingerprint,
+                    public_blob,
+                    comment,
+                    disabled,
+                    revoked_at,
+                    expires_at,
+                    created_at,
+                    updated_at,
+                    row_version,
+                    body_bytes,
+                });
+            }
+            REC_TEMPLATE => {
+                if templates.len() >= MAX_ARCHIVE_ITEMS {
+                    return Err(ClientError::Decode);
+                }
+                let mut r = SliceReader::new(rec);
+                let json = r.read_u32_bytes(MAX_TEMPLATE_JSON_BYTES)?;
+                r.finish()?;
+                let dto: TemplateDto =
+                    serde_json::from_slice(&json).map_err(|_| ClientError::Decode)?;
+                let manifest = dto.to_manifest().map_err(|_| ClientError::Decode)?;
+                vaelguard_core::validate_template_manifest(&manifest)
+                    .map_err(|_| ClientError::Decode)?;
+                templates.push(Vga2TemplateRecord { dto });
             }
             REC_END_OF_ARCHIVE => {
                 if rec_len != 0 || pos != bytes.len() {
@@ -1438,15 +1435,28 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
         return Err(ClientError::Decode);
     }
     let vault = vault.ok_or(ClientError::Decode)?;
-    Ok(Vga1Archive {
+    let archive = Vga2Archive {
         exported_at,
         vault,
         icons,
-        folders,
-        items,
+        groups,
+        secrets,
         attachments,
-        links,
-    })
+        certs,
+        keys,
+        templates,
+    };
+    if archive.item_count() > MAX_ARCHIVE_ITEMS {
+        return Err(ClientError::Decode);
+    }
+    Ok(archive)
+}
+
+fn valid_fingerprint(fp: &str) -> bool {
+    fp.len() == 64
+        && fp
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Encrypt raw bytes with `age` (`X25519`, `SSH`, or `scrypt` passphrase with work factor `<= 20`).
@@ -1762,14 +1772,13 @@ fn verify_existing_dir(dir: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// Export an entire vault (`vault_id`) as an `age`-encrypted `VGA1` archive written atomically
+/// Export the singleton vault as an `age`-encrypted `VGA2` archive written atomically
 /// to `out_path` (`0600` temp file -> `sync_all` -> atomic rename, zero plaintext temp files).
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, encryption, invalid path, or I/O failure.
 pub async fn export_vault_age(
     client: &LocalVaultClient,
-    vault_id: Id,
     out_path: &Path,
     target: &AgeExportTarget,
     armored: bool,
@@ -1780,12 +1789,12 @@ pub async fn export_vault_age(
         ));
     }
     validate_config_path(out_path)?;
-    let archive = build_vga1_archive_from_vault(client, vault_id).await?;
+    let archive = build_vga2_archive_from_vault(client).await?;
     let out_owned = out_path.to_path_buf();
     let target_owned = target.clone();
 
     tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
-        let vga1_bytes = encode_vga1_archive(&archive)?;
+        let vga2_bytes = encode_vga2_archive(&archive)?;
         let parent = out_owned
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1825,7 +1834,7 @@ pub async fn export_vault_age(
                 f.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .map_err(|_| ClientError::Io("failed setting 0600 on temp archive file"))?;
             }
-            let f = write_encrypted_age_stream(&vga1_bytes, &target_owned, armored, f)?;
+            let f = write_encrypted_age_stream(&vga2_bytes, &target_owned, armored, f)?;
             f.sync_all()
                 .map_err(|_| ClientError::Io("failed syncing temp archive file"))?;
             Ok(())
@@ -1870,13 +1879,13 @@ pub async fn export_vault_age(
     .map_err(|_| ClientError::Io("age export task failed"))?
 }
 
-/// Decrypt an `age`-encrypted `VGA1` archive at `archive_path` and merge it into `vault_slug` in `client`.
+/// Decrypt an `age`-encrypted `VGA2` archive at `archive_path` and merge it into the
+/// singleton vault in `client`.
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, decryption, archive validation, or merge failure.
 pub async fn import_vault_age(
     client: &LocalVaultClient,
-    vault_slug: &str,
     archive_path: &Path,
     identity: &AgeImportIdentity,
     strategy: MergeStrategy,
@@ -1890,7 +1899,7 @@ pub async fn import_vault_age(
     let path_owned = archive_path.to_path_buf();
     let id_owned = identity.clone();
 
-    let archive = tokio::task::spawn_blocking(move || -> Result<Vga1Archive, ClientError> {
+    let archive = tokio::task::spawn_blocking(move || -> Result<Vga2Archive, ClientError> {
         #[cfg(not(unix))]
         {
             let sym_meta = std::fs::symlink_metadata(&path_owned)
@@ -1932,12 +1941,12 @@ pub async fn import_vault_age(
 
         let bounded = BufReader::new(f.take((max_enc + 1) as u64));
         let plain = decrypt_age_reader(bounded, &id_owned, MAX_SCRYPT_WORK_FACTOR)?;
-        decode_vga1_archive(plain.expose())
+        decode_vga2_archive(plain.expose())
     })
     .await
     .map_err(|_| ClientError::Io("age import task failed"))??;
 
-    merge_vga1_archive(client, &archive, vault_slug, strategy).await
+    merge_vga2_archive(client, &archive, strategy).await
 }
 
 // --- Binary helpers ---
@@ -1992,33 +2001,15 @@ fn push_opt_u16_str(out: &mut Vec<u8>, s: Option<&str>) -> Result<(), ClientErro
     Ok(())
 }
 
-const fn vault_kind_to_u8(k: VaultKind) -> u8 {
-    match k {
-        VaultKind::Personal => 1,
-        VaultKind::Shared => 2,
-        VaultKind::Service => 3,
+fn push_opt_ts(out: &mut Vec<u8>, ts: Option<Timestamp>) -> Result<(), ClientError> {
+    match ts {
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&timestamp_to_unix_micros(v)?.to_le_bytes());
+        }
+        None => out.push(0),
     }
-}
-
-fn u8_to_vault_kind(b: u8) -> Result<VaultKind, ClientError> {
-    match b {
-        1 => Ok(VaultKind::Personal),
-        2 => Ok(VaultKind::Shared),
-        3 => Ok(VaultKind::Service),
-        _ => Err(ClientError::Decode),
-    }
-}
-
-fn u8_to_secret_kind(b: u8) -> Result<VaultSecretKind, ClientError> {
-    match b {
-        0x01 => Ok(VaultSecretKind::Secret),
-        0x02 => Ok(VaultSecretKind::Login),
-        0x03 => Ok(VaultSecretKind::Certificate),
-        0x04 => Ok(VaultSecretKind::Key),
-        0x05 => Ok(VaultSecretKind::Note),
-        0x06 => Ok(VaultSecretKind::Passkey),
-        _ => Err(ClientError::Decode),
-    }
+    Ok(())
 }
 
 fn micros_to_timestamp(micros: i64) -> Result<Timestamp, ClientError> {
@@ -2065,6 +2056,11 @@ impl<'a> SliceReader<'a> {
         Ok(i64::from_le_bytes(b))
     }
 
+    fn read_u64(&mut self) -> Result<u64, ClientError> {
+        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| ClientError::Decode)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
     fn read_id(&mut self) -> Result<Id, ClientError> {
         let b: [u8; 16] = self.take(16)?.try_into().map_err(|_| ClientError::Decode)?;
         Ok(Id::from_bytes(b))
@@ -2074,6 +2070,14 @@ impl<'a> SliceReader<'a> {
         match self.read_u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.read_id()?)),
+            _ => Err(ClientError::Decode),
+        }
+    }
+
+    fn read_opt_ts(&mut self) -> Result<Option<Timestamp>, ClientError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(micros_to_timestamp(self.read_i64()?)?)),
             _ => Err(ClientError::Decode),
         }
     }
@@ -2103,14 +2107,6 @@ impl<'a> SliceReader<'a> {
         }
     }
 
-    fn read_u16_secret_text(&mut self, min: usize, max: usize) -> Result<SecretText, ClientError> {
-        let len = usize::from(self.read_u16()?);
-        if len < min || len > max {
-            return Err(ClientError::Decode);
-        }
-        SecretText::from_utf8(self.take(len)?).map_err(|_| ClientError::Decode)
-    }
-
     fn read_u32_bytes(&mut self, max: usize) -> Result<Vec<u8>, ClientError> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| ClientError::Decode)?;
         if len > max {
@@ -2132,5 +2128,106 @@ impl<'a> SliceReader<'a> {
             return Err(ClientError::Decode);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    trait Vga2TagTestExt {
+        fn as_pair_key(&self) -> &str;
+    }
+
+    impl Vga2TagTestExt for Vga2Tag {
+        fn as_pair_key(&self) -> &str {
+            &self.key
+        }
+    }
+
+    fn minimal_archive() -> Vga2Archive {
+        Vga2Archive {
+            exported_at: micros_to_timestamp(1_700_000_000_000_000).unwrap(),
+            vault: Vga2VaultHeader {
+                slug: VaultSlug::parse("default").unwrap(),
+                name: "Default".to_owned(),
+                kind: VaultKind::Personal,
+                description: None,
+            },
+            icons: Vec::new(),
+            groups: Vec::new(),
+            secrets: vec![Vga2SecretRecord {
+                id: Id::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0001),
+                group_id: None,
+                key: SecretKey::parse("prod/db").unwrap(),
+                secret_type: "login".to_owned(),
+                template_revision: 1,
+                url: Some("https://db.example.com".to_owned()),
+                username: Some("svc".to_owned()),
+                icon_id: None,
+                sort_order: 0,
+                disabled: false,
+                expires_at: None,
+                created_at: micros_to_timestamp(1_700_000_000_000_000).unwrap(),
+                updated_at: micros_to_timestamp(1_700_000_100_000_000).unwrap(),
+                row_version: 1,
+                value: SecretBytes::from_slice(b"s3cr3t-value"),
+                notes: Some(SecretText::new("a note")),
+                fields: vec![Vga2FieldRecord {
+                    field_id: Id::from_u128(0x018f_0000_0000_7000_8000_0000_0000_0002),
+                    name: "token".to_owned(),
+                    label: None,
+                    type_hint: FieldTypeHint::Secret,
+                    encrypted: true,
+                    sort_order: 0,
+                    value: SecretText::new("field-secret"),
+                }],
+                tags: vec![Vga2Tag {
+                    key: "env".to_owned(),
+                    value: "prod".to_owned(),
+                }],
+            }],
+            attachments: Vec::new(),
+            certs: Vec::new(),
+            keys: Vec::new(),
+            templates: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vga2_round_trips_and_redacts_debug() {
+        let archive = minimal_archive();
+        let debug = format!("{archive:?}");
+        assert!(!debug.contains("s3cr3t-value"));
+        assert!(!debug.contains("field-secret"));
+
+        let encoded = encode_vga2_archive(&archive).unwrap();
+        assert_eq!(&encoded[..4], b"VGA2");
+        let decoded = decode_vga2_archive(&encoded).unwrap();
+        assert_eq!(decoded.secrets.len(), 1);
+        assert_eq!(decoded.secrets[0].key.as_str(), "prod/db");
+        assert_eq!(decoded.secrets[0].value.expose(), b"s3cr3t-value");
+        assert_eq!(decoded.secrets[0].fields[0].value.as_str(), "field-secret");
+        assert_eq!(decoded.secrets[0].tags[0].as_pair_key(), "env");
+    }
+
+    #[test]
+    fn vga1_magic_fails_closed() {
+        let archive = minimal_archive();
+        let mut encoded = encode_vga2_archive(&archive).unwrap().to_vec();
+        encoded[..4].copy_from_slice(b"VGA1");
+        encoded[4] = 1;
+        assert!(matches!(
+            decode_vga2_archive(&encoded),
+            Err(ClientError::Decode)
+        ));
+    }
+
+    #[test]
+    fn truncated_archive_fails_closed() {
+        let archive = minimal_archive();
+        let encoded = encode_vga2_archive(&archive).unwrap();
+        let half = &encoded[..encoded.len() / 2];
+        assert!(decode_vga2_archive(half).is_err());
     }
 }
