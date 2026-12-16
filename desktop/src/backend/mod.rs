@@ -2627,14 +2627,16 @@ impl DesktopBackend {
                     return self.refresh_daemon_agent_state().await;
                 }
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                // Include revoked rows: summaries carry `revoked_at` for UI
+                // display and post-revoke verification.
                 self.agent_policies = local
-                    .list_agent_policies(false)
+                    .list_agent_policies(true)
                     .await?
                     .iter()
                     .map(AgentPolicySummary::from_local)
                     .collect::<Result<Vec<_>, _>>()?;
                 self.agent_tokens = local
-                    .list_agent_tokens(false)
+                    .list_agent_tokens(true)
                     .await?
                     .into_iter()
                     .map(AgentTokenSummary::from_local)
@@ -2661,7 +2663,7 @@ impl DesktopBackend {
             .request(&DaemonRequest::PolicyList {
                 db_path,
                 vault_slug,
-                include_revoked: false,
+                include_revoked: true,
             })
             .await
             .map_err(map_daemon_err)?

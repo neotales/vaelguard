@@ -900,6 +900,14 @@ impl DesktopApp {
             self.set_error(msg);
             return;
         }
+        // Login entries require a username (mandatory username invariant);
+        // rejection preserves every other draft buffer.
+        if self.editor.secret_type == "login" && self.editor.username_edit.text.trim().is_empty() {
+            let msg = "Username is required for login entries.".to_owned();
+            self.editor.validation_error = Some(msg.clone());
+            self.set_error(msg);
+            return;
+        }
         // Generate a passkey into an empty sealed passkey field when RP drafts are filled.
         let rp_id = self.editor.passkey_rp_id_edit.text.trim().to_owned();
         if !rp_id.is_empty() {

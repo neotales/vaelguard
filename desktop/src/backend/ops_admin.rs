@@ -587,10 +587,21 @@ impl DesktopBackend {
             )
             .await?;
 
+            // `active_slot_id` is unset for header-slot (VGDB1) clients;
+            // fall back to the first listed unlock slot so the FIDO2
+            // credential hint is actually persisted.
+            let hint_slot_id = match client.active_slot_id() {
+                Some(id) => Some(id),
+                None => client
+                    .list_unlock_slots()
+                    .await
+                    .ok()
+                    .and_then(|slots| slots.into_iter().next().map(|s| s.id)),
+            };
             if let Some(f_idx) = fido_factor_idx
                 && let Some(cred_id) = fido2_credential_id
                 && container.is_encrypted_vgdb1()
-                && let Some(slot_id) = client.active_slot_id()
+                && let Some(slot_id) = hint_slot_id
             {
                 let mut cred_hex = String::with_capacity(cred_id.len() * 2);
                 for b in cred_id {
@@ -604,6 +615,10 @@ impl DesktopBackend {
                     &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
                 )
                 .await;
+                // Header hints reach disk only on the next persister snapshot;
+                // commit a no-op reorder (audit-only) to flush them now so a
+                // lock immediately after init cannot lose the credential hint.
+                let _ = client.reorder_groups(None, &[]).await;
             }
 
             if let Some(ref kr_val) = kr_key {
@@ -1259,6 +1274,12 @@ impl DesktopBackend {
         icon_id: Option<&str>,
         sort_order: i64,
     ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        // Built-in icon slugs have no seeded `vault_icon` rows (the client
+        // exposes no built-in seeding API), so referencing one violates the
+        // `vault_group.icon_id` FK and fails with Conflict. Omit built-in
+        // slugs on group create (custom icons pass through) instead of
+        // failing the whole create; see `update_group`/`set_group_icon`.
+        let icon_id = icon_id.filter(|i| !vaelguard_core::icon::is_builtin_icon(i));
         let dto = CreateGroupDto {
             id: None,
             parent_id,
@@ -1296,8 +1317,18 @@ impl DesktopBackend {
     pub async fn update_group(
         &mut self,
         group_id: Id,
-        dto: UpdateGroupDto,
+        mut dto: UpdateGroupDto,
     ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        // Built-in icon slugs would violate the `vault_group.icon_id` FK
+        // (no seeded rows, no client seeding API): treat them as unchanged
+        // so rename/move flows that carry a picker default never fail.
+        if dto
+            .icon_id
+            .as_deref()
+            .is_some_and(vaelguard_core::icon::is_builtin_icon)
+        {
+            dto.icon_id = None;
+        }
         let updated = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -1470,6 +1501,11 @@ impl DesktopBackend {
         icon_id: Option<&str>,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
+        if icon_id.is_some_and(vaelguard_core::icon::is_builtin_icon) {
+            return Err(ClientError::InvalidInput(
+                "built-in group icons cannot be persisted yet; import a custom icon",
+            ));
+        }
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -1626,12 +1662,50 @@ impl DesktopBackend {
         let plaintext = self
             .reveal_secret_attachment(secret_id, attachment_id)
             .await?;
-        let meta = self
+        // Do not depend on the selected-secret cache: an attachment created
+        // for a non-selected secret must still export (fetch fresh metadata).
+        let meta = match self
             .selected_attachments
             .iter()
             .find(|a| a.attachment_id == attachment_id)
             .cloned()
-            .ok_or(ClientError::NotFound)?;
+        {
+            Some(meta) => Some(meta),
+            None => match self.mode {
+                BackendMode::Local => {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    local
+                        .list_secret_attachments(secret_id)
+                        .await?
+                        .into_iter()
+                        .find(|a| a.attachment_id == attachment_id)
+                        .map(|a| AttachmentMetaDto {
+                            secret_id: a.secret_id,
+                            attachment_id: a.attachment_id,
+                            name: a.name.as_str().to_owned(),
+                            filename: a.filename,
+                            media_type: a.media_type,
+                            sort_order: a.sort_order,
+                            byte_len: a.byte_len,
+                            seal_id: a.seal_id,
+                        })
+                }
+                BackendMode::Remote => {
+                    let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                    let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                    Some(
+                        remote
+                            .get_secret(vault_id, secret_id)
+                            .await?
+                            .attachments
+                            .into_iter()
+                            .find(|a| a.attachment_id == attachment_id)
+                            .ok_or(ClientError::NotFound)?,
+                    )
+                }
+            },
+        }
+        .ok_or(ClientError::NotFound)?;
         tokio::task::spawn_blocking(move || write_secret_file_0600(&dest, plaintext.expose()))
             .await
             .map_err(|_| ClientError::Io("attachment export task panicked"))??;

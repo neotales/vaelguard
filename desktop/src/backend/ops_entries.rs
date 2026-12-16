@@ -262,7 +262,11 @@ impl DesktopBackend {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
                     let _ = local.vault_id();
                     let tags = dto.tags.clone();
-                    let secret = local.create_secret(dto).await?;
+                    let created_secret = local.create_secret(dto).await?;
+                    // The create return header may omit the resolved `group_id`
+                    // for Flat K/V writes that auto-create ancestor groups;
+                    // re-fetch so the returned summary carries the canonical key.
+                    let secret = local.get_secret(created_secret.id).await?;
                     let raw_groups = self.local_groups_raw().await?;
                     secret_summary_from_local(&secret, &raw_groups, tags)?
                 }
@@ -340,6 +344,10 @@ impl DesktopBackend {
         secret_id: Id,
         dto: UpdateSecretDto,
     ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        let was_selected = self
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.secret.id == secret_id);
         let updated = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -363,7 +371,10 @@ impl DesktopBackend {
                     }
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                    let secret = local.update_secret(secret_id, dto).await?;
+                    let _updated_secret = local.update_secret(secret_id, dto).await?;
+                    // Re-fetch the header so Flat K/V moves carry the resolved
+                    // canonical key in the returned summary (see `create_secret`).
+                    let secret = local.get_secret(secret_id).await?;
                     let raw_groups = self.local_groups_raw().await?;
                     let tag_rows = local.list_secret_tags(secret_id).await?;
                     let tags = tag_rows
@@ -383,6 +394,11 @@ impl DesktopBackend {
             }
         };
         self.refresh_secrets().await?;
+        if was_selected {
+            // Reload detail/tags/versions so the inspector never shows the
+            // pre-update snapshot after a save.
+            self.select_secret(secret_id).await?;
+        }
         Ok(updated)
     }
 
@@ -688,6 +704,10 @@ impl DesktopBackend {
         secret_id: Id,
         row_version: u64,
     ) -> Result<(), ClientError> {
+        let was_selected = self
+            .selected_detail
+            .as_ref()
+            .is_some_and(|d| d.secret.id == secret_id);
         let expected = self.current_row_version(secret_id).await?;
         match self.mode {
             BackendMode::Local => {
@@ -711,7 +731,13 @@ impl DesktopBackend {
             }
         }
         self.hide_revealed();
-        self.refresh_secrets().await
+        self.refresh_secrets().await?;
+        if was_selected {
+            // Refresh alone leaves stale detail/version caches; reload the
+            // restored secret so history shows the new live version.
+            self.select_secret(secret_id).await?;
+        }
+        Ok(())
     }
 
     /// Replace a secret's strict `key=value` tags.

@@ -713,12 +713,18 @@ impl EntryEditorState {
     pub fn wipe_secrets(&mut self) {
         self.value_edit.replace_text("");
         self.notes_edit.replace_text("");
+        // Username/URL drafts can carry account identifiers entered alongside
+        // secrets; lock/wipe must not leave them in the editor either.
+        self.username_edit.replace_text("");
+        self.url_edit.replace_text("");
         for f in &mut self.fields {
             f.value.replace_text("");
         }
         self.passkey_user_name_edit.replace_text("");
         self.initial_value.wipe();
         self.initial_notes.wipe();
+        self.initial_username.clear();
+        self.initial_url.clear();
         self.validation_error = None;
     }
 
@@ -782,7 +788,9 @@ impl EntryEditorState {
         let mut out = Vec::new();
         for (idx, f) in self.fields.iter().enumerate() {
             let name = f.name.text.trim();
-            if name.is_empty() {
+            if name.is_empty() || f.value.text.is_empty() {
+                // Skip blank rows (incl. untouched template-locked drafts):
+                // sending empty values would fail hint validation on create.
                 continue;
             }
             if vaelguard_core::FieldKey::parse(name).is_err() {
@@ -936,6 +944,13 @@ impl EntryEditorState {
                 .find(|(n, _)| n == &name)
                 .map(|(_, v)| v.as_str());
             let changed = initial_val.is_none_or(|iv| iv != f.value.text);
+            if f.field_id.is_none() && f.value.text.is_empty() {
+                // Template-locked (or blank user) draft that was never filled
+                // and does not exist on the item yet: sending an empty Set
+                // would fail hint validation; skip it entirely. Existing
+                // fields (`field_id` set) emptied by the user still send.
+                continue;
+            }
             if !f.revealed && !changed && f.field_id.is_some() {
                 updates.push(SecretFieldUpdateDto::keep(name));
             } else {

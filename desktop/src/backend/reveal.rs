@@ -456,7 +456,20 @@ impl RevealedSecret {
 fn build_display_text(value: &SecretBytes, notes: Option<&SecretText>) -> SecretText {
     let mut buf = Zeroizing::new(String::new());
     if let Ok(text) = std::str::from_utf8(value.expose()) {
-        buf.push_str(text);
+        // Passkey secrets mirror their sealed `passkey` field JSON in the
+        // primary value; never let the private-key hex reach display text.
+        if let Ok(mut json) = serde_json::from_str::<JsonValue>(text)
+            && let Some(obj) = json.as_object_mut()
+            && obj.contains_key("private_key_hex")
+        {
+            obj.insert(
+                "private_key_hex".to_owned(),
+                JsonValue::String("[redacted]".to_owned()),
+            );
+            buf.push_str(&json.to_string());
+        } else {
+            buf.push_str(text);
+        }
     } else {
         let _ = write!(&mut buf, "<{} binary bytes>", value.len());
     }

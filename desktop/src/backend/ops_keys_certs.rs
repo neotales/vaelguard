@@ -500,7 +500,46 @@ impl DesktopBackend {
     ///
     /// # Errors
     /// Returns [`ClientError`] on invalid input, FIPS refusal, or lock.
+    /// FIPS boundary for top-level key writes: while a FIPS session is active
+    /// (local container or daemon), non-FIPS kinds/usages must be refused in
+    /// the desktop backend before any local, daemon, or remote transport —
+    /// a Remote-mode switch must never bypass the active FIPS session.
+    fn fips_guard_key(
+        &self,
+        kind: Option<CoreKeyKind>,
+        usage: Option<KeyUsage>,
+        algorithm: Option<&str>,
+    ) -> Result<(), ClientError> {
+        if !self.has_active_fips_session() {
+            return Ok(());
+        }
+        if usage == Some(KeyUsage::Age) {
+            return Err(ClientError::FipsDisallowed(
+                "age keys are disallowed in FIPS mode",
+            ));
+        }
+        if kind.is_some_and(|k| !k.is_fips_allowed()) {
+            return Err(ClientError::FipsDisallowed(
+                "key kind is disallowed in FIPS mode",
+            ));
+        }
+        if let Some(alg) = algorithm {
+            let lower = alg.to_ascii_lowercase();
+            if lower.contains("ed25519") || lower.contains("x25519") || lower == "age" {
+                return Err(ClientError::FipsDisallowed(
+                    "key algorithm is disallowed in FIPS mode",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_key(&mut self, dto: CreateKeyDto) -> Result<KeySummaryDto, ClientError> {
+        self.fips_guard_key(
+            dto.key_kind,
+            Some(dto.key_usage),
+            Some(dto.algorithm.as_str()),
+        )?;
         let summary = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -614,6 +653,7 @@ impl DesktopBackend {
         key_id: Id,
         dto: UpdateKeyDto,
     ) -> Result<KeySummaryDto, ClientError> {
+        self.fips_guard_key(dto.key_kind, dto.key_usage, dto.algorithm.as_deref())?;
         let summary = match self.mode {
             BackendMode::Local => {
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
@@ -1015,20 +1055,30 @@ impl DesktopBackend {
 
     // -- Expiring member-share links (Remote ServerSealed only) -------------------
 
-    fn require_shareable_remote(&self) -> Result<(), ClientError> {
+    fn require_shareable_remote(&self, target_vault_id: Option<Id>) -> Result<(), ClientError> {
         match self.mode {
             BackendMode::Local => Err(ClientError::Unsupported(
                 "member shares require a remote server",
             )),
             BackendMode::Remote => {
-                if let Some(vault) = self.selected_vault()
-                    && vault.encryption_mode == EncryptionMode::ClientE2eeDouble
-                {
-                    return Err(ClientError::Unsupported(
+                // Fail closed: only a known ServerSealed target may proceed.
+                // An unknown/missing vault summary must never fall through to
+                // the transport (the server also refuses E2EE shares, but the
+                // desktop must not rely on that alone).
+                let target = target_vault_id.or(self.selected_vault_id);
+                let mode = target.and_then(|id| {
+                    self.vaults
+                        .iter()
+                        .chain(self.remote_vaults.iter())
+                        .find(|v| v.id == id)
+                        .map(|v| v.encryption_mode)
+                });
+                match mode {
+                    Some(EncryptionMode::ServerSealed) => Ok(()),
+                    _ => Err(ClientError::Unsupported(
                         "member shares support ServerSealed vaults only",
-                    ));
+                    )),
                 }
-                Ok(())
             }
         }
     }
@@ -1043,7 +1093,7 @@ impl DesktopBackend {
         &mut self,
         dto: &MemberShareCreateDto,
     ) -> Result<MemberShareToken, ClientError> {
-        self.require_shareable_remote()?;
+        self.require_shareable_remote(Some(dto.vault_id))?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let created = remote.create_member_share(dto).await?;
         let token = MemberShareToken {
@@ -1061,7 +1111,7 @@ impl DesktopBackend {
     /// # Errors
     /// Returns [`ClientError::Unsupported`] in Local mode, or [`ClientError`] on failure.
     pub async fn revoke_member_share(&mut self, share_id: Id) -> Result<(), ClientError> {
-        self.require_shareable_remote()?;
+        self.require_shareable_remote(None)?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         remote.revoke_member_share(share_id).await?;
         if self
@@ -1085,7 +1135,7 @@ impl DesktopBackend {
         &mut self,
         token: SecretText,
     ) -> Result<MemberShareRedeemResponseDto, ClientError> {
-        self.require_shareable_remote()?;
+        self.require_shareable_remote(None)?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let resp = remote
             .redeem_member_share(&MemberShareRedeemDto {
