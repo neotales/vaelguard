@@ -1630,9 +1630,6 @@ pub(super) async fn update_key_handler(
         Err(StoreError::NotFound) => return not_found(),
         Err(err) => return map_store_error(err),
     };
-    if existing_meta.revoked_at.is_some() {
-        return fail(StatusCode::GONE, "key_revoked");
-    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -1663,6 +1660,11 @@ pub(super) async fn update_key_handler(
         )
         .await;
         return not_found();
+    }
+    // Revoked check AFTER authorization: unauthorized callers already
+    // received a uniform 404 above, so this 410 leaks nothing to them.
+    if existing_meta.revoked_at.is_some() {
+        return fail(StatusCode::GONE, "key_revoked");
     }
     let expected = match resolve_if_match_row_version(
         &headers,

@@ -197,9 +197,7 @@ pub fn decrypt_openssh_private_key(
     let key_type = pr.read_utf8()?;
     let (key_kind, pkcs8_der, comment) =
         parse_private_key_fields(key_type, &mut pr, &pub_blob, fips_mode)?;
-    if comment.len() > 256 || comment.bytes().any(|b| b == 0) {
-        return Err(SealError::Corrupt);
-    }
+    validate_openssh_comment(&comment)?;
 
     // Strictly verify OpenSSH padding bytes (1, 2, 3, ..., k).
     let pad = pr.take_remaining();
@@ -416,6 +414,30 @@ pub fn openssh_public_key_matches(
     expected_pub_line: &str,
     wire_public_blob: &[u8],
 ) -> Result<bool, SealError> {
+    let (alg_token, b64_token) = parse_expected_public_line(expected_pub_line)?;
+    if wire_public_blob.is_empty() {
+        return Err(SealError::Corrupt);
+    }
+    if wire_public_blob.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    let wire_alg = SshCursor::new(wire_public_blob).read_utf8()?;
+
+    if alg_token != wire_alg {
+        return Ok(false);
+    }
+    let decoded = B64
+        .decode(&b64_token)
+        .map_err(|_| SealError::InvalidInput)?;
+    if decoded.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    Ok(bool::from(decoded.as_slice().ct_eq(wire_public_blob)))
+}
+
+/// Split an expected public key line into its algorithm and base64 tokens,
+/// validating the optional comment portion with [`validate_openssh_comment`].
+fn parse_expected_public_line(expected_pub_line: &str) -> Result<(String, String), SealError> {
     if expected_pub_line.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -427,25 +449,34 @@ pub fn openssh_public_key_matches(
     {
         return Err(SealError::InvalidInput);
     }
-    if wire_public_blob.is_empty() {
-        return Err(SealError::Corrupt);
-    }
-    if wire_public_blob.len() > MAX_CRYPTO_FILE_BYTES {
-        return Err(SealError::Oversized);
-    }
-    let wire_alg = SshCursor::new(wire_public_blob).read_utf8()?;
-
     let mut parts = expected_pub_line.split(' ').filter(|part| !part.is_empty());
     let alg_token = parts.next().ok_or(SealError::InvalidInput)?;
     let b64_token = parts.next().ok_or(SealError::InvalidInput)?;
-    if alg_token != wire_alg {
-        return Ok(false);
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    validate_openssh_comment(&comment)?;
+    Ok((alg_token.to_owned(), b64_token.to_owned()))
+}
+
+/// Fully validate an expected public key line before any key processing:
+/// bounded length, `<alg> <base64>[ <comment>]` shape, a decodable base64
+/// wire blob whose leading SSH algorithm string matches the algorithm
+/// token, and a legal comment.
+fn validate_expected_public_key(expected_public_key: &str) -> Result<(), SealError> {
+    let (alg_token, b64_token) = parse_expected_public_line(expected_public_key)?;
+    let decoded = B64
+        .decode(&b64_token)
+        .map_err(|_| SealError::InvalidInput)?;
+    if decoded.is_empty() {
+        return Err(SealError::InvalidInput);
     }
-    let decoded = B64.decode(b64_token).map_err(|_| SealError::InvalidInput)?;
     if decoded.len() > MAX_CRYPTO_FILE_BYTES {
         return Err(SealError::Oversized);
     }
-    Ok(bool::from(decoded.as_slice().ct_eq(wire_public_blob)))
+    let wire_alg = SshCursor::new(&decoded).read_utf8()?;
+    if alg_token != wire_alg {
+        return Err(SealError::InvalidInput);
+    }
+    Ok(())
 }
 
 /// Sign a bounded message with an OpenSSH or plain PKCS#8 PEM private key.
@@ -478,9 +509,9 @@ pub fn sign_ssh_message(
     fips: bool,
 ) -> Result<SshSignatureOutput, SealError> {
     validate_openssh_passphrase(passphrase)?;
-    if expected_public_key.is_empty() {
-        return Err(SealError::InvalidInput);
-    }
+    // Validate the expected public key (shape, base64 wire blob, comment)
+    // before any key parsing or `bcrypt_pbkdf` work can run.
+    validate_expected_public_key(expected_public_key)?;
     if data.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -734,6 +765,7 @@ fn parse_private_key_fields(
                 return Err(SealError::Corrupt);
             }
             let comment = pr.read_utf8()?.to_owned();
+            validate_openssh_comment(&comment)?;
             let scalar = left_pad_scalar::<32>(d)?;
             let sk = P256SecretKey::from_slice(&*scalar).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
@@ -764,6 +796,7 @@ fn parse_private_key_fields(
                 return Err(SealError::Corrupt);
             }
             let comment = pr.read_utf8()?.to_owned();
+            validate_openssh_comment(&comment)?;
             let scalar = left_pad_scalar::<48>(d)?;
             let sk = P384SecretKey::from_slice(&*scalar).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
@@ -791,6 +824,7 @@ fn parse_private_key_fields(
                 return Err(SealError::Corrupt);
             }
             let comment = pr.read_utf8()?.to_owned();
+            validate_openssh_comment(&comment)?;
             let scalar = left_pad_scalar::<66>(d)?;
             let sk = P521SecretKey::from_slice(&*scalar).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
@@ -831,6 +865,7 @@ fn parse_openssh_ed25519_fields(
         return Err(SealError::Corrupt);
     }
     let comment = pr.read_utf8()?.to_owned();
+    validate_openssh_comment(&comment)?;
     let mut seed = Zeroizing::new([0u8; 32]);
     seed.copy_from_slice(&sk_64[..32]);
     let derived = SigningKey::from_bytes(&seed).verifying_key();
@@ -862,6 +897,7 @@ fn parse_openssh_rsa_fields(
     let p_be = Zeroizing::new(strip_leading_zero_bytes(pr.read_bytes()?).to_vec());
     let q_be = Zeroizing::new(strip_leading_zero_bytes(pr.read_bytes()?).to_vec());
     let comment = pr.read_utf8()?.to_owned();
+    validate_openssh_comment(&comment)?;
 
     if n_be.is_empty() || e_be.is_empty() || d_be.is_empty() || p_be.is_empty() || q_be.is_empty() {
         return Err(SealError::Corrupt);
@@ -1938,6 +1974,67 @@ mod tests {
         assert_ne!(
             derive_openssh_public_key_line(garbage, None, Some(&boundary), false).unwrap_err(),
             SealError::Oversized
+        );
+    }
+
+    #[test]
+    fn public_key_matches_rejects_oversized_and_control_comments() {
+        let material = unified_ssh_key(KeyKind::Ed25519);
+        let wire = material.public_key.as_deref().expect("wire blob");
+        let line = format_openssh_public_key(&material).expect("line");
+        let oversized = format!("{line} {}", "x".repeat(MAX_OPENSSH_COMMENT_BYTES + 1));
+        assert_eq!(
+            openssh_public_key_matches(&oversized, wire).unwrap_err(),
+            SealError::Oversized
+        );
+        for bad in ["bad\tcomment", "bad\u{85}comment", "bad\u{7f}comment"] {
+            let with_control = format!("{line} {bad}");
+            assert_eq!(
+                openssh_public_key_matches(&with_control, wire).unwrap_err(),
+                SealError::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_rejects_bad_expected_public_key_comment_before_key_processing() {
+        let material = unified_ssh_key(KeyKind::Ed25519);
+        let pem = openssh_pem(&material, Some(TEST_PASS));
+        let line = format_openssh_public_key(&material).expect("line");
+        // Oversized comment: the error must win over key decryption, proving
+        // validation runs before `load_private_key_material` / `bcrypt_pbkdf`.
+        let oversized = format!("{line} {}", "x".repeat(MAX_OPENSSH_COMMENT_BYTES + 1));
+        assert_eq!(
+            sign_ssh_message(&pem, Some(TEST_PASS), &oversized, MESSAGE, false).unwrap_err(),
+            SealError::Oversized
+        );
+        assert_eq!(
+            sign_ssh_message(b"not a pem", None, &oversized, MESSAGE, false).unwrap_err(),
+            SealError::Oversized
+        );
+        let with_control = format!("{line} bad\tcomment");
+        assert_eq!(
+            sign_ssh_message(b"not a pem", None, &with_control, MESSAGE, false).unwrap_err(),
+            SealError::InvalidInput
+        );
+        // A base64 blob whose leading SSH string disagrees with the algorithm
+        // token is likewise rejected before any key work.
+        let mismatched = format!("ssh-rsa {}", line.split_whitespace().nth(1).unwrap());
+        assert_eq!(
+            sign_ssh_message(b"not a pem", None, &mismatched, MESSAGE, false).unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+
+    #[test]
+    fn decrypt_rejects_embedded_control_comment() {
+        let mut material = unified_ssh_key(KeyKind::Ed25519);
+        material.comment = "bad\ncomment".to_owned();
+        let pem = openssh_pem(&material, None);
+        assert_eq!(
+            decrypt_openssh_private_key(&pem, None, false).unwrap_err(),
+            SealError::InvalidInput
         );
     }
 

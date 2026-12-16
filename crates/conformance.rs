@@ -2827,6 +2827,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
             actor_kind: ActorKind::User,
             now: ctx.plus(10),
             audit: None,
+            issuer_extra_group_ids: Vec::new(),
+            recipient_extra_group_ids: Vec::new(),
+            recipient_external_groups: Vec::new(),
+            issuer_is_admin: false,
+            recipient_is_admin: false,
+            enforce_live_policy: false,
         })
         .await
         .expect("redeem share");
@@ -2841,6 +2847,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::ServiceAccount,
                 now: ctx.plus(10),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),
@@ -2856,6 +2868,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::User,
                 now: ctx.plus(11),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),
@@ -2870,6 +2888,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::User,
                 now: ctx.plus(11),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),
@@ -2906,6 +2930,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                     actor_kind: ActorKind::User,
                     now: race_now,
                     audit: None,
+                    issuer_extra_group_ids: Vec::new(),
+                    recipient_extra_group_ids: Vec::new(),
+                    recipient_external_groups: Vec::new(),
+                    issuer_is_admin: false,
+                    recipient_is_admin: false,
+                    enforce_live_policy: false,
                 })
                 .await
         }));
@@ -2971,6 +3001,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::User,
                 now: ctx.plus(21),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),
@@ -3006,6 +3042,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::User,
                 now: ctx.plus(31),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),
@@ -3039,6 +3081,12 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 actor_kind: ActorKind::User,
                 now: ctx.plus(23),
                 audit: None,
+                issuer_extra_group_ids: Vec::new(),
+                recipient_extra_group_ids: Vec::new(),
+                recipient_external_groups: Vec::new(),
+                issuer_is_admin: false,
+                recipient_is_admin: false,
+                enforce_live_policy: false,
             })
             .await
             .map(|_| ()),

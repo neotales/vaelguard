@@ -1940,9 +1940,6 @@ pub(super) async fn update_secret_handler(
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    if existing.deleted_at.is_some() {
-        return fail(StatusCode::CONFLICT, "conflict");
-    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -1996,6 +1993,11 @@ pub(super) async fn update_secret_handler(
     .await
     {
         return resp;
+    }
+    // Deleted check AFTER authorization: unauthorized callers already
+    // received a uniform 404 via `require_secret_cap` above.
+    if existing.deleted_at.is_some() {
+        return fail(StatusCode::CONFLICT, "conflict");
     }
     // Destination authorization when the address changes.
     if let Some(addr) = &address {
@@ -3135,9 +3137,6 @@ pub(super) async fn reveal_secret_handler(
     if secret.deleted_at.is_some() {
         return not_found();
     }
-    if secret.disabled {
-        return fail(StatusCode::FORBIDDEN, "forbidden");
-    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -3291,6 +3290,12 @@ pub(super) async fn reveal_secret_handler(
         )
         .await;
         return deny_response(&vault, &caller);
+    }
+    // Disabled check AFTER authorization: unauthorized callers already
+    // received a uniform 404 via `deny_response` above, so this 403 leaks
+    // nothing to them.
+    if secret.disabled {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
     }
     let notes_allowed = match &notes_cells {
         (Some(_), _, _, _) => match secret_cap_allowed(

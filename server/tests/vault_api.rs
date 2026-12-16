@@ -2766,6 +2766,57 @@ async fn disabled_secret_field_reveal_is_uniform_404_for_unprivileged_caller() {
 }
 
 #[tokio::test]
+async fn disabled_secret_reveal_is_uniform_404_for_unprivileged_caller() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(
+        dir.path(),
+        "disabled-reveal.sqlite",
+        InstanceFlavor::Business,
+    )
+    .await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    create_user(&mut admin, "outsider@example.test").await;
+    let vault = make_vault(&mut admin, "disabledrevealvault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"disabled-reveal-item","secret_type":"login","disabled":true,
+            "value":b64_text("disabled-reveal-value")
+        }),
+    )
+    .await;
+    let sid = secret_id(&secret);
+
+    // Authorized owner still gets the explicit disabled 403.
+    let (status, _h, value) = admin
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}/reveal"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["error"], "forbidden");
+
+    // Unprivileged caller gets a uniform 404 (not the disabled 403), because
+    // authorization runs before the disabled check on the main reveal path.
+    let mut outsider = Client::new(built.router.clone());
+    outsider.login("outsider@example.test").await;
+    let (status, _h, value) = outsider
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}/reveal"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"], "not_found");
+}
+
+#[tokio::test]
 async fn ssh_rotation_without_fields_updates_public_key_preserving_field_id() {
     use vaelguard_core::SecretBytes;
     use vaelguard_core::api::{UpdateSecretDto, WireSecretBytes};

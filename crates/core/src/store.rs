@@ -372,6 +372,55 @@ pub struct RedeemMemberShareRequest {
     /// and synthesize a redacted `member_share.redeem` record from verified
     /// transaction state, never embedding raw share tokens or plaintext secrets.
     pub audit: Option<VaultAuditInput>,
+    /// Standalone auth group IDs for the issuer, merged with the issuer's
+    /// `vault_member_group_member` groups inside the consume transaction.
+    pub issuer_extra_group_ids: Vec<Id>,
+    /// Standalone auth group IDs for the recipient, merged with the
+    /// recipient's `vault_member_group_member` groups inside the consume
+    /// transaction.
+    pub recipient_extra_group_ids: Vec<Id>,
+    /// Recipient's verified external group names for live policy evaluation.
+    pub recipient_external_groups: Vec<String>,
+    /// Whether the issuer holds scope Owner/Admin authority (deferred-policy
+    /// admin fallback inside the consume transaction).
+    pub issuer_is_admin: bool,
+    /// Whether the recipient holds scope Owner/Admin authority at request
+    /// time (carried for parity with the server-side live evaluation).
+    pub recipient_is_admin: bool,
+    /// When `true`, the store re-evaluates live policy and `vault_grant`
+    /// inside the serialized consume transaction and fails closed with
+    /// [`StoreError::Denied`] before incrementing `view_count` or writing
+    /// any audit row.
+    pub enforce_live_policy: bool,
+}
+
+impl RedeemMemberShareRequest {
+    /// Build a consume request with no live-policy context (legacy callers
+    /// and conformance fixtures).
+    #[must_use]
+    pub fn new(
+        scope_id: Id,
+        token_digest: KeyBytes,
+        recipient_principal_id: Id,
+        actor_kind: ActorKind,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Self {
+        Self {
+            scope_id,
+            token_digest,
+            recipient_principal_id,
+            actor_kind,
+            now,
+            audit,
+            issuer_extra_group_ids: Vec::new(),
+            recipient_extra_group_ids: Vec::new(),
+            recipient_external_groups: Vec::new(),
+            issuer_is_admin: false,
+            recipient_is_admin: false,
+            enforce_live_policy: false,
+        }
+    }
 }
 
 /// Result returned by [`VaultStore::redeem_member_share`] after atomic consumption.

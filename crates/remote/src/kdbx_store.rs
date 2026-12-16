@@ -423,32 +423,19 @@ fn text_value(text: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
 }
 
 fn custom_value(entry: &KdbxEntry, field_key: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    // Exact-key dispatch only: no post-authorization fuzzy/normalized
+    // fallback, so a differently-spelled custom key can never satisfy a
+    // canonical-field request.
     let found = entry
         .custom_fields
         .iter()
-        .find(|field| field.key == field_key)
-        .or_else(|| {
-            entry
-                .custom_fields
-                .iter()
-                .find(|field| normalized_custom_key(&field.key) == field_key)
-        });
+        .find(|field| field.key == field_key);
     match found {
         Some(field) if !field.value.is_empty() => {
             Ok(Zeroizing::new(field.value.as_bytes().to_vec()))
         }
         _ => Err(RemoteError::NotFound),
     }
-}
-
-fn normalized_custom_key(key: &str) -> String {
-    key.trim()
-        .chars()
-        .map(|c| match c {
-            '-' | ' ' => '_',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
 }
 
 fn otp_value(entry: &KdbxEntry, kind: KdbxOtpKind) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
@@ -710,13 +697,9 @@ mod tests {
             resolve(&entry, Some("token")).expect("custom").as_slice(),
             b"fixture-token"
         );
-        // Normalized custom-field lookup: "API Key" resolves as #api_key.
-        assert_eq!(
-            resolve(&entry, Some("api_key"))
-                .expect("normalized")
-                .as_slice(),
-            b"fixture-api-key"
-        );
+        // Exact-key dispatch only: the stored "API Key" field does NOT
+        // satisfy an `#api_key` request via normalized fallback.
+        assert_eq!(resolve(&entry, Some("api_key")), Err(RemoteError::NotFound));
         assert!(
             resolve(&entry, Some("totp"))
                 .expect("otp")

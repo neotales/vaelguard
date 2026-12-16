@@ -714,7 +714,7 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
              JOIN auth_membership_role mr ON mr.membership_id = m.id \
              JOIN auth_role r ON r.id = mr.role_id \
              WHERE m.tenant_id = ?1 AND r.tenant_id = ?2 AND m.status = 'active' \
-             AND r.name IN ('owner', 'admin') ORDER BY CASE r.name WHEN 'owner' THEN 0 ELSE 1 END, m.user_id ASC",
+             AND r.name IN ('owner', 'admin') ORDER BY r.name DESC, m.user_id ASC",
             QueryOptions::new()
                 .indexed([])
                 .bind(

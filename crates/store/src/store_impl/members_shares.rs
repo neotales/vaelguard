@@ -4,16 +4,22 @@
 //! [`StoreError::Unsupported`].
 
 use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update, col};
+use vaelguard_access::{
+    AccessCapability, AccessKind, AccessRequest, Binding, Effect, EmptyPolicy, Policy,
+    PolicyStatus, Principal, PrincipalKind, evaluate,
+};
 use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
-    AgentTokenConsumeResult, AuditOutcome, ChangeEntityKind, ChangeOp, EncryptionMode,
-    EvalGrantRequest, GrantEffect, GrantScopeKind, Id, KeyBytes, KeyVisibility,
-    MAX_MEMBER_SHARE_TTL_SECS, MAX_MEMBER_SHARE_VIEWS, MemberRole, MemberShareRedemption,
-    MemberState, RedeemMemberShareRequest, ShareDomain, StoreError, Timestamp, VaultAgentPolicy,
+    AgentTokenConsumeResult, AuditOutcome, CanonicalSelector, ChangeEntityKind, ChangeOp,
+    EncryptionMode, EvalGrantRequest, FieldKey, FieldStorage, GrantEffect, GrantPrincipalKind,
+    GrantScopeKind, Id, KeyBytes, KeyVisibility, MAX_MEMBER_SHARE_TTL_SECS, MAX_MEMBER_SHARE_VIEWS,
+    MemberRole, MemberShareRedemption, MemberState, RedeemMemberShareRequest, SecretKey,
+    SecretTemplateManifest, ShareDomain, StoreError, Timestamp, Vault, VaultAgentPolicy,
     VaultAgentToken, VaultAuditInput, VaultCapability, VaultGrant, VaultMember, VaultMemberGroup,
-    VaultMemberShare, encode_agent_allowed_commands, encode_agent_allowed_fields,
-    encode_agent_policy_ids, encode_canonical_permissions, evaluate_agent_policies,
-    validate_agent_policy, validate_token_prefix,
+    VaultMemberShare, VaultSecret, VaultSecretField, VaultSecretTag, VgSelector, builtin_templates,
+    encode_agent_allowed_commands, encode_agent_allowed_fields, encode_agent_policy_ids,
+    encode_canonical_permissions, evaluate_agent_policies, resolve_selector, validate_agent_policy,
+    validate_token_prefix,
 };
 
 use super::{
@@ -21,9 +27,10 @@ use super::{
     lock_and_require_writable, row_limit, values,
 };
 use crate::params::{
-    bool_p, bytes, i64_p, id, map_db_error, opt_id, opt_text, opt_ts_p, text, ts_p, u64_p,
+    bool_p, bytes, i64_p, id, map_db_error, opt_id, opt_text, opt_ts_p, read_i64, read_id,
+    read_opt_id, read_opt_ts, text, ts_p, u64_p,
 };
-use crate::provider::VaultSessionProvider;
+use crate::provider::{DialectTx, VaultSessionProvider};
 use crate::rows::{
     row_to_agent_policy, row_to_agent_token, row_to_grant, row_to_member, row_to_member_group,
     row_to_member_share,
@@ -794,6 +801,12 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             return Err(StoreError::Unsupported);
         }
         check_share_target_tx(&mut tx, &share, now).await?;
+        // Optional live-policy re-evaluation inside this same serialized
+        // transaction: a denial aborts before `view_count` is incremented
+        // or any `Ok` audit row is written (the tx rolls back cleanly).
+        if req.enforce_live_policy {
+            enforce_live_share_policy_tx(&mut tx, req, &share, &vault, now).await?;
+        }
         // Atomic increment guarded by the observed view_count.
         let params = [id(share.scope_id), id(share.id), u64_p(share.view_count)?];
         let affected = tx
@@ -1692,6 +1705,701 @@ pub(crate) async fn secret_key_for_tx(
         }
     };
     secret.key(prefix.as_ref()).map_err(|_| StoreError::Corrupt)
+}
+
+/// Load every `vault_access_policy` / `vault_access_policy_binding` row for
+/// a scope inside `tx`, mapped to evaluation types.
+async fn load_live_policies_tx(
+    tx: &mut dyn DialectExec,
+    scope_id: Id,
+) -> Result<(Vec<Policy>, Vec<Binding>), StoreError> {
+    let policy_rows = tx
+        .fetch_all_query_async(
+            &Select::from_table("vault_access_policy")
+                .select_all()
+                .where_eq("scope_id", id(scope_id).value().clone()),
+            row_limit(1024),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let mut policies = Vec::with_capacity(policy_rows.len());
+    for row in &policy_rows {
+        let status_raw: String = row.read("status").map_err(map_db_error)?;
+        let revoked_at = read_opt_ts(row, "revoked_at")?;
+        let status = if revoked_at.is_some() {
+            PolicyStatus::Revoked
+        } else {
+            match status_raw.as_str() {
+                "active" => PolicyStatus::Active,
+                "disabled" => PolicyStatus::Disabled,
+                _ => PolicyStatus::Revoked,
+            }
+        };
+        policies.push(Policy {
+            id: read_id(row, "id")?,
+            scope_id: read_id(row, "scope_id")?,
+            priority: read_i64(row, "priority")?,
+            document: row.read("document").map_err(map_db_error)?,
+            status,
+        });
+    }
+    let binding_rows = tx
+        .fetch_all_query_async(
+            &Select::from_table("vault_access_policy_binding")
+                .select_all()
+                .where_eq("scope_id", id(scope_id).value().clone()),
+            row_limit(4096),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let mut bindings = Vec::with_capacity(binding_rows.len());
+    for row in &binding_rows {
+        let kind_raw: String = row.read("principal_kind").map_err(map_db_error)?;
+        let kind = match kind_raw.as_str() {
+            "user" => PrincipalKind::User,
+            "group" => PrincipalKind::Group,
+            "service_account" => PrincipalKind::ServiceAccount,
+            "agent_token" => PrincipalKind::AgentToken,
+            _ => return Err(StoreError::Corrupt),
+        };
+        bindings.push(Binding {
+            scope_id: read_id(row, "scope_id")?,
+            policy_id: read_id(row, "policy_id")?,
+            kind,
+            principal_id: read_opt_id(row, "principal_id")?,
+            external_name: row.read("external_name").map_err(map_db_error)?,
+            revoked: read_opt_ts(row, "revoked_at")?.is_some(),
+        });
+    }
+    Ok((policies, bindings))
+}
+
+/// Load `vault_member_group_member` group IDs for one principal inside `tx`.
+async fn load_member_group_ids_tx(
+    tx: &mut dyn DialectExec,
+    scope_id: Id,
+    principal_id: Id,
+) -> Result<Vec<Id>, StoreError> {
+    let rows = tx
+        .fetch_all_query_async(
+            &Select::from_table("vault_member_group_member")
+                .select("group_id")
+                .where_eq("scope_id", id(scope_id).value().clone())
+                .where_eq("principal_id", id(principal_id).value().clone()),
+            row_limit(4096),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(read_id(row, "group_id")?);
+    }
+    Ok(out)
+}
+
+/// Merge in-transaction group IDs with caller-supplied extras (deduped).
+fn merge_group_ids(mut base: Vec<Id>, extra: &[Id]) -> Vec<Id> {
+    for gid in extra {
+        if !base.contains(gid) {
+            base.push(*gid);
+        }
+    }
+    base
+}
+
+/// Resource targets mirroring the server `native_request` vault addressing.
+fn share_policy_targets(vault: &Vault, secret_key: Option<&SecretKey>) -> Vec<String> {
+    let mut targets = vec![
+        format!("vault:{}", vault.id),
+        format!("slug:{}", vault.slug.as_str()),
+    ];
+    if let Some(key) = secret_key {
+        targets.push(format!(
+            "vg://{vault_slug}/{key}",
+            vault_slug = vault.slug.as_str()
+        ));
+    }
+    targets
+}
+
+/// Canonical field key for one selector (mirrors the server helper).
+fn share_field_key_for(selector: &CanonicalSelector) -> Option<FieldKey> {
+    match selector {
+        CanonicalSelector::CustomField(key) => Some(key.clone()),
+        CanonicalSelector::Value => FieldKey::parse("value").ok(),
+        CanonicalSelector::Username => FieldKey::parse("username").ok(),
+        CanonicalSelector::Url => FieldKey::parse("url").ok(),
+        CanonicalSelector::Notes => FieldKey::parse("notes").ok(),
+        CanonicalSelector::Attachment(_) => None,
+    }
+}
+
+/// Read/reveal capability pair for one canonical secret target.
+fn share_target_caps(
+    canonical: &CanonicalSelector,
+    storage: Option<FieldStorage>,
+) -> (AccessCapability, VaultCapability) {
+    match canonical {
+        CanonicalSelector::Value | CanonicalSelector::Notes => {
+            (AccessCapability::RevealField, VaultCapability::RevealField)
+        }
+        CanonicalSelector::Username | CanonicalSelector::Url => (
+            AccessCapability::ReadMetadata,
+            VaultCapability::ReadMetadata,
+        ),
+        CanonicalSelector::CustomField(_) => match storage {
+            Some(FieldStorage::Plain) => (
+                AccessCapability::ReadMetadata,
+                VaultCapability::ReadMetadata,
+            ),
+            _ => (AccessCapability::RevealField, VaultCapability::RevealField),
+        },
+        CanonicalSelector::Attachment(_) => (
+            AccessCapability::DownloadAttachment,
+            VaultCapability::DownloadAttachment,
+        ),
+    }
+}
+
+/// Build the secret policy request for one canonical target.
+#[allow(clippy::too_many_arguments)]
+fn share_secret_request(
+    vault: &Vault,
+    secret: &VaultSecret,
+    secret_key: Option<SecretKey>,
+    tags: &[VaultSecretTag],
+    cap: AccessCapability,
+    selector: Option<CanonicalSelector>,
+    field_id: Option<Id>,
+) -> AccessRequest {
+    let mut request = AccessRequest {
+        targets: share_policy_targets(vault, secret_key.as_ref()),
+        entry_id: Some(secret.id.to_string()),
+        path: secret_key.as_ref().map(|k| k.as_str().to_owned()),
+        kind: AccessKind::Secret,
+        capability: cap,
+        scope_id: Some(vault.scope_id),
+        vault_id: Some(vault.id),
+        secret_id: Some(secret.id),
+        secret_key,
+        secret_type: Some(secret.secret_type.clone()),
+        tags: tags.to_vec(),
+        selector: None,
+        field_key: None,
+        field_id: None,
+    };
+    if let Some(sel) = &selector {
+        request.field_key = share_field_key_for(sel);
+    }
+    request.selector = selector;
+    request.field_id = field_id;
+    request
+}
+
+/// Build the cert/key policy request (metadata surface only).
+fn share_resource_request(
+    vault: &Vault,
+    kind: AccessKind,
+    item_id: Id,
+    cap: AccessCapability,
+) -> AccessRequest {
+    AccessRequest {
+        targets: share_policy_targets(vault, None),
+        entry_id: Some(item_id.to_string()),
+        kind,
+        capability: cap,
+        scope_id: Some(vault.scope_id),
+        vault_id: Some(vault.id),
+        ..AccessRequest::default()
+    }
+}
+
+/// Evaluate `vault_grant` for one principal inside `tx`.
+#[allow(clippy::too_many_arguments)]
+async fn share_grants_tx(
+    tx: &mut DialectTx<'_>,
+    scope_id: Id,
+    vault_id: Id,
+    group_id: Option<Id>,
+    secret_id: Option<Id>,
+    principal_id: Id,
+    group_ids: &[Id],
+    now: Timestamp,
+) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
+    eval_grants_with_denies_in_tx(
+        tx,
+        &EvalGrantRequest {
+            scope_id,
+            vault_id,
+            group_id,
+            secret_id,
+            principal_kind: GrantPrincipalKind::User,
+            principal_id,
+            group_ids: group_ids.to_vec(),
+            now,
+        },
+    )
+    .await
+}
+
+/// Whether `principal` holds `cap` on a secret under live policy + grants.
+#[allow(clippy::too_many_arguments)]
+async fn share_secret_cap_allowed_tx(
+    tx: &mut DialectTx<'_>,
+    policies: &[Policy],
+    bindings: &[Binding],
+    principal: &Principal,
+    group_ids: &[Id],
+    is_admin: bool,
+    vault: &Vault,
+    secret: &VaultSecret,
+    secret_key: Option<SecretKey>,
+    tags: &[VaultSecretTag],
+    cap: AccessCapability,
+    vault_cap: VaultCapability,
+    selector: Option<CanonicalSelector>,
+    field_id: Option<Id>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let request = share_secret_request(vault, secret, secret_key, tags, cap, selector, field_id);
+    let decision = evaluate(
+        policies,
+        bindings,
+        principal,
+        &request,
+        EmptyPolicy::DeferToLegacyGrant,
+    );
+    if !decision.defer_legacy {
+        return Ok(decision.effect == Effect::Allow);
+    }
+    let (allowed, denied) = share_grants_tx(
+        tx,
+        vault.scope_id,
+        vault.id,
+        secret.group_id,
+        Some(secret.id),
+        principal.id,
+        group_ids,
+        now,
+    )
+    .await?;
+    if denied.contains(&vault_cap) {
+        return Ok(false);
+    }
+    Ok(is_admin || allowed.contains(&vault_cap))
+}
+
+/// Whether `principal` is explicitly denied `cap` on a secret.
+#[allow(clippy::too_many_arguments)]
+async fn share_secret_explicitly_denied_tx(
+    tx: &mut DialectTx<'_>,
+    policies: &[Policy],
+    bindings: &[Binding],
+    principal: &Principal,
+    group_ids: &[Id],
+    vault: &Vault,
+    secret: &VaultSecret,
+    secret_key: Option<SecretKey>,
+    tags: &[VaultSecretTag],
+    cap: AccessCapability,
+    vault_cap: VaultCapability,
+    selector: Option<CanonicalSelector>,
+    field_id: Option<Id>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let request = share_secret_request(vault, secret, secret_key, tags, cap, selector, field_id);
+    let decision = evaluate(policies, bindings, principal, &request, EmptyPolicy::Deny);
+    if decision.effect == Effect::Deny && decision.reason != "no_match" {
+        return Ok(true);
+    }
+    let (_allowed, denied) = share_grants_tx(
+        tx,
+        vault.scope_id,
+        vault.id,
+        secret.group_id,
+        Some(secret.id),
+        principal.id,
+        group_ids,
+        now,
+    )
+    .await?;
+    Ok(denied.contains(&vault_cap))
+}
+
+/// Whether `principal` holds `cap` on a cert/key resource under live policy.
+#[allow(clippy::too_many_arguments)]
+async fn share_resource_cap_allowed_tx(
+    tx: &mut DialectTx<'_>,
+    policies: &[Policy],
+    bindings: &[Binding],
+    principal: &Principal,
+    group_ids: &[Id],
+    is_admin: bool,
+    vault: &Vault,
+    kind: AccessKind,
+    item_id: Id,
+    cap: AccessCapability,
+    vault_cap: VaultCapability,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let request = share_resource_request(vault, kind, item_id, cap);
+    let decision = evaluate(
+        policies,
+        bindings,
+        principal,
+        &request,
+        EmptyPolicy::DeferToLegacyGrant,
+    );
+    if !decision.defer_legacy {
+        return Ok(decision.effect == Effect::Allow);
+    }
+    let (allowed, denied) = share_grants_tx(
+        tx,
+        vault.scope_id,
+        vault.id,
+        None,
+        None,
+        principal.id,
+        group_ids,
+        now,
+    )
+    .await?;
+    if denied.contains(&vault_cap) {
+        return Ok(false);
+    }
+    Ok(is_admin || allowed.contains(&vault_cap))
+}
+
+/// Whether `principal` is explicitly denied `cap` on a cert/key resource.
+#[allow(clippy::too_many_arguments)]
+async fn share_resource_explicitly_denied_tx(
+    tx: &mut DialectTx<'_>,
+    policies: &[Policy],
+    bindings: &[Binding],
+    principal: &Principal,
+    group_ids: &[Id],
+    vault: &Vault,
+    kind: AccessKind,
+    item_id: Id,
+    cap: AccessCapability,
+    vault_cap: VaultCapability,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let request = share_resource_request(vault, kind, item_id, cap);
+    let decision = evaluate(policies, bindings, principal, &request, EmptyPolicy::Deny);
+    if decision.effect == Effect::Deny && decision.reason != "no_match" {
+        return Ok(true);
+    }
+    let (_allowed, denied) = share_grants_tx(
+        tx,
+        vault.scope_id,
+        vault.id,
+        None,
+        None,
+        principal.id,
+        group_ids,
+        now,
+    )
+    .await?;
+    Ok(denied.contains(&vault_cap))
+}
+
+/// Canonicalize stored secret projection entries (mirrors the server
+/// issuance rules); any failure is a fail-closed [`StoreError::Denied`].
+fn canonicalize_stored_secret_projection(
+    entries: &[String],
+    template: &SecretTemplateManifest,
+    fields: &[VaultSecretField],
+) -> Result<Vec<(CanonicalSelector, Option<Id>)>, StoreError> {
+    let custom_keys: Vec<FieldKey> = fields.iter().map(|f| f.field_key.clone()).collect();
+    let effective: Vec<String> = if entries.is_empty() {
+        vec!["value".to_owned()]
+    } else {
+        entries.to_vec()
+    };
+    let mut out: Vec<(CanonicalSelector, Option<Id>)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for entry in &effective {
+        if entry.starts_with('#') || entry.starts_with("attachment:") || entry.contains(':') {
+            return Err(StoreError::Denied);
+        }
+        let field_key = FieldKey::parse(entry).map_err(|_| StoreError::Denied)?;
+        let selector = VgSelector::Field(field_key);
+        let canonical = resolve_selector(template, Some(&selector), &custom_keys)
+            .map_err(|_| StoreError::Denied)?;
+        if matches!(canonical, CanonicalSelector::Attachment(_)) {
+            return Err(StoreError::Denied);
+        }
+        let name = canonical.to_string();
+        if seen.contains(&name) {
+            continue;
+        }
+        let field_id = match &canonical {
+            CanonicalSelector::CustomField(key) => {
+                let row = fields
+                    .iter()
+                    .find(|f| &f.field_key == key)
+                    .ok_or(StoreError::Denied)?;
+                Some(row.field_id)
+            }
+            _ => None,
+        };
+        seen.push(name);
+        out.push((canonical, field_id));
+    }
+    Ok(out)
+}
+
+/// Load the pinned template manifest in `tx`, falling back to built-ins.
+async fn load_share_template_tx(
+    tx: &mut dyn DialectExec,
+    secret_type: &str,
+    revision: i64,
+) -> Result<SecretTemplateManifest, StoreError> {
+    match super::templates::load_template_tx(tx, secret_type, revision).await {
+        Ok(t) => Ok(t),
+        Err(StoreError::NotFound) => builtin_templates()
+            .into_iter()
+            .find(|t| t.secret_type == secret_type && t.revision == revision)
+            .ok_or(StoreError::Denied),
+        Err(err) => Err(err),
+    }
+}
+
+/// Re-evaluate live policy + `vault_grant` for a share redemption inside
+/// the serialized consume transaction. Any denial returns
+/// [`StoreError::Denied`] before `view_count` is incremented.
+#[allow(clippy::too_many_lines)]
+async fn enforce_live_share_policy_tx(
+    tx: &mut DialectTx<'_>,
+    req: &RedeemMemberShareRequest,
+    share: &VaultMemberShare,
+    vault: &Vault,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let (policies, bindings) = load_live_policies_tx(tx, req.scope_id).await?;
+    // External-name bindings cannot be verified offline for the issuer:
+    // fail closed on any active external binding in scope.
+    if bindings
+        .iter()
+        .any(|b| !b.revoked && b.external_name.is_some())
+    {
+        return Err(StoreError::Denied);
+    }
+    let issuer_groups = merge_group_ids(
+        load_member_group_ids_tx(tx, req.scope_id, share.issuer_principal_id).await?,
+        &req.issuer_extra_group_ids,
+    );
+    let recipient_groups = merge_group_ids(
+        load_member_group_ids_tx(tx, req.scope_id, req.recipient_principal_id).await?,
+        &req.recipient_extra_group_ids,
+    );
+    let issuer_principal = Principal {
+        scope_id: req.scope_id,
+        kind: PrincipalKind::User,
+        id: share.issuer_principal_id,
+        group_ids: issuer_groups.clone(),
+        external_group_names: Vec::new(),
+        token_id: None,
+    };
+    let recipient_principal = Principal {
+        scope_id: req.scope_id,
+        kind: PrincipalKind::User,
+        id: req.recipient_principal_id,
+        group_ids: recipient_groups.clone(),
+        external_group_names: req.recipient_external_groups.clone(),
+        token_id: None,
+    };
+    let entries: Vec<String> =
+        serde_json::from_str(&share.projection_json).map_err(|_| StoreError::Denied)?;
+    match share.domain {
+        ShareDomain::Secret => {
+            let secret = super::load_secret_tx(tx, share.vault_id, share.item_id).await?;
+            let template =
+                load_share_template_tx(tx, &secret.secret_type, secret.template_revision).await?;
+            let fields =
+                super::fields_tags::load_live_fields_tx(tx, share.vault_id, secret.id).await?;
+            let tags = super::fields_tags::load_live_tags_tx(tx, share.vault_id, secret.id).await?;
+            let secret_key = secret_key_for_tx(tx, &secret).await.ok();
+            let canonicals = canonicalize_stored_secret_projection(&entries, &template, &fields)?;
+            let issuer_share_ok = share_secret_cap_allowed_tx(
+                tx,
+                &policies,
+                &bindings,
+                &issuer_principal,
+                &issuer_groups,
+                req.issuer_is_admin,
+                vault,
+                &secret,
+                secret_key.clone(),
+                &tags,
+                AccessCapability::Share,
+                VaultCapability::Share,
+                None,
+                None,
+                now,
+            )
+            .await?;
+            if !issuer_share_ok {
+                return Err(StoreError::Denied);
+            }
+            for (canonical, field_id) in &canonicals {
+                let storage = match canonical {
+                    CanonicalSelector::CustomField(key) => fields
+                        .iter()
+                        .find(|f| &f.field_key == key)
+                        .map(|f| f.storage),
+                    _ => None,
+                };
+                let (cap, vault_cap) = share_target_caps(canonical, storage);
+                let denied = share_secret_explicitly_denied_tx(
+                    tx,
+                    &policies,
+                    &bindings,
+                    &recipient_principal,
+                    &recipient_groups,
+                    vault,
+                    &secret,
+                    secret_key.clone(),
+                    &tags,
+                    cap,
+                    vault_cap,
+                    Some(canonical.clone()),
+                    *field_id,
+                    now,
+                )
+                .await?;
+                if denied {
+                    return Err(StoreError::Denied);
+                }
+                let issuer_ok = share_secret_cap_allowed_tx(
+                    tx,
+                    &policies,
+                    &bindings,
+                    &issuer_principal,
+                    &issuer_groups,
+                    req.issuer_is_admin,
+                    vault,
+                    &secret,
+                    secret_key.clone(),
+                    &tags,
+                    cap,
+                    vault_cap,
+                    Some(canonical.clone()),
+                    *field_id,
+                    now,
+                )
+                .await?;
+                if !issuer_ok {
+                    return Err(StoreError::Denied);
+                }
+            }
+            Ok(())
+        }
+        ShareDomain::Cert => {
+            if entries.len() != 1 || entries[0] != "leaf" {
+                return Err(StoreError::Denied);
+            }
+            share_resource_policy_tx(
+                tx,
+                req,
+                share,
+                vault,
+                now,
+                AccessKind::Cert,
+                &policies,
+                &bindings,
+                &issuer_principal,
+                &recipient_principal,
+                &issuer_groups,
+                &recipient_groups,
+            )
+            .await
+        }
+        ShareDomain::Key => {
+            if entries.len() != 1 || entries[0] != "public_blob" {
+                return Err(StoreError::Denied);
+            }
+            share_resource_policy_tx(
+                tx,
+                req,
+                share,
+                vault,
+                now,
+                AccessKind::Key,
+                &policies,
+                &bindings,
+                &issuer_principal,
+                &recipient_principal,
+                &issuer_groups,
+                &recipient_groups,
+            )
+            .await
+        }
+    }
+}
+
+/// Cert/key live policy: recipient has no explicit `ReadMetadata` deny and
+/// the issuer holds both `Share` and `ReadMetadata`.
+#[allow(clippy::too_many_arguments)]
+async fn share_resource_policy_tx(
+    tx: &mut DialectTx<'_>,
+    req: &RedeemMemberShareRequest,
+    share: &VaultMemberShare,
+    vault: &Vault,
+    now: Timestamp,
+    kind: AccessKind,
+    policies: &[Policy],
+    bindings: &[Binding],
+    issuer_principal: &Principal,
+    recipient_principal: &Principal,
+    issuer_groups: &[Id],
+    recipient_groups: &[Id],
+) -> Result<(), StoreError> {
+    let denied = share_resource_explicitly_denied_tx(
+        tx,
+        policies,
+        bindings,
+        recipient_principal,
+        recipient_groups,
+        vault,
+        kind,
+        share.item_id,
+        AccessCapability::ReadMetadata,
+        VaultCapability::ReadMetadata,
+        now,
+    )
+    .await?;
+    if denied {
+        return Err(StoreError::Denied);
+    }
+    for (cap, vault_cap) in [
+        (AccessCapability::Share, VaultCapability::Share),
+        (
+            AccessCapability::ReadMetadata,
+            VaultCapability::ReadMetadata,
+        ),
+    ] {
+        let ok = share_resource_cap_allowed_tx(
+            tx,
+            policies,
+            bindings,
+            issuer_principal,
+            issuer_groups,
+            req.issuer_is_admin,
+            vault,
+            kind,
+            share.item_id,
+            cap,
+            vault_cap,
+            now,
+        )
+        .await?;
+        if !ok {
+            return Err(StoreError::Denied);
+        }
+    }
+    Ok(())
 }
 
 fn varbinary_opt(value: Option<&str>) -> neotales_dbapi::Parameter {

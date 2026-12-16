@@ -655,7 +655,21 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     ) -> Result<Vec<VaultSecretTag>, StoreError> {
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;
-        super::load_secret_tx(&mut session, vault_id, secret_id).await?;
+        // Metadata-only existence check: never select `value_cipher` or
+        // `notes_cipher` merely to list tags (search calls this per hit).
+        let exists = session
+            .fetch_first_query_async(
+                &Select::from_table("vault_secret")
+                    .select("id")
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq("id", id(secret_id).value().clone()),
+                row_limit(1),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound);
+        }
         let tags = load_live_tags_tx(&mut session, vault_id, secret_id).await?;
         Ok(tags)
     }

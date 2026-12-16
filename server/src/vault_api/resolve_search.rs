@@ -618,8 +618,8 @@ async fn remote_resolve(
         if let Err(resp) = remote_audit(state, caller, "vg.resolve").await {
             return resp;
         }
-        let (value_text, value_bytes) = match String::from_utf8(bytes.to_vec()) {
-            Ok(text) => (Some(WireSecretText::from_str_slice(&text)), None),
+        let (value_text, value_bytes) = match std::str::from_utf8(&bytes) {
+            Ok(text) => (Some(WireSecretText::from_str_slice(text)), None),
             Err(_) => (
                 None,
                 Some(WireSecretBytes::new(SecretBytes::from_slice(&bytes))),

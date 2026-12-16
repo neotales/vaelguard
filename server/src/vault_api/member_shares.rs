@@ -691,22 +691,14 @@ fn canonicalize_secret_projection(
 }
 
 fn canonicalize_cert_projection(entries: &[String]) -> Result<Vec<String>, Response> {
-    // Only `leaf` is supported: `MemberShareRedeemResponseDto` carries only
-    // the leaf, so `"chain"` (and anything else) is rejected fail-closed at
-    // both issuance and redemption.
-    if entries.is_empty() {
+    // Only exactly `["leaf"]` is supported: `MemberShareRedeemResponseDto`
+    // carries only the leaf, so `[]`, repeated `["leaf", "leaf"]`, `"chain"`,
+    // and anything else are rejected fail-closed at both issuance and
+    // redemption.
+    if entries.len() == 1 && entries[0] == "leaf" {
         return Ok(vec!["leaf".to_owned()]);
     }
-    let mut out: Vec<String> = Vec::new();
-    for entry in entries {
-        if entry != "leaf" {
-            return Err(fail(StatusCode::BAD_REQUEST, "invalid_projection"));
-        }
-        if !out.contains(entry) {
-            out.push(entry.clone());
-        }
-    }
-    Ok(out)
+    Err(fail(StatusCode::BAD_REQUEST, "invalid_projection"))
 }
 
 fn canonicalize_key_projection(entries: &[String]) -> Result<Vec<String>, Response> {
@@ -1643,6 +1635,39 @@ pub(super) async fn redeem_member_share_handler(
         return resp;
     }
 
+    // Issuer's standalone auth group IDs, merged with in-transaction
+    // `vault_member_group_member` groups by the store consume below.
+    let issuer_extra_group_ids: Vec<Id> = {
+        let auth_rows = match state
+            .auth_fetch_all(
+                "SELECT gm.group_id AS group_id FROM auth_group_member gm \
+                 JOIN auth_membership m ON m.id = gm.membership_id \
+                 JOIN auth_group g ON g.id = gm.group_id \
+                  WHERE m.tenant_id = ?1 AND g.tenant_id = ?2 AND m.user_id = ?3 AND m.status = 'active'",
+                QueryOptions::new()
+                    .bind(id_param(state.tenant_id))
+                    .bind(id_param(state.tenant_id))
+                    .bind(id_param(peeked.issuer_principal_id)),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        let mut ids = Vec::with_capacity(auth_rows.len());
+        for row in &auth_rows {
+            let raw: Vec<u8> = match row.read("group_id") {
+                Ok(r) => r,
+                Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            };
+            match Id::from_slice(&raw) {
+                Ok(gid) => ids.push(gid),
+                Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+        }
+        ids
+    };
+
     // Serialized consume transaction (expiry/member/pinned/view budget/audit).
     // Failures map uniformly without leaking share state or the raw token.
     let redemption = match state
@@ -1654,11 +1679,22 @@ pub(super) async fn redeem_member_share_handler(
             actor_kind: caller.principal_kind,
             now,
             audit: None,
+            issuer_extra_group_ids,
+            recipient_extra_group_ids: caller.group_ids.clone(),
+            recipient_external_groups: caller.groups.clone(),
+            issuer_is_admin: issuer_caller.is_admin,
+            recipient_is_admin: caller.is_admin,
+            enforce_live_policy: true,
         })
         .await
     {
         Ok(r) => r,
-        Err(StoreError::NotFound | StoreError::Conflict | StoreError::Revoked) => {
+        Err(
+            StoreError::NotFound
+            | StoreError::Conflict
+            | StoreError::PreconditionFailed
+            | StoreError::Revoked,
+        ) => {
             return not_found();
         }
         Err(StoreError::Denied | StoreError::Refused | StoreError::Unsupported) => {
@@ -1671,6 +1707,24 @@ pub(super) async fn redeem_member_share_handler(
         Ok(p) => p,
         Err(resp) => return resp,
     };
+
+    // Post-consume refresh before decrypting: re-sample the evaluation
+    // instant, reload the live vault (still `ServerSealed`), and re-verify
+    // the recipient is still an active member.
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let vault = match load_vault_live(&state, &caller, share.vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if let Err(resp) = active_member(&state, caller.scope_id, caller.user_id).await {
+        return resp;
+    }
 
     // Re-verify the live policy snapshot once more after consume (fresh
     // issuer principal, snapshots, and target loads) before decrypting or
