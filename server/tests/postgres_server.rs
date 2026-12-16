@@ -1,18 +1,163 @@
-//! End-to-end PostgreSQL integration test for `vaelguard-server`.
+//! End-to-end PostgreSQL integration test for `vaelguard-server` (Mark 2).
 //!
-//! Exercises full Laravel Rust + `vaelx-auth-store-postgres` + `vaelguard-store`
-//! boot, sign-in, system unlock, vault creation, secret create/reveal, API key creation,
-//! audit log, and lock in BOTH single-DB (`shared`) and split-DB (`separate`) PostgreSQL modes
-//! when `VAELGUARD_TEST_POSTGRES_URL` is set.
+//! Exercises Laravel Rust + `vaelx-auth-store-postgres` + `vaelguard-store`
+//! boot, sign-in, system unlock, capabilities/`scope_id`, vault creation,
+//! `CreateSecretDto` create/reveal, `POST /api/v1/vg/resolve`, SSH signing,
+//! expiring member shares, API keys, search, audit, and lock in BOTH
+//! single-DB (`shared`) and split-DB (`separate`) PostgreSQL modes when
+//! `VAELGUARD_TEST_POSTGRES_URL` is set. Without the env var the tests
+//! return immediately, so default `cargo test` passes without Docker.
+#![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines)]
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode, header};
-use http_body_util::BodyExt;
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdVerifyingKey};
+use http_body_util::BodyExt as _;
 use neotales_dbapi::{Pool as _, QueryOptions};
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use vaelguard_server::{Settings, app_with};
+use tower::ServiceExt as _;
+use vaelguard_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelguard_server::{BuiltApp, Settings, app_with_handles};
 use vaelguard_store::postgres::{OpenOptions, connect_postgres_url};
+
+const PASSWORD: &str = "CorrectHorseBatteryStaple!42";
+
+struct Client {
+    app: Router,
+    session: String,
+    csrf: String,
+}
+
+impl Client {
+    fn new(app: Router) -> Self {
+        Self {
+            app,
+            session: String::new(),
+            csrf: String::new(),
+        }
+    }
+
+    async fn raw(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", "127.0.0.1:8787")
+            .header(
+                "cookie",
+                if self.session.is_empty() {
+                    format!("neotales.csrf={}", self.csrf)
+                } else {
+                    format!(
+                        "neotales.session={}; neotales.csrf={}",
+                        self.session, self.csrf
+                    )
+                },
+            );
+        if method != Method::GET {
+            request = request
+                .header("origin", "http://127.0.0.1:8787")
+                .header("x-csrf-token", &self.csrf);
+        }
+        let payload = body.map_or_else(String::new, |v| v.to_string());
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                request
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        for cookie in response.headers().get_all(header::SET_COOKIE) {
+            let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+            if let Some(v) = pair.strip_prefix("neotales.session=")
+                && !v.is_empty()
+            {
+                self.session = v.into();
+            }
+            if let Some(v) = pair.strip_prefix("neotales.csrf=")
+                && !v.is_empty()
+            {
+                self.csrf = v.into();
+            }
+        }
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    async fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (status, headers, bytes) = self.raw(method, path, body).await;
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    async fn ok(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let (status, _headers, value) = self.call(method.clone(), path, body).await;
+        assert_eq!(status, expected, "{method} {path}: {value}");
+        value
+    }
+
+    async fn login(&mut self, email: &str, password: &str) {
+        self.raw(Method::GET, "/session", None).await;
+        self.ok(
+            Method::POST,
+            "/sign-in",
+            Some(json!({"email":email,"password":password})),
+            StatusCode::OK,
+        )
+        .await;
+    }
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
+}
+
+fn b64_text(text: &str) -> String {
+    STANDARD.encode(text.as_bytes())
+}
+
+fn wire_value(value: &Value) -> Vec<u8> {
+    STANDARD.decode(value.as_str().unwrap()).unwrap()
+}
 
 fn test_postgres_url() -> Option<String> {
     std::env::var("VAELGUARD_TEST_POSTGRES_URL")
@@ -32,352 +177,418 @@ async fn reset_public_schema(url: &str) {
         .expect("reset public schema");
 }
 
-async fn body_json(resp: axum::response::Response) -> Value {
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .expect("collect body")
-        .to_bytes();
-    serde_json::from_slice(&bytes).expect("valid json body")
+fn ssh_private_pem() -> String {
+    let body = vaelguard_seal::generate_key(
+        vaelguard_core::KeyKind::Ed25519,
+        CoreKeyUsage::Ssh,
+        "pg@host",
+        false,
+    )
+    .unwrap();
+    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+        panic!("expected unified ssh key")
+    };
+    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+        .unwrap()
+        .to_string()
+}
+
+fn verify_ed25519_wire(data: &[u8], signature_wire: &[u8], public_wire: &[u8]) {
+    fn read_string<'a>(bytes: &'a [u8], pos: &mut usize) -> &'a [u8] {
+        let len = u32::from_be_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        let out = &bytes[*pos..*pos + usize::try_from(len).unwrap()];
+        *pos += out.len();
+        out
+    }
+    let mut pub_pos = 0;
+    assert_eq!(read_string(public_wire, &mut pub_pos), b"ssh-ed25519");
+    let pk: [u8; 32] = read_string(public_wire, &mut pub_pos).try_into().unwrap();
+    assert_eq!(pub_pos, public_wire.len());
+    let mut sig_pos = 0;
+    assert_eq!(read_string(signature_wire, &mut sig_pos), b"ssh-ed25519");
+    let sig: [u8; 64] = read_string(signature_wire, &mut sig_pos)
+        .try_into()
+        .unwrap();
+    assert_eq!(sig_pos, signature_wire.len());
+    EdVerifyingKey::from_bytes(&pk)
+        .unwrap()
+        .verify(data, &EdSignature::try_from(sig.as_slice()).unwrap())
+        .expect("ed25519 signature must verify");
+}
+
+async fn create_recipient(admin: &mut Client, email: &str) -> Id {
+    let user = admin
+        .ok(
+            Method::POST,
+            "/sign-up",
+            Some(json!({"email":email,"password":PASSWORD})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let uid: Id = serde_json::from_value(user["user"]["id"].clone()).unwrap();
+    admin
+        .ok(
+            Method::POST,
+            "/memberships",
+            Some(json!({"user_id":uid,"status":"active"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/members/{uid}/roles"),
+            Some(json!({"role":"member"})),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/vault-members",
+            Some(json!({"principal_id":uid,"role":"member","state":"active"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    uid
+}
+
+/// Mark 2 vault smoke shared by the shared/separate PostgreSQL boots.
+async fn mark2_vault_smoke(admin: &mut Client, built: &BuiltApp, slug: &str, expect_db_mode: &str) {
+    let caps = admin
+        .ok(Method::GET, "/api/v1/capabilities", None, StatusCode::OK)
+        .await;
+    assert_eq!(caps["store_format"], "remote_server", "{caps}");
+    assert_eq!(
+        caps["scope_id"],
+        built.vault_state.scope_id.to_string(),
+        "{caps}"
+    );
+    assert_eq!(caps["multi_tenant"], false, "{caps}");
+    assert_eq!(caps["flavor"], "business", "{caps}");
+
+    let status = admin
+        .ok(Method::GET, "/api/v1/system/status", None, StatusCode::OK)
+        .await;
+    assert_eq!(status["db_mode"], expect_db_mode, "{status}");
+    assert_eq!(status["locked"], false, "{status}");
+
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(json!({"slug":slug,"name":"Postgres Vault","vault_kind":"shared"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        vault["scope_id"],
+        built.vault_state.scope_id.to_string(),
+        "{vault}"
+    );
+    assert_eq!(vault["vault_kind"], "shared", "{vault}");
+    assert_eq!(vault["encryption_mode"], "server_sealed", "{vault}");
+    assert_eq!(vault["current_outer_key_id"], Value::Null, "{vault}");
+
+    // CreateSecretDto flat addressing with create_missing_groups.
+    let created = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets"),
+            Some(json!({
+                "key":"db/primary","create_missing_groups":true,
+                "secret_type":"login","username":"pguser",
+                "url":"https://db.example.com/login",
+                "value":b64_text("s3cr3t-pg-password"),
+                "tags":[{"key":"env","value":"prod"}]
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let secret_id = created["secret"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["secret"]["key"], "db/primary", "{created}");
+    let _ = created["secret"]["url_origin"].as_str().unwrap();
+
+    let revealed = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{secret_id}/reveal"),
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(wire_value(&revealed["value"]), b"s3cr3t-pg-password");
+
+    // vg:// resolve canonicalizes #password to the primary value.
+    let resolved = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            Some(json!({"uri":format!("vg://{slug}/db/primary#password")})),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(resolved["canonical_target"], "value", "{resolved}");
+    assert_eq!(resolved["secret_id"], secret_id, "{resolved}");
+    assert_eq!(wire_value(&resolved["value_bytes"]), b"s3cr3t-pg-password");
+
+    // SSH secret + signing (crypto-verified, no private material returned).
+    let pem = ssh_private_pem();
+    let ssh_created = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets"),
+            Some(json!({
+                "leaf_key":"ssh-key","secret_type":"ssh","username":"deploy",
+                "value":b64_text(&pem)
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let ssh_id = ssh_created["secret"]["id"].as_str().unwrap().to_owned();
+    let data = b"postgres-mark2-sign-data";
+    let signed = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{ssh_id}/ssh-sign"),
+            Some(json!({"data":STANDARD.encode(data)})),
+            StatusCode::OK,
+        )
+        .await;
+    assert!(!signed.to_string().contains("BEGIN OPENSSH"), "{signed}");
+    verify_ed25519_wire(
+        data,
+        &STANDARD
+            .decode(signed["signature"].as_str().unwrap())
+            .unwrap(),
+        &STANDARD
+            .decode(signed["public_key"].as_str().unwrap())
+            .unwrap(),
+    );
+
+    // Search surfaces both secrets with vault-scoped facets.
+    let search = admin
+        .ok(
+            Method::GET,
+            &format!("/api/v1/search?vault={slug}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(search["total"], 2, "{search}");
+    assert_eq!(search["facets"]["vaults"][slug], 2, "{search}");
+    assert!(
+        !search.to_string().contains("s3cr3t-pg-password"),
+        "{search}"
+    );
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn server_end_to_end_on_postgres_shared_db() {
     let Some(url) = test_postgres_url() else {
+        eprintln!(
+            "skipping server_end_to_end_on_postgres_shared_db: VAELGUARD_TEST_POSTGRES_URL is unset"
+        );
         return;
     };
     reset_public_schema(&url).await;
 
     let tmp = canonical_tempdir().expect("tempdir");
-    let key = [0x5Au8; 32];
     let kek_hex = "11".repeat(32);
-    let settings = Settings::new(tmp.path().join("unused.sqlite"))
-        .with_database_url(&url)
-        .with_key(key)
-        .with_admin("pg-admin@example.com", "CorrectHorseBatteryStaple!42");
+    let built: BuiltApp = app_with_handles(
+        Settings::new(tmp.path().join("unused.sqlite"))
+            .with_database_url(&url)
+            .with_key([0x5A_u8; 32])
+            .with_admin("pg-admin@example.com", PASSWORD),
+    )
+    .await
+    .expect("boot server on postgres");
+    let mut admin = Client::new(built.router.clone());
 
-    let app = app_with(settings).await.expect("boot server on postgres");
+    // Health reports the vault mounted and locked before unlock.
+    let (status, _h, health_bytes) = admin.raw(Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health["vault"], true, "{health}");
+    assert_eq!(health["locked"], true, "{health}");
 
-    // 1. Health reports vault=true, locked=true
-    let health = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .header(header::HOST, "127.0.0.1:8787")
-                .body(Body::empty())
-                .expect("health req"),
+    admin.login("pg-admin@example.com", PASSWORD).await;
+    let caps = admin
+        .ok(Method::GET, "/api/v1/capabilities", None, StatusCode::OK)
+        .await;
+    assert_eq!(
+        caps["scope_id"],
+        built.vault_state.scope_id.to_string(),
+        "{caps}"
+    );
+    assert_eq!(caps["store_format"], "remote_server", "{caps}");
+
+    // Unlock the server KEK over Postgres-backed state.
+    let unlocked = admin
+        .ok(
+            Method::POST,
+            "/api/v1/system/unlock",
+            Some(json!({"kek_hex":kek_hex})),
+            StatusCode::OK,
         )
-        .await
-        .expect("health resp");
-    assert_eq!(health.status(), StatusCode::OK);
-    let health_json = body_json(health).await;
-    assert_eq!(health_json["vault"], true);
-    assert_eq!(health_json["locked"], true);
+        .await;
+    assert_eq!(unlocked["locked"], false, "{unlocked}");
+    assert_eq!(unlocked["db_mode"], "shared", "{unlocked}");
 
-    // 2. Sign in as bootstrapped admin (hardened double-submit CSRF cookie + header)
-    let init_csrf = "test-csrf-token-pg-0123456789abcdef";
-    let signin = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/sign-in")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, format!("neotales.csrf={init_csrf}"))
-                .header("x-csrf-token", init_csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "email": "pg-admin@example.com",
-                        "password": "CorrectHorseBatteryStaple!42"
-                    })
-                    .to_string(),
-                ))
-                .expect("signin req"),
+    mark2_vault_smoke(&mut admin, &built, "pg-prod", "shared").await;
+
+    // Expiring member share: issue as admin, redeem as the named recipient.
+    let vaults = admin
+        .ok(Method::GET, "/api/v1/vaults", None, StatusCode::OK)
+        .await;
+    let vault = vaults["vaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["slug"] == "pg-prod")
+        .unwrap()
+        .clone();
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secrets = admin
+        .ok(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/secrets"),
+            None,
+            StatusCode::OK,
         )
-        .await
-        .expect("signin resp");
-    assert_eq!(signin.status(), StatusCode::OK);
-
-    let mut session_cookie = String::new();
-    let mut csrf_cookie = String::new();
-    for val in signin.headers().get_all(header::SET_COOKIE) {
-        let s = val.to_str().expect("cookie str");
-        let kv = s.split(';').next().unwrap_or("");
-        if let Some(rest) = kv.strip_prefix("neotales.session=") {
-            session_cookie = rest.to_owned();
-        } else if let Some(rest) = kv.strip_prefix("neotales.csrf=") {
-            csrf_cookie = rest.to_owned();
-        }
-    }
-    assert_ne!(session_cookie, "");
-    assert_ne!(csrf_cookie, "");
-    let cookie_hdr = format!("neotales.session={session_cookie}; neotales.csrf={csrf_cookie}");
-
-    // 3. Unlock server KEK
-    let unlock = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/system/unlock")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .header("x-csrf-token", &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "kek_hex": kek_hex }).to_string()))
-                .expect("unlock req"),
+        .await;
+    let primary = secrets["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "db/primary")
+        .unwrap()
+        .clone();
+    let recipient_id = create_recipient(&mut admin, "pg-recipient@example.com").await;
+    let issued = admin
+        .ok(
+            Method::POST,
+            "/api/v1/member-shares",
+            Some(json!({
+                "recipient_principal_id":recipient_id,
+                "vault_id":vault_id,"domain":"secret",
+                "item_id":primary["id"],
+                "pinned_row_version":primary["row_version"],
+                "projection":["value"],"ttl_secs":600
+            })),
+            StatusCode::CREATED,
         )
-        .await
-        .expect("unlock resp");
-    assert_eq!(unlock.status(), StatusCode::OK);
-    let unlock_json = body_json(unlock).await;
-    assert_eq!(unlock_json["locked"], false);
-    assert_eq!(unlock_json["db_mode"], "shared");
-
-    // 4. Create vault
-    let create_vault = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/vaults")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .header("x-csrf-token", &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "slug": "pg-prod",
-                        "name": "Postgres Production Vault",
-                        "vault_kind": "shared"
-                    })
-                    .to_string(),
-                ))
-                .expect("create vault req"),
+        .await;
+    let token = issued["token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("vgs_"), "{issued}");
+    let mut recipient = Client::new(built.router.clone());
+    recipient.login("pg-recipient@example.com", PASSWORD).await;
+    let redeemed = recipient
+        .ok(
+            Method::POST,
+            "/api/v1/member-shares/redeem",
+            Some(json!({"token":token})),
+            StatusCode::OK,
         )
-        .await
-        .expect("create vault resp");
-    assert_eq!(create_vault.status(), StatusCode::CREATED);
-    let vault_json = body_json(create_vault).await;
-    let vault_id = vault_json["id"].as_str().expect("vault id");
-
-    // 5. Create & reveal secret
-    let create_secret = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/v1/vaults/{vault_id}/secrets"))
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .header("x-csrf-token", &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "secret_kind": "secret",
-                        "path": "db/primary",
-                        "title": "Primary DB Password",
-                        "payload": {
-                            "kind": "secret",
-                            "mode": "opaque",
-                            "value": "czNjcjN0LXBnLXBhc3N3b3Jk"
-                        }
-                    })
-                    .to_string(),
-                ))
-                .expect("create secret req"),
-        )
-        .await
-        .expect("create secret resp");
-    assert_eq!(create_secret.status(), StatusCode::CREATED);
-    let secret_json = body_json(create_secret).await;
-    let secret_id = secret_json["id"].as_str().expect("secret id");
-
-    let reveal = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!(
-                    "/api/v1/vaults/{vault_id}/secrets/{secret_id}/reveal"
-                ))
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .header("x-csrf-token", &csrf_cookie)
-                .body(Body::empty())
-                .expect("reveal req"),
-        )
-        .await
-        .expect("reveal resp");
-    assert_eq!(reveal.status(), StatusCode::OK);
-    let reveal_json = body_json(reveal).await;
-    assert_eq!(reveal_json["payload"]["value"], "czNjcjN0LXBnLXBhc3N3b3Jk");
-
-    // 6. Create API key and verify list_api_keys decodes Postgres BIGINT timestamps cleanly
-    let create_key = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/api-keys")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .header("x-csrf-token", &csrf_cookie)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "name": "pg-ci-key",
-                        "scopes": ["vault:read", "vault:reveal"]
-                    })
-                    .to_string(),
-                ))
-                .expect("create api key req"),
-        )
-        .await
-        .expect("create api key resp");
-    assert_eq!(create_key.status(), StatusCode::CREATED);
-    let key_json = body_json(create_key).await;
-    assert!(
-        key_json["key"]
-            .as_str()
-            .is_some_and(|t| t.starts_with("vg_"))
+        .await;
+    assert_eq!(
+        wire_value(&redeemed["value"]),
+        b"s3cr3t-pg-password",
+        "{redeemed}"
     );
 
-    let list_keys = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/api-keys")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .body(Body::empty())
-                .expect("list keys req"),
+    // API key creation + listing (Mark 2 DTO shape, secret shown once).
+    let issued_key = admin
+        .ok(
+            Method::POST,
+            "/api/v1/api-keys",
+            Some(json!({"name":"pg-ci-key","scopes":["vault:read","vault:reveal"]})),
+            StatusCode::CREATED,
         )
-        .await
-        .expect("list keys resp");
-    assert_eq!(list_keys.status(), StatusCode::OK);
-    let list_json = body_json(list_keys).await;
-    assert_eq!(list_json["api_keys"].as_array().map(Vec::len), Some(1));
+        .await;
+    let raw_key = issued_key["key"].as_str().unwrap().to_owned();
+    assert!(raw_key.starts_with("vg_"), "{issued_key}");
+    assert_eq!(
+        issued_key["api_key"]["scope_id"],
+        built.vault_state.scope_id.to_string()
+    );
+    let listed = admin
+        .ok(Method::GET, "/api/v1/api-keys", None, StatusCode::OK)
+        .await;
+    assert_eq!(
+        listed["api_keys"].as_array().map(Vec::len),
+        Some(1),
+        "{listed}"
+    );
+    assert!(!listed.to_string().contains(&raw_key), "{listed}");
 
-    // 7. Audit endpoint works on Postgres
-    let audit = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/audit")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .body(Body::empty())
-                .expect("audit req"),
-        )
-        .await
-        .expect("audit resp");
-    assert_eq!(audit.status(), StatusCode::OK);
-    let audit_json = body_json(audit).await;
+    // Audit endpoint works on Postgres and never carries secret values.
+    let audit = admin
+        .ok(Method::GET, "/api/v1/audit", None, StatusCode::OK)
+        .await;
     assert_ne!(
-        audit_json["audit"].as_array().expect("audit").as_slice(),
-        &[] as &[Value]
+        audit["audit"].as_array().unwrap().as_slice(),
+        &[] as &[Value],
+        "{audit}"
     );
+    assert!(!audit.to_string().contains("s3cr3t-pg-password"), "{audit}");
+
+    // Locking drops vault data routes but capabilities keep working.
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/system/lock",
+            Some(json!({})),
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .ok(Method::GET, "/api/v1/capabilities", None, StatusCode::OK)
+        .await;
+    let (status, _h, _v) = admin.call(Method::GET, "/api/v1/vaults", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
 async fn server_end_to_end_on_postgres_separate_db() {
     let Some(auth_url) = test_postgres_url() else {
+        eprintln!(
+            "skipping server_end_to_end_on_postgres_separate_db: VAELGUARD_TEST_POSTGRES_URL is unset"
+        );
         return;
     };
     let Some(vault_url) = std::env::var("VAELGUARD_TEST_POSTGRES_VAULT_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
     else {
+        eprintln!(
+            "skipping server_end_to_end_on_postgres_separate_db: VAELGUARD_TEST_POSTGRES_VAULT_URL is unset"
+        );
         return;
     };
     reset_public_schema(&auth_url).await;
     reset_public_schema(&vault_url).await;
 
     let tmp = canonical_tempdir().expect("tempdir");
-    let key = [0x6Bu8; 32];
-    let settings = Settings::new(tmp.path().join("unused.sqlite"))
-        .with_database_url(&auth_url)
-        .with_vault_database_url(&vault_url)
-        .with_key(key)
-        .with_admin("split-admin@example.com", "CorrectHorseBatteryStaple!99");
+    let built: BuiltApp = app_with_handles(
+        Settings::new(tmp.path().join("unused.sqlite"))
+            .with_database_url(&auth_url)
+            .with_vault_database_url(&vault_url)
+            .with_key([0x6B_u8; 32])
+            .with_admin("split-admin@example.com", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([0x11_u8; 32])),
+    )
+    .await
+    .expect("boot split-db server on postgres");
+    let mut admin = Client::new(built.router.clone());
+    admin.login("split-admin@example.com", PASSWORD).await;
 
-    let app = app_with(settings)
-        .await
-        .expect("boot split-db server on postgres");
+    let status = admin
+        .ok(Method::GET, "/api/v1/system/status", None, StatusCode::OK)
+        .await;
+    assert_eq!(status["db_mode"], "separate", "{status}");
 
-    let init_csrf = "test-csrf-token-split-0123456789ab";
-    let signin = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/sign-in")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::ORIGIN, "http://127.0.0.1:8787")
-                .header(header::COOKIE, format!("neotales.csrf={init_csrf}"))
-                .header("x-csrf-token", init_csrf)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "email": "split-admin@example.com",
-                        "password": "CorrectHorseBatteryStaple!99"
-                    })
-                    .to_string(),
-                ))
-                .expect("signin req"),
-        )
-        .await
-        .expect("signin resp");
-    assert_eq!(signin.status(), StatusCode::OK);
-
-    let mut session_cookie = String::new();
-    let mut csrf_cookie = String::new();
-    for val in signin.headers().get_all(header::SET_COOKIE) {
-        let s = val.to_str().expect("cookie str");
-        let kv = s.split(';').next().unwrap_or("");
-        if let Some(rest) = kv.strip_prefix("neotales.session=") {
-            session_cookie = rest.to_owned();
-        } else if let Some(rest) = kv.strip_prefix("neotales.csrf=") {
-            csrf_cookie = rest.to_owned();
-        }
-    }
-    let cookie_hdr = format!("neotales.session={session_cookie}; neotales.csrf={csrf_cookie}");
-
-    let status = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/system/status")
-                .header(header::HOST, "127.0.0.1:8787")
-                .header(header::COOKIE, &cookie_hdr)
-                .body(Body::empty())
-                .expect("status req"),
-        )
-        .await
-        .expect("status resp");
-    assert_eq!(status.status(), StatusCode::OK);
-    let status_json = body_json(status).await;
-    assert_eq!(status_json["db_mode"], "separate");
-}
-
-fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
-    #[cfg(target_os = "macos")]
-    {
-        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        tempfile::tempdir()
-    }
+    mark2_vault_smoke(&mut admin, &built, "pg-split", "separate").await;
 }

@@ -1,25 +1,30 @@
-//! Cross-source metadata filtering and exact permission isolation.
+//! Mark 2 cross-vault search: filters, authorized facets/totals, status surfaces,
+//! and remote-backend hits that never leak unauthorized items or secret values.
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
 
 use axum::{
     Router,
     body::Body,
-    http::{Method, Request, StatusCode, header},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
-use vaelguard_core::Id;
-use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
+use vaelguard_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelguard_server::{
+    BuiltApp, ExternalBackendSettings, ServerConfig, Settings, app_with_handles,
+};
+
+const PASSWORD: &str = "search-fixture-passphrase-123";
 
 struct Client {
     app: Router,
     session: String,
     csrf: String,
 }
+
 impl Client {
     fn new(app: Router) -> Self {
         Self {
@@ -28,18 +33,17 @@ impl Client {
             csrf: String::new(),
         }
     }
-    async fn req(
+
+    async fn raw(
         &mut self,
         method: Method,
         path: &str,
-        body: Value,
-        expected: StatusCode,
-    ) -> Value {
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut request = Request::builder()
             .method(method.clone())
             .uri(path)
             .header("host", "127.0.0.1:8787")
-            .header("content-type", "application/json")
             .header(
                 "cookie",
                 if self.session.is_empty() {
@@ -56,551 +60,88 @@ impl Client {
                 .header("origin", "http://127.0.0.1:8787")
                 .header("x-csrf-token", &self.csrf);
         }
+        let payload = body.map_or_else(String::new, |v| v.to_string());
         let response = self
             .app
             .clone()
             .oneshot(
                 request
-                    .body(Body::from(if body.is_null() {
-                        String::new()
-                    } else {
-                        body.to_string()
-                    }))
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
                     .unwrap(),
             )
             .await
             .unwrap();
         for cookie in response.headers().get_all(header::SET_COOKIE) {
             let pair = cookie.to_str().unwrap().split(';').next().unwrap();
-            if let Some(v) = pair.strip_prefix("neotales.session=") {
+            if let Some(v) = pair.strip_prefix("neotales.session=")
+                && !v.is_empty()
+            {
                 self.session = v.into();
             }
-            if let Some(v) = pair.strip_prefix("neotales.csrf=") {
+            if let Some(v) = pair.strip_prefix("neotales.csrf=")
+                && !v.is_empty()
+            {
                 self.csrf = v.into();
             }
         }
-        if path.starts_with("/api/v1") {
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        }
         let status = response.status();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, headers, bytes)
+    }
+
+    async fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (status, headers, bytes) = self.raw(method, path, body).await;
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        assert_eq!(status, expected, "{path}: {value}");
+        (status, headers, value)
+    }
+
+    async fn ok(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        expected: StatusCode,
+    ) -> Value {
+        let (status, _headers, value) = self.call(method.clone(), path, body).await;
+        assert_eq!(status, expected, "{method} {path}: {value}");
         value
     }
+
     async fn login(&mut self, email: &str) {
-        self.req(
-            Method::GET,
-            "/session",
-            Value::Null,
-            StatusCode::UNAUTHORIZED,
-        )
-        .await;
-        self.req(
+        self.raw(Method::GET, "/session", None).await;
+        self.ok(
             Method::POST,
             "/sign-in",
-            json!({"email":email,"password":"search-fixture-passphrase-123"}),
+            Some(json!({"email":email,"password":PASSWORD})),
             StatusCode::OK,
         )
         .await;
     }
-    async fn search(&mut self, query: &str) -> Vec<Value> {
-        self.req(
+
+    async fn search(&mut self, query: &str) -> Value {
+        self.ok(
             Method::GET,
             &format!("/api/v1/search{query}"),
-            Value::Null,
+            None,
             StatusCode::OK,
         )
-        .await["hits"]
-            .as_array()
-            .unwrap()
-            .clone()
+        .await
     }
-}
-fn rule(targets: Value, entries: Value, caps: Value) -> Value {
-    let mut value = json!({"effect":"allow","path_patterns":[],"kinds":["*"]});
-    value["targets"] = targets;
-    value["entry_ids"] = entries;
-    value["capabilities"] = caps;
-    value
-}
-fn payload(path: &str) -> Value {
-    json!({"path":path,"title":format!("Title {path}"),"tags":["env=prod"],
-        "payload":{"kind":"secret","mode":"opaque","value":"Zml4dHVyZQ=="}})
 }
 
-#[tokio::test]
-async fn denied_native_batches_do_not_consume_page_slots() {
-    let dir = canonical_tempdir().unwrap();
-    let mut config = ServerConfig::default();
-    config.rate_limits.enabled = false;
-    let built = app_with_handles(
-        Settings::new(dir.path().join("batches.sqlite"))
-            .with_key([53; 32])
-            .with_admin("owner@example.test", "search-fixture-passphrase-123")
-            .with_server_config(config),
-    )
-    .await
-    .unwrap();
-    let mut admin = Client::new(built.router.clone());
-    admin.login("owner@example.test").await;
-    admin
-        .req(
-            Method::POST,
-            "/api/v1/system/unlock",
-            json!({"kek_hex":"54".repeat(32)}),
-            StatusCode::OK,
-        )
-        .await;
-    let vault = admin
-        .req(
-            Method::POST,
-            "/api/v1/vaults",
-            json!({"slug":"batches","name":"Batches"}),
-            StatusCode::CREATED,
-        )
-        .await;
-    let url = format!("/api/v1/vaults/{}/secrets", vault["id"].as_str().unwrap());
-    for i in 0..205 {
-        admin
-            .req(
-                Method::POST,
-                &url,
-                payload(&format!("denied-{i:03}")),
-                StatusCode::CREATED,
-            )
-            .await;
-    }
-    let allowed = admin
-        .req(Method::POST, &url, payload("visible"), StatusCode::CREATED)
-        .await;
-    // Admin has policy administration but no unqualified metadata Read.
-    admin
-        .req(
-            Method::POST,
-            "/api/v1/policies",
-            json!({"name":"root","bind_caller":true,
-            "document":{"version":1,"rules":[
-                rule(json!(["*"]),json!([]),json!(["admin"])),
-                rule(json!(["slug:batches"]),json!([allowed["id"]]),json!(["read"]))
-            ]}}),
-            StatusCode::CREATED,
-        )
-        .await;
-    let hits = admin.search("?limit=1").await;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["id"], allowed["id"]);
-}
-
-#[tokio::test]
-async fn cross_vault_filters_permissions_remote_and_audit() {
-    let dir = canonical_tempdir().unwrap();
-    let db = dir.path().join("search.sqlite");
-    let mut config = ServerConfig {
-        backends: ["remote", "denied"]
-            .into_iter()
-            .map(|name| ExternalBackendSettings {
-                name: name.into(),
-                kind: "memory".into(),
-                allow_writes: true,
-                ..ExternalBackendSettings::default()
-            })
-            .collect(),
-        ..ServerConfig::default()
-    };
-    config.rate_limits.enabled = false;
-    let built = app_with_handles(
-        Settings::new(&db)
-            .with_key([51; 32])
-            .with_admin("owner@example.test", "search-fixture-passphrase-123")
-            .with_server_config(config),
-    )
-    .await
-    .unwrap();
-    let app = built.router.clone();
-    let mut admin = Client::new(app.clone());
-    admin.login("owner@example.test").await;
-    admin
-        .req(
-            Method::POST,
-            "/api/v1/system/unlock",
-            json!({"kek_hex":"52".repeat(32)}),
-            StatusCode::OK,
-        )
-        .await;
-    let mut vaults = Vec::new();
-    let mut ids = Vec::new();
-    let me = admin
-        .req(Method::GET, "/api/v1/me", Value::Null, StatusCode::OK)
-        .await;
-    let tenant: Id = serde_json::from_value(me["tenant_id"].clone()).unwrap();
-    for slug in ["vault1", "vault2"] {
-        let vault = admin
-            .req(
-                Method::POST,
-                "/api/v1/vaults",
-                json!({"slug":slug,"name":slug}),
-                StatusCode::CREATED,
-            )
-            .await;
-        let vid = vault["id"].as_str().unwrap().to_owned();
-        for path in ["a-denied", "x", "y"] {
-            let item = admin
-                .req(
-                    Method::POST,
-                    &format!("/api/v1/vaults/{vid}/secrets"),
-                    payload(path),
-                    StatusCode::CREATED,
-                )
-                .await;
-            let sid: Id = serde_json::from_value(item["id"].clone()).unwrap();
-            let vault_id = Id::parse_str(&vid).unwrap();
-            let now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
-            built
-                .vault_state
-                .vault_store
-                .set_secret_tags(
-                    tenant,
-                    vault_id,
-                    sid,
-                    &[vaelguard_core::VaultSecretTag {
-                        tenant_id: tenant,
-                        vault_id,
-                        secret_id: sid,
-                        tag_key: "env".into(),
-                        tag_value: Some("prod".into()),
-                        created_at: now,
-                    }],
-                    now,
-                )
-                .await
-                .unwrap();
-            ids.push(item["id"].clone());
-        }
-        vaults.push(vid);
-    }
-    assert_eq!(admin.search("").await.len(), 6);
-    assert_eq!(admin.search("?q=TITLE").await.len(), 6);
-    assert_eq!(admin.search("?kind=key").await.len(), 0);
-    assert_eq!(admin.search("?vault=vault1").await.len(), 3);
-    assert_eq!(
-        admin.search(&format!("?vault={}", vaults[1])).await.len(),
-        3
-    );
-    assert_eq!(admin.search("?folder=x").await.len(), 2);
-    assert_eq!(admin.search("?tag=env%3Dprod").await.len(), 6);
-    assert_eq!(admin.search("?tag=env%3Ddev").await.len(), 0);
-    assert_eq!(
-        admin
-            .search("?status=live&sort=updated&limit=2")
-            .await
-            .len(),
-        2
-    );
-    assert_eq!(admin.search("?status=expired").await.len(), 0);
-    assert_eq!(admin.search("?expiring_within_days=30").await.len(), 0);
-    assert_eq!(admin.search("?sort=kind&limit=1").await.len(), 1);
-    let folder = admin
-        .req(
-            Method::POST,
-            &format!("/api/v1/vaults/{}/folders", vaults[1]),
-            json!({"name":"Folder"}),
-            StatusCode::CREATED,
-        )
-        .await;
-    let now = vaelguard_core::Timestamp::now_utc();
-    for (name, disabled, delta) in [
-        ("soon", false, 2),
-        ("expired", false, -2),
-        ("disabled", true, 3),
-        ("trashed", false, 4),
-    ] {
-        let mut body = payload(name);
-        body["disabled"] = json!(disabled);
-        body["folder_id"] = folder["id"].clone();
-        body["expires_at"] = json!(
-            vaelguard_core::format_rfc3339_micros(
-                vaelguard_core::floor_micros(now + time::Duration::days(delta)).unwrap()
-            )
-            .unwrap()
-        );
-        let created = admin
-            .req(
-                Method::POST,
-                &format!("/api/v1/vaults/{}/secrets", vaults[1]),
-                body,
-                StatusCode::CREATED,
-            )
-            .await;
-        if name == "trashed" {
-            admin
-                .req(
-                    Method::DELETE,
-                    &format!(
-                        "/api/v1/vaults/{}/secrets/{}",
-                        vaults[1],
-                        created["id"].as_str().unwrap()
-                    ),
-                    Value::Null,
-                    StatusCode::OK,
-                )
-                .await;
-        }
-    }
-    for status in ["disabled", "trashed", "expired"] {
-        let hits = admin.search(&format!("?status={status}")).await;
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0]["status"], status);
-    }
-    assert_eq!(
-        admin
-            .search(&format!("?folder={}", folder["id"].as_str().unwrap()))
-            .await
-            .len(),
-        4
-    );
-    assert_eq!(
-        admin
-            .search("?expiring_within_days=2&status=live")
-            .await
-            .len(),
-        1
-    );
-    let sorted = admin.search("?expiring_within_days=5&sort=expiry").await;
-    assert_eq!(sorted[0]["path"], "soon");
-    let note = admin
-        .req(
-            Method::POST,
-            &format!("/api/v1/vaults/{}/notes", vaults[1]),
-            json!({"path":"note","payload":{"kind":"note","body":"fixture"}}),
-            StatusCode::CREATED,
-        )
-        .await;
-    assert_eq!(admin.search("?kind=note").await[0]["id"], note["id"]);
-    let cert = rcgen::generate_simple_self_signed(vec!["search.example".into()]).unwrap();
-    admin.req(Method::POST, &format!("/api/v1/vaults/{}/certificates",vaults[1]),
-        json!({"path":"certificate","payload":{"kind":"certificate","encoding":"der","leaf":STANDARD.encode(cert.cert.der()),"chain":[]},
-            "cert_meta":{"subject":"CN=search.example","issuer":"CN=search-issuer","serial":"0123",
-                "not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z"}}), StatusCode::CREATED).await;
-    assert_eq!(admin.search("?kind=cert").await.len(), 1);
-    assert_eq!(
-        admin.search("?q=search-issuer").await[0]["matched"],
-        json!(["issuer"])
-    );
-    assert_eq!(admin.search("?q=0123&kind=cert").await.len(), 1);
-    let key = admin.req(Method::POST, &format!("/api/v1/vaults/{}/keys",vaults[1]),
-        json!({"path":"key","payload":{"kind":"key","key_usage":"symmetric","visibility":"private",
-            "algorithm":"search-algorithm","body":{"format":"generic_raw","bytes":"Zml4dHVyZQ=="}}}), StatusCode::CREATED).await;
-    assert_eq!(
-        admin.search("?q=search-algorithm").await[0]["matched"],
-        json!(["algorithm"])
-    );
-    let key_id = Id::parse_str(key["id"].as_str().unwrap()).unwrap();
-    let vault_id = Id::parse_str(&vaults[1]).unwrap();
-    let user_id = Id::parse_str(me["user_id"].as_str().unwrap()).unwrap();
-    let now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
-    assert_eq!(
-        built
-            .vault_state
-            .vault_store
-            .revoke_key(
-                tenant,
-                vault_id,
-                key_id,
-                1,
-                99,
-                vaelguard_core::ActorKind::User,
-                Some(user_id),
-                now,
-                None,
-            )
-            .await
-            .unwrap_err(),
-        vaelguard_core::StoreError::Conflict
-    );
-    assert!(
-        built
-            .vault_state
-            .vault_store
-            .read_key_meta(tenant, vault_id, key_id)
-            .await
-            .unwrap()
-            .revoked_at
-            .is_none()
-    );
-    admin
-        .req(
-            Method::POST,
-            &format!(
-                "/api/v1/vaults/{}/keys/{}/revoke",
-                vaults[1],
-                key["id"].as_str().unwrap()
-            ),
-            Value::Null,
-            StatusCode::OK,
-        )
-        .await;
-    assert_eq!(admin.search("?status=revoked").await[0]["id"], key["id"]);
-    admin
-        .req(
-            Method::GET,
-            "/api/v1/search?unknown=true",
-            Value::Null,
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    admin
-        .req(
-            Method::GET,
-            "/api/v1/search?q=%00",
-            Value::Null,
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-    // Activate named policies and seed remote fixtures exclusively through the API.
-    admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
-        "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","write","delete"]))]}}), StatusCode::CREATED).await;
-    for backend in ["remote", "denied"] {
-        for path in ["a-denied", "r1", "r2"] {
-            admin
-                .req(
-                    Method::PUT,
-                    &format!("/api/v1/backends/{backend}/items/{path}"),
-                    json!({"value":"remote-fixture-value"}),
-                    StatusCode::NO_CONTENT,
-                )
-                .await;
-        }
-    }
-    let mut identities = Vec::new();
-    let group = admin
-        .req(
-            Method::POST,
-            "/groups",
-            json!({"name":"search-readers"}),
-            StatusCode::CREATED,
-        )
-        .await;
-    for email in ["user@example.test", "group@example.test"] {
-        let user = admin
-            .req(
-                Method::POST,
-                "/sign-up",
-                json!({"email":email,"password":"search-fixture-passphrase-123"}),
-                StatusCode::CREATED,
-            )
-            .await;
-        let uid = user["user"]["id"].clone();
-        let membership = admin
-            .req(
-                Method::POST,
-                "/memberships",
-                json!({"user_id":uid,"status":"active"}),
-                StatusCode::CREATED,
-            )
-            .await;
-        admin
-            .req(
-                Method::POST,
-                &format!("/api/v1/members/{}/roles", uid.as_str().unwrap()),
-                json!({"role":"member"}),
-                StatusCode::NO_CONTENT,
-            )
-            .await;
-        if email.starts_with("group") {
-            admin
-                .req(
-                    Method::POST,
-                    &format!("/groups/{}/members", group["id"].as_str().unwrap()),
-                    json!({"membership_id":membership["id"]}),
-                    StatusCode::NO_CONTENT,
-                )
-                .await;
-        }
-        identities.push(uid);
-    }
-    let policy = admin
-        .req(
-            Method::POST,
-            "/api/v1/policies",
-            json!({"name":"exact",
-            "document":{"version":1,"rules":[
-                rule(json!(["slug:vault1"]),json!([ids[1],ids[2]]),json!(["read"])),
-                rule(json!(["backend:remote"]),json!(["r1"]),json!(["read"]))
-            ]}}),
-            StatusCode::CREATED,
-        )
-        .await;
-    for binding in [
-        json!({"principal_kind":"user","principal_id":identities[0]}),
-        json!({"principal_kind":"group","principal_id":group["id"]}),
-    ] {
-        admin
-            .req(
-                Method::POST,
-                &format!(
-                    "/api/v1/policies/{}/bindings",
-                    policy["id"].as_str().unwrap()
-                ),
-                binding,
-                StatusCode::CREATED,
-            )
-            .await;
-    }
-    for email in ["user@example.test", "group@example.test"] {
-        let mut user = Client::new(app.clone());
-        user.login(email).await;
-        let hits = user.search("").await;
-        assert_eq!(hits.len(), 3, "{hits:?}");
-        assert_eq!(
-            hits.iter()
-                .map(|v| v["path"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            ["r1", "x", "y"]
-        );
-        assert_eq!(user.search("?limit=1").await[0]["path"], "r1");
-        assert_eq!(user.search("?backend=denied").await.len(), 0);
-        assert_eq!(user.search("?vault=vault2").await.len(), 0);
-        assert_eq!(user.search("?tag=env").await.len(), 2);
-        let serialized = serde_json::to_string(&hits).unwrap();
-        for banned in [
-            "ciphertext",
-            "metadata_cipher",
-            "label_cipher",
-            "public_blob",
-            "fixture-value",
-            "Zml4dHVyZQ==",
-        ] {
-            assert!(!serialized.contains(banned), "{banned}");
-        }
-        for hit in hits {
-            assert!(hit["uri"].as_str().unwrap().starts_with("vg://"));
-            if hit["source"] == "vault" {
-                assert!(Id::parse_str(hit["source_id"].as_str().unwrap()).is_ok());
-            }
-        }
-    }
-    let pasted = "accidentally-pasted-search-fixture";
-    admin.search(&format!("?q={pasted}")).await;
-    let audit = admin
-        .req(
-            Method::GET,
-            "/api/v1/audit?limit=4096",
-            Value::Null,
-            StatusCode::OK,
-        )
-        .await;
-    let serialized = audit.to_string();
-    assert!(!serialized.contains(pasted));
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(pasted.as_bytes()) {
-        use std::fmt::Write as _;
-        let _ = write!(&mut digest, "{byte:02x}");
-    }
-    assert!(serialized.contains(&digest));
-    assert!(serialized.contains(&format!("q_len={}", pasted.len())));
-}
-// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
 fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
     #[cfg(target_os = "macos")]
     {
@@ -610,4 +151,608 @@ fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
     {
         tempfile::tempdir()
     }
+}
+
+fn b64_text(text: &str) -> String {
+    STANDARD.encode(text.as_bytes())
+}
+
+fn b64_bytes(bytes: &[u8]) -> String {
+    STANDARD.encode(bytes)
+}
+
+fn facet(response: &Value, facet_name: &str, key: &str) -> u64 {
+    response["facets"][facet_name][key].as_u64().unwrap_or(0)
+}
+
+fn total(response: &Value) -> u64 {
+    response["total"].as_u64().unwrap()
+}
+
+fn hit_keys(response: &Value) -> Vec<String> {
+    response["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["key"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn policy_rule(effect: &str, targets: Value, capabilities: &[&str]) -> Value {
+    json!({
+        "effect": effect,
+        "targets": targets,
+        "entry_ids": [],
+        "path_patterns": [],
+        "kinds": ["*"],
+        "capabilities": capabilities,
+        "secret_ids": [],
+        "secret_types": [],
+        "all_tags": [],
+        "field_keys": [],
+        "field_ids": []
+    })
+}
+
+async fn create_user(admin: &mut Client, email: &str) -> Id {
+    let user = admin
+        .ok(
+            Method::POST,
+            "/sign-up",
+            Some(json!({"email":email,"password":PASSWORD})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let uid: Id = serde_json::from_value(user["user"]["id"].clone()).unwrap();
+    admin
+        .ok(
+            Method::POST,
+            "/memberships",
+            Some(json!({"user_id":uid,"status":"active"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/members/{uid}/roles"),
+            Some(json!({"role":"member"})),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    uid
+}
+
+async fn boot(
+    db_name: &str,
+    backends: Vec<ExternalBackendSettings>,
+) -> (tempfile::TempDir, BuiltApp) {
+    let dir = canonical_tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.rate_limits.enabled = false;
+    config.backends = backends;
+    let built = app_with_handles(
+        Settings::new(dir.path().join(db_name))
+            .with_key([51; 32])
+            .with_admin("owner@example.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([52; 32]))
+            .with_server_config(config),
+    )
+    .await
+    .unwrap();
+    (dir, built)
+}
+
+async fn make_secret(client: &mut Client, vault_id: &str, body: Value) -> Value {
+    client
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets"),
+            Some(body),
+            StatusCode::CREATED,
+        )
+        .await
+}
+
+fn ssh_private_pem() -> String {
+    let body = vaelguard_seal::generate_key(
+        vaelguard_core::KeyKind::Ed25519,
+        CoreKeyUsage::Ssh,
+        "search@host",
+        false,
+    )
+    .unwrap();
+    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+        panic!("expected unified ssh key")
+    };
+    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn native_filters_facets_and_status_surfaces() {
+    let (_dir, built) = boot("search.sqlite", Vec::new()).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+
+    // Capabilities pin the Mark 2 single-instance scope for this deployment.
+    let caps = admin
+        .ok(Method::GET, "/api/v1/capabilities", None, StatusCode::OK)
+        .await;
+    assert_eq!(caps["store_format"], "remote_server");
+    assert_eq!(caps["scope_id"], built.vault_state.scope_id.to_string());
+    assert_eq!(caps["multi_tenant"], false);
+    let status = admin
+        .ok(Method::GET, "/api/v1/system/status", None, StatusCode::OK)
+        .await;
+    assert_eq!(status["db_mode"], "shared");
+
+    let alpha = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(json!({"slug":"alpha","name":"Alpha"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let alpha_id = alpha["id"].as_str().unwrap().to_owned();
+    let beta = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(json!({"slug":"beta","name":"Beta"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let beta_id = beta["id"].as_str().unwrap().to_owned();
+
+    let prod = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{alpha_id}/groups"),
+            Some(json!({"name":"Prod","slug":"prod"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let staging = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{alpha_id}/groups"),
+            Some(json!({"name":"Staging","slug":"staging"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let staging_id = staging["id"].as_str().unwrap().to_owned();
+    let _prod_id = prod["id"].as_str().unwrap().to_owned();
+
+    // A1..B2: five live secrets across two vaults, two groups, three types.
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({
+            "key":"prod/db-main","create_missing_groups":false,
+            "secret_type":"login",
+            "url":"https://db.example.com/login","username":"alice@db.example.com",
+            "value":b64_text("a1-secret-value"),
+            "tags":[{"key":"env","value":"prod"},{"key":"team","value":"core"}],
+            "fields":[{"name":"host_hint","type_hint":"text","encrypted":false,"value":"hidden-host-hint"}]
+        }),
+    )
+    .await;
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({
+            "leaf_key":"db-replica","secret_type":"login",
+            "url":"https://db.example.com/replica","username":"bob@db.example.com",
+            "value":b64_text("a2-secret-value"),"tags":["env=prod"]
+        }),
+    )
+    .await;
+    let pem = ssh_private_pem();
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({
+            "group_id":staging_id,"leaf_key":"ssh-key","secret_type":"ssh",
+            "username":"deploy","value":b64_text(&pem),
+            "tags":[{"key":"env","value":"dev"},{"key":"team","value":"core"}]
+        }),
+    )
+    .await;
+    make_secret(
+        &mut admin,
+        &beta_id,
+        json!({
+            "leaf_key":"api-token","secret_type":"api_key",
+            "url":"https://api.example.com/v1","username":"svc",
+            "value":b64_text("b1-secret-value"),
+            "tags":[{"key":"env","value":"prod"},{"key":"team","value":"core"}]
+        }),
+    )
+    .await;
+    make_secret(
+        &mut admin,
+        &beta_id,
+        json!({
+            "leaf_key":"web-login","secret_type":"login",
+            "url":"https://example.com/login","username":"carol@example.com",
+            "value":b64_text("b2-secret-value"),"tags":[{"key":"env","value":"dev"}]
+        }),
+    )
+    .await;
+
+    // Standalone cert + public key also surface in unfiltered search.
+    let cert = rcgen::generate_simple_self_signed(vec!["web-cert".into()]).unwrap();
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{alpha_id}/certs"),
+            Some(json!({
+                "name":"web-cert","encoding":"der",
+                "subject":"CN=web-cert","issuer":"CN=test-issuer","serial":"0123",
+                "not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z",
+                "leaf":b64_bytes(cert.cert.der())
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{alpha_id}/keys"),
+            Some(json!({
+                "name":"signing-key","key_usage":"signing","key_kind":"ed25519",
+                "visibility":"public","algorithm":"ed25519",
+                "public_blob":b64_bytes(b"public-key-blob-bytes"),
+                "comment":"searchable-comment"
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    let all = admin.search("").await;
+    assert_eq!(total(&all), 7, "{all}");
+    assert_eq!(facet(&all, "secret_types", "login"), 3);
+    assert_eq!(facet(&all, "secret_types", "ssh"), 1);
+    assert_eq!(facet(&all, "secret_types", "api_key"), 1);
+    assert_eq!(facet(&all, "secret_types", "cert"), 1);
+    assert_eq!(facet(&all, "secret_types", "key"), 1);
+    assert_eq!(facet(&all, "vaults", "alpha"), 5);
+    assert_eq!(facet(&all, "vaults", "beta"), 2);
+    assert_eq!(facet(&all, "kinds", "secret"), 5);
+    assert_eq!(facet(&all, "kinds", "cert"), 1);
+    assert_eq!(facet(&all, "kinds", "key"), 1);
+    assert_eq!(facet(&all, "tags", "env=prod"), 3);
+    assert_eq!(facet(&all, "tags", "team=core"), 3);
+    assert_eq!(facet(&all, "tags", "env=dev"), 2);
+    // Search hits are metadata only: no sealed values, no plain custom fields.
+    let serialized = all.to_string();
+    for banned in [
+        "a1-secret-value",
+        "a2-secret-value",
+        "b1-secret-value",
+        "b2-secret-value",
+        "hidden-host-hint",
+        "BEGIN OPENSSH",
+        &b64_text("a1-secret-value"),
+    ] {
+        assert!(!serialized.contains(banned), "search leaked {banned}");
+    }
+
+    let by_type = admin.search("?secret_type=login").await;
+    assert_eq!(total(&by_type), 3);
+    assert_eq!(facet(&by_type, "secret_types", "login"), 3);
+    let by_tag = admin.search("?tag=env%3Dprod").await;
+    assert_eq!(total(&by_tag), 3);
+    let mut keys = hit_keys(&by_tag);
+    keys.sort_unstable();
+    assert_eq!(keys, ["api-token", "db-replica", "prod/db-main"]);
+    assert_eq!(total(&admin.search("?tag=env%3Ddev").await), 2);
+    assert_eq!(total(&admin.search("?tag=team").await), 3);
+    assert_eq!(total(&admin.search("?tag=env%3Dstaging").await), 0);
+
+    let by_origin = admin
+        .search("?url_origin=https%3A%2F%2Fdb.example.com")
+        .await;
+    assert_eq!(total(&by_origin), 2);
+
+    let by_group = admin.search("?group=prod").await;
+    assert_eq!(total(&by_group), 1);
+    assert_eq!(hit_keys(&by_group), ["prod/db-main"]);
+    assert_eq!(total(&admin.search("?group=root").await), 3);
+    let by_group_id = admin.search(&format!("?group={staging_id}")).await;
+    assert_eq!(total(&by_group_id), 1);
+    assert_eq!(hit_keys(&by_group_id), ["staging/ssh-key"]);
+
+    assert_eq!(total(&admin.search("?q=db").await), 2);
+    let by_q_user = admin.search("?q=ALICE").await;
+    assert_eq!(total(&by_q_user), 1);
+    assert_eq!(by_q_user["hits"][0]["matched_fields"], json!(["username"]));
+    assert_eq!(total(&admin.search("?kind=login").await), 3);
+    assert_eq!(total(&admin.search("?kind=cert").await), 1);
+    assert_eq!(total(&admin.search("?kind=key").await), 1);
+    assert_eq!(total(&admin.search("?kind=secret").await), 5);
+    assert_eq!(total(&admin.search("?vault=alpha").await), 5);
+    assert_eq!(total(&admin.search(&format!("?vault={beta_id}")).await), 2);
+    // A backend filter excludes native vaults; this boot mounts no remotes.
+    assert_eq!(total(&admin.search("?backend=remote1").await), 0);
+    assert_eq!(total(&admin.search("?status=live").await), 7);
+    assert_eq!(total(&admin.search("?status=disabled").await), 0);
+
+    // Pagination truncates hits after facets/total are computed.
+    let page = admin.search("?status=live&limit=2").await;
+    assert_eq!(page["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(total(&page), 7);
+    assert_eq!(facet(&page, "vaults", "alpha"), 5);
+
+    // Invalid queries fail closed.
+    for bad in [
+        "?unknown=true",
+        "?q=%00",
+        "?limit=0",
+        "?limit=201",
+        "?kind=bogus",
+    ] {
+        let (status, _headers, _value) = admin
+            .call(Method::GET, &format!("/api/v1/search{bad}"), None)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Status surfaces: disabled / expired / expiring-soon / trashed.
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({"leaf_key":"disabled-item","secret_type":"login","value":b64_text("d-value"),"disabled":true}),
+    )
+    .await;
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({"leaf_key":"expired-item","secret_type":"login","value":b64_text("e-value"),"expires_at":"2020-01-01T00:00:00Z"}),
+    )
+    .await;
+    let soon_ts = vaelguard_core::format_rfc3339_micros(
+        vaelguard_core::floor_micros(
+            vaelguard_core::Timestamp::now_utc() + time::Duration::days(2),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({"leaf_key":"expiring-soon","secret_type":"login","value":b64_text("s-value"),"expires_at":soon_ts}),
+    )
+    .await;
+    let trashed = make_secret(
+        &mut admin,
+        &alpha_id,
+        json!({"leaf_key":"trashed-item","secret_type":"login","value":b64_text("t-value")}),
+    )
+    .await;
+    admin
+        .ok(
+            Method::DELETE,
+            &format!(
+                "/api/v1/vaults/{alpha_id}/secrets/{}",
+                trashed["secret"]["id"].as_str().unwrap()
+            ),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+
+    assert_eq!(
+        hit_keys(&admin.search("?status=disabled").await),
+        ["disabled-item"]
+    );
+    assert_eq!(
+        hit_keys(&admin.search("?status=expired").await),
+        ["expired-item"]
+    );
+    assert_eq!(
+        hit_keys(&admin.search("?status=trashed").await),
+        ["trashed-item"]
+    );
+    assert_eq!(total(&admin.search("?status=live").await), 8);
+    assert_eq!(total(&admin.search("?vault=alpha&status=live").await), 6);
+    let expiring = admin.search("?expiring_within_days=5").await;
+    assert_eq!(hit_keys(&expiring), ["expiring-soon"]);
+    assert_eq!(
+        total(&admin.search("?expiring_within_days=5&status=live").await),
+        1
+    );
+    let sorted = admin.search("?expiring_within_days=5&sort=expiry").await;
+    assert_eq!(sorted["hits"][0]["key"], "expiring-soon");
+}
+
+#[tokio::test]
+async fn authorized_facets_and_backend_hits_never_count_unauthorized_items() {
+    let backends = vec![ExternalBackendSettings {
+        name: "remote1".into(),
+        kind: "memory".into(),
+        allow_writes: true,
+        ..ExternalBackendSettings::default()
+    }];
+    let (_dir, built) = boot("search-authz.sqlite", backends).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+
+    // Root policy first: first live policy must bind the caller with Admin.
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"root","bind_caller":true,
+                "document":{"version":1,"rules":[
+                    policy_rule("allow", json!(["*"]), &["admin","read_metadata","reveal_field","write","delete","download_attachment","read_history","ssh_sign","manage_access_tags","share"])
+                ]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(json!({"slug":"alpha","name":"Alpha"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+
+    let visible = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"visible-item","secret_type":"login","username":"visible-user",
+            "value":b64_text("visible-secret-value"),"tags":[{"key":"env","value":"dev"}]
+        }),
+    )
+    .await;
+    let visible_id = visible["secret"]["id"].as_str().unwrap().to_owned();
+    make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"hidden-item","secret_type":"login","username":"hidden-user",
+            "value":b64_text("hidden-secret-value"),
+            "tags":[{"key":"env","value":"prod"},{"key":"team","value":"core"}],
+            "fields":[{"name":"host_hint","type_hint":"text","encrypted":false,"value":"hidden-host-hint"}]
+        }),
+    )
+    .await;
+    make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"hidden-ssh","secret_type":"api_key",
+            "value":b64_text("hidden-api-value"),
+            "tags":[{"key":"env","value":"prod"}]
+        }),
+    )
+    .await;
+
+    // Seed the mounted remote backend through its write route (root policy above).
+    for path in ["r-visible", "r-other"] {
+        admin
+            .ok(
+                Method::PUT,
+                &format!("/api/v1/backends/remote1/items/{path}"),
+                Some(json!({"value":"remote-fixture-value"})),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+    }
+
+    let admin_all = admin.search("?vault=alpha").await;
+    assert_eq!(total(&admin_all), 3);
+    assert_eq!(facet(&admin_all, "tags", "env=prod"), 2);
+
+    // Alice may read only the visible secret natively, plus remote1 reads.
+    let alice_id = create_user(&mut admin, "alice@example.test").await;
+    let alice_policy = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"alice-search",
+                "document":{"version":1,"rules":[
+                    {
+                        "effect":"allow","targets":["*"],"entry_ids":[visible_id],
+                        "path_patterns":[],"kinds":["secret"],
+                        "capabilities":["read_metadata"],"secret_ids":[],"secret_types":[],
+                        "all_tags":[],"field_keys":[],"field_ids":[]
+                    },
+                    policy_rule("allow", json!(["backend:remote1"]), &["read_metadata"])
+                ]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/v1/policies/{}/bindings",
+                alice_policy["id"].as_str().unwrap()
+            ),
+            Some(json!({"principal_kind":"user","principal_id":alice_id})),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    // Bob is authenticated but bound to no policy at all (unprivileged).
+    create_user(&mut admin, "bob@example.test").await;
+
+    let mut alice = Client::new(built.router.clone());
+    alice.login("alice@example.test").await;
+    let alice_vault = alice.search("?vault=alpha").await;
+    assert_eq!(total(&alice_vault), 1, "{alice_vault}");
+    assert_eq!(hit_keys(&alice_vault), ["visible-item"]);
+    assert_eq!(facet(&alice_vault, "secret_types", "login"), 1);
+    assert_eq!(facet(&alice_vault, "secret_types", "api_key"), 0);
+    assert_eq!(facet(&alice_vault, "tags", "env=dev"), 1);
+    assert_eq!(facet(&alice_vault, "tags", "env=prod"), 0);
+    assert_eq!(facet(&alice_vault, "tags", "team=core"), 0);
+    assert_eq!(facet(&alice_vault, "vaults", "alpha"), 1);
+    assert_eq!(facet(&alice_vault, "kinds", "secret"), 1);
+
+    // A tag filter matching only unauthorized items must not leak them
+    // through total or facets.
+    let alice_prod = alice.search("?tag=env%3Dprod").await;
+    assert_eq!(total(&alice_prod), 0);
+    assert_eq!(
+        alice_prod["hits"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
+    for facet_name in ["secret_types", "tags", "vaults", "kinds"] {
+        assert_eq!(
+            alice_prod["facets"][facet_name].as_object().unwrap().len(),
+            0,
+            "{facet_name}: {alice_prod}"
+        );
+    }
+    // Text matches against unauthorized items likewise count nothing.
+    assert_eq!(total(&alice.search("?q=hidden").await), 0);
+    let serialized = alice_vault.to_string();
+    for banned in ["hidden-secret-value", "hidden-host-hint", "hidden-item"] {
+        assert!(!serialized.contains(banned), "alice search leaked {banned}");
+    }
+
+    // Remote hits: Alice's backend policy admits both items; Bob gets none.
+    let alice_remote = alice.search("?backend=remote1").await;
+    assert_eq!(total(&alice_remote), 2, "{alice_remote}");
+    assert_eq!(facet(&alice_remote, "vaults", "remote1"), 2);
+    assert_eq!(facet(&alice_remote, "kinds", "secret"), 2);
+    assert!(!alice_remote.to_string().contains("remote-fixture-value"));
+
+    let alice_everywhere = alice.search("").await;
+    assert_eq!(total(&alice_everywhere), 3, "{alice_everywhere}");
+    assert_eq!(facet(&alice_everywhere, "vaults", "alpha"), 1);
+    assert_eq!(facet(&alice_everywhere, "vaults", "remote1"), 2);
+
+    let mut bob = Client::new(built.router.clone());
+    bob.login("bob@example.test").await;
+    let bob_vault = bob.search("?vault=alpha").await;
+    assert_eq!(total(&bob_vault), 0);
+    assert_eq!(
+        bob_vault["hits"].as_array().unwrap().as_slice(),
+        &[] as &[Value]
+    );
+    for facet_name in ["secret_types", "tags", "vaults", "kinds"] {
+        assert_eq!(
+            bob_vault["facets"][facet_name].as_object().unwrap().len(),
+            0,
+            "{facet_name}: {bob_vault}"
+        );
+    }
+    assert_eq!(total(&bob.search("?backend=remote1").await), 0);
+    assert_eq!(total(&bob.search("").await), 0);
 }

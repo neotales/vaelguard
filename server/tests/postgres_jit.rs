@@ -1,12 +1,17 @@
-//! Live PostgreSQL role provisioning/authentication/revocation; SQLite holds vault data.
+//! Live PostgreSQL role provisioning/authentication/revocation; SQLite holds
+//! vault data. Ported to Mark 2 (`CreateSecretDto` flat addressing,
+//! `POST /api/v1/vg/resolve`, `scope_id`/`remote_server` capabilities, and
+//! canonical policy capabilities) and skipped unless
+//! `VAELGUARD_TEST_POSTGRES_URL` names a disposable loopback PostgreSQL 17.
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 use vaelguard_core::KeyBytes;
-use vaelguard_server::{Settings, app_with};
+use vaelguard_server::{Settings, app_with_handles};
 use vaelguard_store::postgres::{OpenOptions, connect_postgres_url};
 
 const PASSWORD: &str = "DisposableJitPassword123!";
@@ -94,8 +99,10 @@ impl Session {
 }
 
 fn rule(caps: &[&str]) -> Value {
+    // Mark 2 PolicyRule is deny_unknown_fields with every field required.
     json!({"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],
-        "kinds":["*"],"capabilities":caps})
+        "kinds":["*"],"capabilities":caps,"secret_ids":[],"secret_types":[],
+        "all_tags":[],"field_keys":[],"field_ids":[]})
 }
 
 #[tokio::test]
@@ -152,7 +159,7 @@ async fn postgres_jit_live_lifecycle() {
     let dir = canonical_tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = app_with(
+    let built = app_with_handles(
         Settings::new(dir.path().join("vault.sqlite"))
             .with_key([43; 32])
             .with_admin("admin@jit.test", PASSWORD)
@@ -162,16 +169,74 @@ async fn postgres_jit_live_lifecycle() {
     )
     .await
     .unwrap();
+    let scope_id = built.vault_state.scope_id;
+    let app = built.router.clone();
     let _server = Server(tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     }));
     let admin = Session::login(&url, "admin@jit.test").await;
+    // Mark 2 vault smoke (SQLite-held vault data; live PostgreSQL below is
+    // the JIT-provisioned target database): capabilities pin the
+    // remote-server scope, CreateSecretDto writes by flat key, and
+    // POST /api/v1/vg/resolve canonicalizes #password to the value.
+    let caps = admin
+        .request(Method::GET, "/api/v1/capabilities", Value::Null, 200)
+        .await;
+    assert_eq!(caps["store_format"], "remote_server", "{caps}");
+    assert_eq!(caps["scope_id"], scope_id.to_string(), "{caps}");
+    assert_eq!(caps["multi_tenant"], false, "{caps}");
+    let smoke_vault = admin
+        .request(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"jitvault","name":"Jit Vault"}),
+            201,
+        )
+        .await;
+    let smoke_vault_id = smoke_vault["id"].as_str().unwrap();
+    assert_eq!(
+        smoke_vault["scope_id"],
+        scope_id.to_string(),
+        "{smoke_vault}"
+    );
+    admin
+        .request(
+            Method::POST,
+            &format!("/api/v1/vaults/{smoke_vault_id}/secrets"),
+            json!({
+                "key":"db/main","create_missing_groups":true,
+                "secret_type":"login","username":"jituser",
+                "value":STANDARD.encode(b"jit-pg-pass"),
+                "tags":[{"key":"env","value":"prod"}]
+            }),
+            201,
+        )
+        .await;
+    let smoke_resolved = admin
+        .request(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://jitvault/db/main#password"}),
+            200,
+        )
+        .await;
+    assert_eq!(
+        smoke_resolved["canonical_target"], "value",
+        "{smoke_resolved}"
+    );
+    assert_eq!(
+        STANDARD
+            .decode(smoke_resolved["value_bytes"].as_str().unwrap())
+            .unwrap(),
+        b"jit-pg-pass",
+        "{smoke_resolved}"
+    );
     admin
         .request(
             Method::POST,
             "/api/v1/policies",
             json!({"name":"administrators","bind_caller":true,
-            "document":{"version":1,"rules":[rule(&["admin","read","jit_revoke"])]}}),
+            "document":{"version":1,"rules":[rule(&["admin","read_metadata","reveal_field","write","manage_access_tags","jit_request","jit_approve","jit_revoke","issue_cert","sign","revoke_cert"])]}}),
             201,
         )
         .await;
@@ -179,8 +244,11 @@ async fn postgres_jit_live_lifecycle() {
     for (name, caps) in [
         // Approval capability makes the self-approval check meaningful: a
         // generic missing-capability denial must not be enough to pass.
-        ("requester", vec!["jit_request", "jit_approve", "read"]),
-        ("approver", vec!["jit_approve", "read"]),
+        (
+            "requester",
+            vec!["jit_request", "jit_approve", "read_metadata"],
+        ),
+        ("approver", vec!["jit_approve", "read_metadata"]),
     ] {
         let email = format!("{name}@jit.test");
         let user = admin

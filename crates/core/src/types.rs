@@ -744,6 +744,7 @@ impl KeyVisibility {
 
 /// Concrete cryptographic key algorithm and bit-width (`vault_key.key_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeyKind {
     /// 2048-bit RSA key (`rsa-2048`).
     Rsa2048,
