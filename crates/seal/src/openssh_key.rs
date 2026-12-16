@@ -499,7 +499,10 @@ fn validate_expected_public_key(expected_public_key: &str, fips: bool) -> Result
                 return Err(SealError::InvalidInput);
             }
             let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| SealError::InvalidInput)?;
-            VerifyingKey::from_bytes(&key_arr).map_err(|_| SealError::InvalidInput)?;
+            let vk = VerifyingKey::from_bytes(&key_arr).map_err(|_| SealError::InvalidInput)?;
+            if VerifyingKey::from(vk.to_edwards()).to_bytes() != key_arr {
+                return Err(SealError::InvalidInput);
+            }
             if fips {
                 return Err(SealError::FipsDisallowed(
                     "Ed25519 is disallowed in FIPS mode",
@@ -2120,6 +2123,40 @@ mod tests {
 
     #[test]
     fn sign_rejects_malformed_expected_wire_before_kdf() {
+        for non_canonical in [
+            {
+                let mut bytes = [0xffu8; 32];
+                bytes[0] = 0xee;
+                bytes[31] = 0x7f;
+                bytes
+            },
+            {
+                let mut bytes = [0u8; 32];
+                bytes[0] = 0x01;
+                bytes[31] = 0x80;
+                bytes
+            },
+        ] {
+            let vk = VerifyingKey::from_bytes(&non_canonical)
+                .expect("ed25519-dalek accepts non-canonical encoding");
+            assert_ne!(
+                VerifyingKey::from(vk.to_edwards()).to_bytes(),
+                non_canonical
+            );
+            let wire = ssh_wire(&[b"ssh-ed25519", &non_canonical]);
+            assert_eq!(
+                sign_ssh_message(
+                    b"not a pem",
+                    None,
+                    &expected_line_for_wire("ssh-ed25519", &wire),
+                    MESSAGE,
+                    false,
+                )
+                .unwrap_err(),
+                SealError::InvalidInput
+            );
+        }
+
         let truncated = ssh_wire(&[b"ssh-ed25519", &[1, 2, 3]]);
         assert_eq!(
             sign_ssh_message(
