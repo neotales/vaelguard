@@ -54,7 +54,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
     let tools_trigger = Button::new("Tools")
         .icon(&glyphs::CHEVRON_DOWN)
         .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
+        .control_size(ControlSize::Large)
         .on_press(|s: &mut DesktopApp| {
             s.open_dropdown = if s.open_dropdown == OpenDropdown::ToolsMenu {
                 OpenDropdown::None
@@ -210,7 +210,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         Button::new("Lock")
             .icon(&glyphs::LOCK)
             .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Large)
             .shortcut("ctrl+l")
             .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.lock_all(tx))
             .build(k)
@@ -219,7 +219,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         Button::new("Unlock")
             .icon(&glyphs::LOCK)
             .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
+            .control_size(ControlSize::Large)
             .on_press(|s: &mut DesktopApp| {
                 let target = match s.backend.mode() {
                     BackendMode::Local => RightPaneView::LocalUnlock,

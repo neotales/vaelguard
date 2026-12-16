@@ -10,6 +10,7 @@ import {
 	createKey,
 	createMemberShare,
 	createSecret,
+	decodeBase64Text,
 	deleteSecret,
 	encodeWireSecretBytes,
 	encodeWireSecretText,
@@ -26,6 +27,7 @@ import {
 	VAULT_CAPABILITIES,
 	wipeRevealedSecret,
 	wrapCreatedMemberShare,
+	wrapRevealedMemberShare,
 	wrapRevealedSecret,
 	wrapRevealedSecretField,
 	type CapabilitiesDto,
@@ -463,4 +465,39 @@ void test('client: cert and key payloads base64-encode leaf, chain and public_bl
 	});
 	assert.equal(calls[3].init.method, 'PATCH');
 	assert.equal(bodyJson(calls[3].init).public_blob, encodeUtf8ToBase64(publicBlob));
+});
+
+void test('decodeBase64Text and revealed member share decode base64 leaf and public_blob', () => {
+	const leafPem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+	const publicBlob = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 comment';
+	assert.equal(decodeBase64Text(encodeUtf8ToBase64(leafPem)), leafPem);
+	assert.equal(decodeBase64Text(encodeUtf8ToBase64(publicBlob)), publicBlob);
+	assert.equal(decodeBase64Text('not base64!!'), 'not base64!!');
+	assert.equal(decodeBase64Text(''), '');
+
+	const revealed = wrapRevealedMemberShare({
+		share_id: 'share-1',
+		vault_id: 'vault-1',
+		domain: 'cert',
+		item_id: 'c1',
+		pinned_row_version: 2,
+		projection: ['leaf'],
+		fields: [],
+		leaf: encodeUtf8ToBase64(leafPem),
+		public_blob: encodeUtf8ToBase64(publicBlob)
+	});
+	assert.equal(revealed.leaf, leafPem);
+	assert.equal(revealed.public_blob, publicBlob);
+
+	const bare = wrapRevealedMemberShare({
+		share_id: 'share-2',
+		vault_id: 'vault-1',
+		domain: 'key',
+		item_id: 'k1',
+		pinned_row_version: 1,
+		projection: ['public_blob'],
+		fields: []
+	});
+	assert.equal(bare.leaf, undefined);
+	assert.equal(bare.public_blob, undefined);
 });

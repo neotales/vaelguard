@@ -573,27 +573,23 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
         .as_secret_type()
         .unwrap_or("login")
         .to_owned();
-    let mut count = row()
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .child(health)
-        .child(sorting)
-        .child(
-            text(format!(
-                "{} of {}",
-                s.backend.secrets().len(),
-                s.backend.all_vault_secrets().len()
-            ))
-            .key("match-count")
-            .role("status")
-            .font(k.ty.small.mono())
-            .color(c.text_muted)
-            .truncate()
-            .grow(1.0),
-        );
+    // Dedicated second row for the match count (and Clear) beneath
+    // health + sorting, so neither squeezes inside the pane's inner width.
+    let mut meta = row().w_full().gap(4.0).center_y().child(
+        text(format!(
+            "{} of {}",
+            s.backend.secrets().len(),
+            s.backend.all_vault_secrets().len()
+        ))
+        .key("match-count")
+        .role("status")
+        .font(k.ty.small.mono())
+        .color(c.text_muted)
+        .truncate()
+        .grow(1.0),
+    );
     if s.backend.has_entry_filters() {
-        count = count.child(
+        meta = meta.child(
             rune_kit::Button::new("Clear")
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut DesktopApp| {
@@ -607,6 +603,18 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
                 .key("clear-filters"),
         );
     }
+    let count = col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(health)
+                .child(sorting),
+        )
+        .child(meta);
     let header = col()
         .w_full()
         .padding(12.0)

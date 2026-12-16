@@ -36,10 +36,15 @@ impl Button {
         self
     }
     pub(crate) fn control_size(mut self, size: ControlSize) -> Self {
-        // Honor the requested size (Mini/Small dense actions stay compact)
-        // instead of silently promoting every button to Large.
-        self.size = size;
-        self.inner = self.inner.control_size(size);
+        // WCAG 2.2 SC 2.5.8 floor: Mini and Small dense actions keep a
+        // 24pt (Regular) hit target instead of dropping to 16/20pt, while
+        // Regular (24), Large (28), and ExtraLarge (36) stay distinct.
+        let effective = match size {
+            ControlSize::Mini | ControlSize::Small => ControlSize::Regular,
+            other => other,
+        };
+        self.size = effective;
+        self.inner = self.inner.control_size(effective);
         self
     }
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
@@ -74,12 +79,10 @@ impl Button {
         let mut skin = k.clone();
         skin.elevation.button_neutral.clear();
         skin.elevation.button_contrast.clear();
-        // Size metrics follow rune-kit's control sizes so Mini/Small stay
-        // compact instead of being promoted to Large.
+        // Size metrics follow rune-kit's control sizes, floored at Regular
+        // (24pt) so no button drops below the WCAG 2.2 SC 2.5.8 minimum.
         let (height, pad_x) = match self.size {
-            ControlSize::Mini => (16.0, 8.0),
-            ControlSize::Small => (20.0, 10.0),
-            ControlSize::Regular => (24.0, 12.0),
+            ControlSize::Mini | ControlSize::Small | ControlSize::Regular => (24.0, 12.0),
             ControlSize::Large => (28.0, 14.0),
             ControlSize::ExtraLarge => (36.0, 18.0),
             _ => (28.0, 14.0),

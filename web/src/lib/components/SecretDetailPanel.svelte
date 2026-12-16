@@ -475,8 +475,7 @@
 
 	function sanitizeDownloadFilename(raw: string | null | undefined, fallback: string): string {
 		const cleanPart = (value: string): string =>
-			value.split(/[\\/]/).pop() ??
-			''
+			(value.split(/[\\/]/).pop() ?? '')
 				// eslint-disable-next-line no-control-regex
 				.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '')
 				.trim()

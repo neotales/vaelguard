@@ -499,7 +499,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
         side = side.child(
             Button::new("New Entry")
                 .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .disabled(s.backend.selected_vault_id().is_none())
                 .on_press(move |s: &mut DesktopApp| s.open_create_editor(&new_type))
                 .build(k)
@@ -512,7 +512,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
             Button::new("Local Unlock & Slots")
                 .icon(&glyphs::LOCK)
                 .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+                .control_size(ControlSize::Large)
                 .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::LocalUnlock))
                 .build(k)
                 .key("local-slots-btn"),

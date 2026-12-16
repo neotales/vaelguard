@@ -21,6 +21,7 @@
 	import {
 		createCert,
 		createKey,
+		decodeBase64Text,
 		deleteCert,
 		deleteKey,
 		describeVaultError,
@@ -374,16 +375,7 @@
 		wipeBuffersLocal();
 		editingId = selectedKey.id;
 		formOpen = true;
-		let editablePublicBlob = selectedKey.public_blob ?? '';
-		if (editablePublicBlob !== '') {
-			try {
-				const decoded = SecretBuffer.fromBase64(editablePublicBlob);
-				editablePublicBlob = decoded.toUtf8();
-				decoded.wipe();
-			} catch {
-				// Keep the stored representation when it is not base64 text.
-			}
-		}
+		const editablePublicBlob = decodeBase64Text(selectedKey.public_blob ?? '');
 		keyForm = {
 			name: selectedKey.name,
 			description: selectedKey.description ?? '',
@@ -419,7 +411,7 @@
 				.split('\n')
 				.map((line) => line.trim())
 				.filter((line) => line !== '');
-			const chainForUpdate = certForm.chainText.trim() === '' && !clearChain ? undefined : chain;
+			const chainForUpdate = clearChain ? [] : certForm.chainText.trim() === '' ? undefined : chain;
 			if (editingId && selectedCert) {
 				const detail = await updateCert(vaultId, editingId, {
 					expected_row_version: selectedCert.row_version,
@@ -1204,13 +1196,16 @@
 						{#if selectedKey.public_blob}
 							<div class="sm:col-span-2">
 								<dt class="text-muted-foreground">Public key</dt>
-								<dd class="font-mono break-all whitespace-pre-wrap">{selectedKey.public_blob}</dd>
+								<dd class="font-mono break-all whitespace-pre-wrap">
+									{decodeBase64Text(selectedKey.public_blob)}
+								</dd>
 								<Button
 									type="button"
 									size="xs"
 									variant="outline"
 									class="mt-1"
-									onclick={() => void copyValue('public key', selectedKey!.public_blob!)}
+									onclick={() =>
+										void copyValue('public key', decodeBase64Text(selectedKey!.public_blob!))}
 								>
 									Copy public key
 								</Button>

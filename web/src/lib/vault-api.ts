@@ -1096,6 +1096,20 @@ export type RevealedMemberShare = Omit<MemberShareRedeemResponseDto, 'value' | '
 	fields: RevealedSecretFieldDto[];
 };
 
+/** Decode a base64 wire text field (PEM/OpenSSH) to readable UTF-8, falling back to `raw` on failure. */
+export function decodeBase64Text(raw: string): string {
+	try {
+		const buffer = SecretBuffer.fromBase64(raw);
+		try {
+			return buffer.toUtf8();
+		} finally {
+			buffer.wipe();
+		}
+	} catch {
+		return raw;
+	}
+}
+
 export function wrapRevealedMemberShare(dto: MemberShareRedeemResponseDto): RevealedMemberShare {
 	const value = dto.value === undefined ? null : SecretBuffer.fromBase64(dto.value);
 	if (dto.value !== undefined) dto.value = '';
@@ -1107,7 +1121,13 @@ export function wrapRevealedMemberShare(dto: MemberShareRedeemResponseDto): Reve
 		field.value = undefined;
 		return revealed;
 	});
-	return { ...dto, value, fields };
+	return {
+		...dto,
+		value,
+		fields,
+		leaf: dto.leaf === undefined ? undefined : decodeBase64Text(dto.leaf),
+		public_blob: dto.public_blob === undefined ? undefined : decodeBase64Text(dto.public_blob)
+	};
 }
 
 export function wipeRevealedMemberShare(revealed: RevealedMemberShare): void {

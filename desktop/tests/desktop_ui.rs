@@ -1207,15 +1207,14 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(find_a11y_node(&tree, "search-clear").is_none());
     assert!(find_a11y_node(&tree, "clear-filters").is_none());
     assert!(rt.presented("kind-api_key").unwrap().0[3] >= 24.0);
-    // Default-size buttons keep the 28pt target; header buttons explicitly
-    // request ControlSize::Small, whose 20pt height is now honored instead
-    // of being silently promoted to Large.
+    // Default-size and header buttons keep the 28pt target: header buttons
+    // explicitly request ControlSize::Large.
     assert!(
         rt.presented("new-entry-btn").unwrap().0[3] >= 28.0,
         "new-entry-btn hit target"
     );
     for key in ["tools-menu-btn", "lock-toggle-btn"] {
-        assert!(rt.presented(key).unwrap().0[3] >= 20.0, "{key} hit target");
+        assert!(rt.presented(key).unwrap().0[3] >= 28.0, "{key} hit target");
     }
     for key in ["group-all", "group-root"] {
         assert!(rt.presented(key).unwrap().0[3] >= 32.0, "{key} row target");
