@@ -716,6 +716,7 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
              WHERE m.tenant_id = ?1 AND r.tenant_id = ?2 AND m.status = 'active' \
              AND r.name IN ('owner', 'admin') ORDER BY m.user_id ASC",
             QueryOptions::new()
+                .indexed([])
                 .bind(
                     Parameter::new(
                         DbType::Bytes,
