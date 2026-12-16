@@ -1,7 +1,7 @@
 //! Single-process split-socket local daemon (`daemon.sock` + `agent.sock`), `daemon.lock`,
 //! `daemon.token`, multi-`.vgdb` session keeper, idle auto-lock reaper, and timed clipboard manager.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,11 +22,10 @@ use vaelguard_client::{
     MIN_IDLE_LOCK_SECS, SystemClipboard, TimedClipboard, ensure_secure_dir_0700,
     list_unlock_slot_hints_with_options, validate_config_path,
 };
-use vaelguard_core::api::VaultDto;
-use vaelguard_core::{
-    ActorKind, AuditOutcome, Id, KeyBytes, PayloadCodec, Timestamp, VaultAuditInput, VaultStore,
-    floor_micros, format_rfc3339_micros,
+use vaelguard_core::api::{
+    AttachmentMetaDto, SecretDetailDto, SecretFieldDto, SecretSummaryDto, SecretTagDto, VaultDto,
 };
+use vaelguard_core::{FieldStorage, Id, KeyBytes, Vault, VaultSecret, format_rfc3339_micros};
 use vaelguard_seal::LocalFactorInput;
 use zeroize::Zeroizing;
 
@@ -866,43 +865,20 @@ async fn dispatch_request(
         DaemonRequest::ListVaults { db_path } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
-            let vaults = {
+            let vault = {
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                entry.client.list_vaults().await?
+                // Singleton `.vgdb`: exactly one vault per unlocked DB.
+                entry.client.vault().await?
             };
             touch_active_entry(&mut map, &key_path, state);
-            let mut dtos = Vec::with_capacity(vaults.len());
-            for v in vaults {
-                dtos.push(VaultDto {
-                    id: v.id,
-                    tenant_id: v.tenant_id,
-                    vault_kind: v.vault_kind,
-                    owner_kind: v.owner_kind,
-                    owner_id: v.owner_id,
-                    slug: v.slug.as_str().to_owned(),
-                    name: v.name,
-                    description: v.description,
-                    encryption_mode: v.encryption_mode,
-                    current_dek_id: v.current_dek_id,
-                    current_dek_epoch: v.current_dek_epoch,
-                    outer_dek_id: v.outer_dek_id,
-                    outer_dek_epoch: v.outer_dek_epoch,
-                    rekey_required: v.rekey_required,
-                    sync_seq: v.sync_seq,
-                    min_sync_seq: v.min_sync_seq,
-                    created_at: format_rfc3339_micros(v.created_at)?,
-                    updated_at: format_rfc3339_micros(v.updated_at)?,
-                    row_version: v.row_version,
-                });
-            }
-            Ok((DaemonResponse::Vaults(dtos), false))
+            Ok((DaemonResponse::Vaults(vec![vault_dto(&vault)?]), false))
         }
         DaemonRequest::ListSecrets {
             db_path,
             vault_slug,
-            kind,
+            secret_type,
             include_deleted,
             query,
         } => {
@@ -912,11 +888,31 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                entry
-                    .client
-                    .list_secrets(vault.id, kind, include_deleted, query.as_deref())
-                    .await?
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                let all = entry.client.list_secrets(include_deleted).await?;
+                let prefixes = group_prefix_map(&entry.client).await?;
+                let mut out = Vec::new();
+                for secret in all {
+                    if let Some(want_type) = &secret_type
+                        && secret.secret_type != *want_type
+                    {
+                        continue;
+                    }
+                    if let Some(q) = query.as_deref()
+                        && !q.is_empty()
+                    {
+                        let key_str = key_string_for(&secret, &prefixes);
+                        let hit = key_str.contains(q)
+                            || secret.leaf_key.as_str().contains(q)
+                            || secret.username.as_deref().is_some_and(|u| u.contains(q))
+                            || secret.url.as_deref().is_some_and(|u| u.contains(q));
+                        if !hit {
+                            continue;
+                        }
+                    }
+                    out.push(secret_summary_dto(&entry.client, &secret, &prefixes).await?);
+                }
+                out
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::SecretsList(secrets), false))
@@ -932,8 +928,9 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                entry.client.get_secret(vault.id, secret_id).await?
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                let secret = entry.client.get_secret(secret_id).await?;
+                secret_detail_dto(&entry.client, &secret).await?
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::SecretDetail(detail), false))
@@ -946,48 +943,28 @@ async fn dispatch_request(
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
-            let (secret_kind, encoded) = {
+            let revealed = {
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                let item = entry
-                    .client
-                    .store()
-                    .get_secret(entry.client.tenant_id(), vault.id, secret_id)
-                    .await?;
-                let payload = entry
-                    .client
-                    .reveal_secret_payload(vault.id, secret_id, version_num)
-                    .await?;
-                let encoded = PayloadCodec::encode(&payload)?;
-                (item.secret_kind, encoded)
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                match version_num {
+                    Some(version) => {
+                        entry
+                            .client
+                            .reveal_secret_version(secret_id, version)
+                            .await?
+                    }
+                    None => entry.client.reveal_secret(secret_id).await?,
+                }
             };
             touch_active_entry(&mut map, &key_path, state);
-            Ok((
-                DaemonResponse::RevealedPayload {
-                    secret_kind,
-                    payload_bytes: encoded,
-                },
-                false,
-            ))
+            Ok((DaemonResponse::RevealedSecret(revealed), false))
         }
         DaemonRequest::PutSecret {
             db_path,
             vault_slug,
-            secret_id,
-            folder_id,
-            path,
-            title,
-            tags,
-            summary,
-            icon_id,
-            disabled,
-            expires_at,
-            payload_bytes,
-            expected_row_version,
-            key_meta,
-            cert_meta,
+            write,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
@@ -995,63 +972,25 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                let payload = PayloadCodec::decode(payload_bytes.expose())?;
-                if let Some(id) = secret_id {
-                    let exp_ver = expected_row_version.ok_or(DaemonError::InvalidInput(
-                        "expected_row_version required for update",
-                    ))?;
-                    let updated = entry
-                        .client
-                        .update_secret_payload(
-                            vault.id,
-                            id,
-                            folder_id,
-                            &path,
-                            title.as_deref(),
-                            tags,
-                            summary.as_deref(),
-                            payload,
-                            key_meta.as_ref(),
-                            cert_meta.as_ref(),
-                            exp_ver,
-                        )
-                        .await?;
-                    let mut cur_ver = updated.row_version;
-                    if updated.icon_id.as_deref() != icon_id.as_deref() {
-                        let _ = entry
-                            .client
-                            .set_secret_icon(vault.id, id, icon_id.as_deref(), cur_ver)
-                            .await?;
-                        cur_ver = cur_ver.saturating_add(1);
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                let written = match write {
+                    crate::protocol::SecretWriteInput::Create(dto) => {
+                        entry.client.create_secret(dto).await?
                     }
-                    if updated.disabled != disabled || updated.expires_at != expires_at {
-                        let _ = entry
-                            .client
-                            .set_secret_status(vault.id, id, disabled, expires_at, cur_ver)
-                            .await?;
+                    crate::protocol::SecretWriteInput::Update { secret_id, dto } => {
+                        entry.client.update_secret(secret_id, dto).await?
                     }
-                    entry.client.get_secret(vault.id, updated.id).await?.secret
-                } else {
-                    let created = entry
-                        .client
-                        .create_secret_payload(
-                            vault.id,
-                            folder_id,
-                            &path,
-                            title.as_deref(),
-                            tags,
-                            summary.as_deref(),
-                            icon_id.as_deref(),
-                            disabled,
-                            expires_at,
-                            payload,
-                            key_meta.as_ref(),
-                            cert_meta.as_ref(),
-                        )
-                        .await?;
-                    entry.client.get_secret(vault.id, created.id).await?.secret
-                }
+                };
+                // Re-fetch: a create-by-key may have materialized missing
+                // ancestor groups in the store transaction, so the returned
+                // header's group assignment can be stale.
+                let secret = entry.client.get_secret(written.id).await?;
+                secret_summary_dto(
+                    &entry.client,
+                    &secret,
+                    &group_prefix_map(&entry.client).await?,
+                )
+                .await?
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::PutSecretResult(summary_dto), false))
@@ -1069,16 +1008,16 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
                 if purge {
                     let _ = entry
                         .client
-                        .purge_secret(vault.id, secret_id, expected_row_version)
+                        .purge_secret(secret_id, expected_row_version)
                         .await?;
                 } else {
                     let _ = entry
                         .client
-                        .trash_secret(vault.id, secret_id, expected_row_version)
+                        .trash_secret(secret_id, expected_row_version)
                         .await?;
                 }
             }
@@ -1098,11 +1037,11 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
                 if is_hotp {
                     let code = entry
                         .client
-                        .compute_and_advance_secret_hotp(vault.id, secret_id)
+                        .compute_and_advance_secret_hotp(secret_id)
                         .await?;
                     DaemonResponse::Otp {
                         code,
@@ -1112,7 +1051,7 @@ async fn dispatch_request(
                 } else {
                     let totp = entry
                         .client
-                        .compute_secret_totp(vault.id, secret_id, unix_secs)
+                        .compute_secret_totp(secret_id, unix_secs)
                         .await?;
                     DaemonResponse::Otp {
                         code: totp.code,
@@ -1149,11 +1088,8 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                let pols = entry
-                    .client
-                    .list_agent_policies(vault.id, include_revoked)
-                    .await?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                let pols = entry.client.list_agent_policies(include_revoked).await?;
                 pols.iter()
                     .map(AgentPolicyDto::from_policy)
                     .collect::<Result<Vec<_>, _>>()?
@@ -1172,8 +1108,12 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                let domain = policy_from_upsert_input(entry.client.tenant_id(), vault.id, policy)?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
+                let domain = policy_from_upsert_input(
+                    entry.client.scope_id(),
+                    entry.client.vault_id(),
+                    policy,
+                )?;
                 let _ = entry.client.upsert_agent_policy(&domain).await?;
             }
             touch_active_entry(&mut map, &key_path, state);
@@ -1191,10 +1131,10 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
                 let _ = entry
                     .client
-                    .revoke_agent_policy(vault.id, policy_id, expected_row_version)
+                    .revoke_agent_policy(policy_id, expected_row_version)
                     .await?;
             }
             touch_active_entry(&mut map, &key_path, state);
@@ -1214,10 +1154,10 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                require_singleton_slug(&entry.client, &vault_slug).await?;
                 entry
                     .client
-                    .issue_agent_token(vault.id, &label, &policy_ids, expires_at, max_uses)
+                    .issue_agent_token(&label, &policy_ids, expires_at, max_uses)
                     .await?
             };
             touch_active_entry(&mut map, &key_path, state);
@@ -1316,6 +1256,141 @@ async fn dispatch_request(
     }
 }
 
+/// Require `vault_slug` to name the singleton vault of an unlocked `.vgdb`.
+async fn require_singleton_slug(
+    client: &LocalVaultClient,
+    vault_slug: &str,
+) -> Result<(), DaemonError> {
+    let vault = client.vault().await?;
+    if vault.slug.as_str() != vault_slug {
+        return Err(DaemonError::NotFound("vault not found"));
+    }
+    Ok(())
+}
+
+fn vault_dto(v: &Vault) -> Result<VaultDto, DaemonError> {
+    Ok(VaultDto {
+        id: v.id,
+        scope_id: v.scope_id,
+        slug: v.slug.as_str().to_owned(),
+        name: v.name.clone(),
+        description: v.description.clone(),
+        vault_kind: v.vault_kind,
+        encryption_mode: v.encryption_mode,
+        current_inner_key_id: v.current_inner_key_id,
+        current_outer_key_id: v.current_outer_key_id,
+        rekey_required: v.rekey_required,
+        sync_seq: v.sync_seq,
+        created_at: format_rfc3339_micros(v.created_at)?,
+        updated_at: format_rfc3339_micros(v.updated_at)?,
+        deleted_at: match v.deleted_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        row_version: v.row_version,
+    })
+}
+
+fn key_string_for(secret: &VaultSecret, prefixes: &HashMap<Id, String>) -> String {
+    match secret.group_id.and_then(|g| prefixes.get(&g)) {
+        Some(prefix) => format!("{prefix}/{}", secret.leaf_key.as_str()),
+        None => secret.leaf_key.as_str().to_owned(),
+    }
+}
+
+async fn group_prefix_map(client: &LocalVaultClient) -> Result<HashMap<Id, String>, DaemonError> {
+    let groups = client.list_groups().await?;
+    Ok(groups
+        .into_iter()
+        .map(|g| (g.id, g.full_prefix.as_str().to_owned()))
+        .collect())
+}
+
+/// Build a [`SecretSummaryDto`] for `secret` using an already-loaded prefix map.
+pub(crate) async fn secret_summary_dto(
+    client: &LocalVaultClient,
+    secret: &VaultSecret,
+    prefixes: &HashMap<Id, String>,
+) -> Result<SecretSummaryDto, DaemonError> {
+    let tags = client.list_secret_tags(secret.id).await?;
+    Ok(SecretSummaryDto {
+        id: secret.id,
+        vault_id: secret.vault_id,
+        group_id: secret.group_id,
+        leaf_key: secret.leaf_key.as_str().to_owned(),
+        key: key_string_for(secret, prefixes),
+        secret_type: secret.secret_type.clone(),
+        template_revision: secret.template_revision,
+        url: secret.url.clone(),
+        url_origin: secret.url_origin.as_ref().map(|o| o.as_str().to_owned()),
+        username: secret.username.clone(),
+        icon_id: secret.icon_id.clone(),
+        sort_order: secret.sort_order,
+        tags: tags
+            .into_iter()
+            .map(|t| SecretTagDto {
+                key: t.tag_key,
+                value: t.tag_value,
+            })
+            .collect(),
+        disabled: secret.disabled,
+        expires_at: match secret.expires_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        deleted_at: match secret.deleted_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        created_at: format_rfc3339_micros(secret.created_at)?,
+        updated_at: format_rfc3339_micros(secret.updated_at)?,
+        row_version: secret.row_version,
+    })
+}
+
+/// Build a metadata-only [`SecretDetailDto`] (field descriptors carry no values).
+pub(crate) async fn secret_detail_dto(
+    client: &LocalVaultClient,
+    secret: &VaultSecret,
+) -> Result<SecretDetailDto, DaemonError> {
+    let prefixes = group_prefix_map(client).await?;
+    let summary = secret_summary_dto(client, secret, &prefixes).await?;
+    let fields = client.list_secret_fields(secret.id).await?;
+    let attachments = client.list_secret_attachments(secret.id).await?;
+    Ok(SecretDetailDto {
+        secret: summary,
+        fields: fields
+            .into_iter()
+            .map(|field| SecretFieldDto {
+                field_id: Some(field.field_id),
+                name: field.field_key.as_str().to_owned(),
+                label: field.label.clone(),
+                type_hint: field.type_hint,
+                encrypted: field.storage == FieldStorage::Sealed,
+                sort_order: field.sort_order,
+                value: None,
+                sealed_value: None,
+                seal_id: field.seal_id,
+                key_id: field.key_id,
+                outer_key_id: field.outer_key_id,
+            })
+            .collect(),
+        attachments: attachments
+            .into_iter()
+            .map(|meta| AttachmentMetaDto {
+                secret_id: meta.secret_id,
+                attachment_id: meta.attachment_id,
+                name: meta.name.as_str().to_owned(),
+                filename: meta.filename.clone(),
+                media_type: meta.media_type.clone(),
+                sort_order: meta.sort_order,
+                byte_len: meta.byte_len,
+                seal_id: meta.seal_id,
+            })
+            .collect(),
+    })
+}
+
 async fn get_active_client_checked<'a>(
     state: &'a Arc<DaemonState>,
     key_path: &Path,
@@ -1334,8 +1409,7 @@ async fn get_active_client_checked<'a>(
         drop(map);
         if let Some(mut entry) = removed {
             if expired_by_idle {
-                let ts = floor_micros(Timestamp::now_utc()).ok();
-                audit_and_lock_expired_entry(entry, ts).await;
+                audit_and_lock_expired_entry(entry).await;
                 let _ = state.clipboard.clear_now().await;
             } else {
                 entry.client.lock();
@@ -1357,30 +1431,12 @@ fn touch_active_entry(
     }
 }
 
-async fn audit_and_lock_expired_entry(mut entry: UnlockedDbEntry, ts: Option<Timestamp>) {
-    if let Some(now_ts) = ts {
-        let tenant_id = entry.client.tenant_id();
-        let _ = entry
-            .client
-            .store()
-            .append_audit(VaultAuditInput {
-                id: Id::now_v7(),
-                tenant_id: Some(tenant_id),
-                vault_id: None,
-                actor_kind: ActorKind::System,
-                actor_id: None,
-                token_id: None,
-                action: "local.idle_lock".to_owned(),
-                subject_kind: Some("local_unlock_slot".to_owned()),
-                subject_id: Some(entry.client.active_slot_id()),
-                outcome: AuditOutcome::Ok,
-                ip: None,
-                user_agent: None,
-                detail_code: None,
-                created_at: now_ts,
-            })
-            .await;
-    }
+async fn audit_and_lock_expired_entry(mut entry: UnlockedDbEntry) {
+    let subject_id = entry.client.active_slot_id();
+    let _ = entry
+        .client
+        .record_system_audit("local.idle_lock", Some("local_unlock_slot"), subject_id)
+        .await;
     entry.client.lock();
 }
 
@@ -1446,9 +1502,8 @@ async fn expire_idle_dbs(state: &Arc<DaemonState>) {
     };
     if !expired.is_empty() {
         let _ = state.clipboard.clear_now().await;
-        let ts = floor_micros(Timestamp::now_utc()).ok();
         for entry in expired {
-            audit_and_lock_expired_entry(entry, ts).await;
+            audit_and_lock_expired_entry(entry).await;
         }
         state.sync_clipboard_digest_mode().await;
     }

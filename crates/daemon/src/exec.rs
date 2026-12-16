@@ -20,16 +20,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use vaelguard_client::{LocalVaultClient, extract_vg_field_from_payload};
+use vaelguard_client::LocalVaultClient;
 use vaelguard_core::api::SecretDetailDto;
 use vaelguard_core::{
-    AgentCapability, AgentPolicyMatcher, Id, KeyBodyFormat, KeyVisibility, Payload, SecretBytes,
-    SecretText, Timestamp, VaultSecretKind, VaultStore, VgUri, floor_micros,
+    AgentCapability, AgentPolicyMatcher, CanonicalSelector, Id, SecretBytes, SecretText, Timestamp,
+    VaultSecret, VgAuthority, VgUri, floor_micros, resolve_selector,
 };
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
 use crate::protocol::{AgentEnvBinding, AgentExecOutput, MAX_EXEC_COMBINED_OUTPUT_BYTES};
+use crate::server::secret_detail_dto;
 
 /// Maximum `AgentExec` child execution timeout in seconds (`300s`).
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -282,21 +283,20 @@ pub async fn prepare_agent_exec(
     let mut parsed_uris = Vec::with_capacity(bindings.len());
     for b in bindings {
         let uri = VgUri::parse(&b.vg_uri)?;
-        if uri.vault_slug.as_str() != vault_slug {
-            return Err(DaemonError::Forbidden(
-                "cross-vault URI rejected for agent token",
-            ));
-        }
+        require_uri_vault(&uri, vault_slug)?;
         parsed_uris.push((b.env_var.clone(), uri));
     }
 
     // 2. Authenticate vgc_* token hash & active status BEFORE touching disk paths (canonicalize / metadata).
     let vault = client
-        .get_vault_by_slug(vault_slug)
+        .vault()
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    if vault.slug.as_str() != vault_slug {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
     client
-        .verify_agent_token_precheck(vault.id, token)
+        .verify_agent_token_precheck(token)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
@@ -322,68 +322,54 @@ pub async fn prepare_agent_exec(
         }
     }
 
-    // 4. Resolve items, check active/unexpired state, and resolve policy field names (protecting Key private_key).
+    // 4. Resolve items by canonical `SecretKey`, check active/unexpired state,
+    // and resolve the canonical selector for policy evaluation. The store
+    // transaction then matches `group_id`/`include_subgroups`, `secret_id`,
+    // `path_pattern`, tag key/value, `allowed_fields`, `can_use`, and
+    // `allowed_commands` against this exact target. An `ssh` secret's primary
+    // value is evaluated as `private_key` (excluded from `"*"`), preserving
+    // the pre-Mark-2 wildcard guard for private key material.
     let now = floor_micros(Timestamp::now_utc())?;
-    let mut parsed_bindings: Vec<(String, Id, Option<String>, Option<String>)> =
+    let mut parsed_bindings: Vec<(String, VgUri, Id, String)> =
         Vec::with_capacity(parsed_uris.len());
     for (env_var, uri) in parsed_uris {
-        let item = client
-            .store()
-            .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
-            .await
-            .map_err(|_| DaemonError::Forbidden("access denied"))?;
-        if item.disabled || item.expires_at.is_some_and(|exp| exp <= now) {
+        let (item, policy_field) = resolve_agent_target(client, &uri, true).await?;
+        if item.disabled
+            || item.deleted_at.is_some()
+            || item.expires_at.is_some_and(|exp| exp <= now)
+        {
             return Err(DaemonError::Forbidden("access denied"));
         }
-        let policy_field = if item.secret_kind == VaultSecretKind::Key {
-            let km = client
-                .store()
-                .read_key_meta(client.tenant_id(), vault.id, item.id)
-                .await
-                .map_err(|_| DaemonError::Forbidden("access denied"))?;
-            if km.visibility == KeyVisibility::Private && uri.field.as_deref() != Some("public_key")
-            {
-                Some("private_key".to_owned())
-            } else {
-                uri.field.clone()
-            }
-        } else {
-            uri.field.clone()
-        };
-        parsed_bindings.push((env_var, item.id, uri.field, policy_field));
+        parsed_bindings.push((env_var, uri, item.id, policy_field));
     }
 
     // 5. Atomically evaluate policy (`can_use`, `allowed_commands`, `allowed_fields`) and consume 1 token use.
     let checks: Vec<(Id, AgentCapability, Option<&str>, Option<&str>)> = parsed_bindings
         .iter()
-        .map(|(_, item_id, _, policy_field)| {
+        .map(|(_, _, item_id, policy_field)| {
             (
                 *item_id,
                 AgentCapability::UseSecret,
-                policy_field.as_deref(),
+                Some(policy_field.as_str()),
                 Some(canonical_str),
             )
         })
         .collect();
     let _consume = client
-        .verify_and_consume_agent_token_batch(vault.id, token, &checks)
+        .verify_and_consume_agent_token_batch(token, &checks)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
     // 6. Decrypt secret values into zeroizing buffers only AFTER policy check + audit commit.
+    // `resolve_vg_uri` is the exact decrypt path used by
+    // `LocalVaultClient::resolve_vg_uri_for_agent` after its consume; doing the
+    // consume here (with the `private_key` field mapping above) preserves the
+    // wildcard guard that the client's canonical `value` name would bypass
+    // for `ssh` secrets. Attachment selectors were already rejected above.
     let mut secret_envs: Vec<(String, Zeroizing<String>)> =
         Vec::with_capacity(parsed_bindings.len());
-    for (env_var, secret_id, extract_field, policy_field) in &parsed_bindings {
-        let payload = client
-            .reveal_secret_payload_for_agent(vault.id, *secret_id)
-            .await?;
-        if payload_contains_private_key(&payload)
-            && extract_field.as_deref() != Some("public_key")
-            && policy_field.as_deref() != Some("private_key")
-        {
-            return Err(DaemonError::Forbidden("access denied"));
-        }
-        let raw_bytes = extract_vg_field_from_payload(payload, extract_field.as_deref())?;
+    for (env_var, uri, _, _) in &parsed_bindings {
+        let raw_bytes = client.resolve_vg_uri(uri).await?;
         let text = std::str::from_utf8(raw_bytes.expose()).map_err(|_| {
             DaemonError::InvalidInput("secret field is not UTF-8 for env injection")
         })?;
@@ -588,28 +574,73 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
-fn payload_contains_private_key(payload: &Payload) -> bool {
-    let inner = match payload {
-        Payload::Extended { inner, .. } => inner.as_ref(),
-        other => other,
-    };
-    match inner {
-        Payload::Key(k) => {
-            k.visibility == KeyVisibility::Private
-                || matches!(
-                    &k.format,
-                    KeyBodyFormat::SshParsed {
-                        private: Some(_),
-                        ..
-                    }
-                )
-                || matches!(
-                    &k.format,
-                    KeyBodyFormat::Unified(u) if u.private_key.is_some()
-                )
-        }
-        _ => false,
+/// Reject any non-`Vault` authority (including `~<mount>` URIs) and any
+/// slug other than the caller-requested singleton vault slug.
+fn require_uri_vault(uri: &VgUri, vault_slug: &str) -> Result<(), DaemonError> {
+    match uri.authority() {
+        VgAuthority::Vault(slug) if slug.as_str() == vault_slug => Ok(()),
+        _ => Err(DaemonError::Forbidden(
+            "cross-vault URI rejected for agent token",
+        )),
     }
+}
+
+/// Canonical policy field name for a resolved selector.
+///
+/// For non-`ssh` secrets this is the canonical selector string (`value`,
+/// `username`, `url`, `notes`, or the custom field key). For an `ssh`
+/// secret's primary value it is `private_key`, which
+/// [`AgentPolicyMatcher::allows_field`] excludes from `"*"` — preserving the
+/// wildcard guard for private key material. Metadata reads pass
+/// `map_private_key = false` (detail DTOs never carry the value).
+fn policy_field_name(
+    secret: &VaultSecret,
+    canonical: &CanonicalSelector,
+    map_private_key: bool,
+) -> String {
+    if map_private_key && secret.secret_type == "ssh" && *canonical == CanonicalSelector::Value {
+        "private_key".to_owned()
+    } else {
+        canonical.to_string()
+    }
+}
+
+/// Resolve a `vg://` target for an agent token: load the secret by canonical
+/// `SecretKey`, reject trashed targets and attachment selectors, canonicalize
+/// the selector through the pinned template, and map it to a policy field.
+async fn resolve_agent_target(
+    client: &LocalVaultClient,
+    uri: &VgUri,
+    map_private_key: bool,
+) -> Result<(VaultSecret, String), DaemonError> {
+    let item = client
+        .get_secret_by_key(uri.key())
+        .await
+        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    if item.deleted_at.is_some() {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
+    let template = client
+        .get_template(&item.secret_type, item.template_revision)
+        .await
+        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    let fields = client
+        .list_secret_fields(item.id)
+        .await
+        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    let custom_keys: Vec<vaelguard_core::FieldKey> =
+        fields.iter().map(|f| f.field_key.clone()).collect();
+    let canonical = resolve_selector(&template, uri.selector(), &custom_keys)
+        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    if matches!(canonical, CanonicalSelector::Attachment(_)) {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
+    let policy_field = policy_field_name(&item, &canonical, map_private_key);
+    Ok((item, policy_field))
+}
+
+fn agent_target_is_active(item: &VaultSecret, now: vaelguard_core::Timestamp) -> bool {
+    !item.disabled && item.deleted_at.is_none() && item.expires_at.is_none_or(|exp| exp > now)
 }
 
 /// Evaluate `vgc_*` token for `AgentCapability::ReadMeta` and return non-secret item detail.
@@ -623,42 +654,38 @@ pub async fn execute_agent_read_meta(
     vg_uri: &str,
 ) -> Result<SecretDetailDto, DaemonError> {
     let uri = VgUri::parse(vg_uri)?;
-    if uri.vault_slug.as_str() != vault_slug {
-        return Err(DaemonError::Forbidden(
-            "cross-vault URI rejected for agent token",
-        ));
-    }
+    require_uri_vault(&uri, vault_slug)?;
     let vault = client
-        .get_vault_by_slug(vault_slug)
+        .vault()
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    if vault.slug.as_str() != vault_slug {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
     client
-        .verify_agent_token_precheck(vault.id, token)
+        .verify_agent_token_precheck(token)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
-    let item = client
-        .store()
-        .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
-        .await
-        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    // Metadata only: evaluate `allowed_fields` against the canonical selector
+    // without the `private_key` mapping (detail DTOs carry no field values).
+    let (item, policy_field) = resolve_agent_target(client, &uri, false).await?;
     let now = floor_micros(Timestamp::now_utc())?;
-    if item.disabled || item.expires_at.is_some_and(|exp| exp <= now) {
+    if !agent_target_is_active(&item, now) {
         return Err(DaemonError::Forbidden("access denied"));
     }
 
     let _ = client
         .verify_and_consume_agent_token(
-            vault.id,
             item.id,
             token,
             AgentCapability::ReadMeta,
-            uri.field.as_deref(),
+            Some(policy_field.as_str()),
             None,
         )
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
-    Ok(client.get_secret(vault.id, item.id).await?)
+    secret_detail_dto(client, &item).await
 }
 
 /// Evaluate `vgc_*` token for `AgentCapability::ReadSecret` and reveal the requested field bytes.
@@ -674,134 +701,117 @@ pub async fn execute_agent_reveal(
     vg_uri: &str,
 ) -> Result<SecretBytes, DaemonError> {
     let uri = VgUri::parse(vg_uri)?;
-    if uri.vault_slug.as_str() != vault_slug {
-        return Err(DaemonError::Forbidden(
-            "cross-vault URI rejected for agent token",
-        ));
-    }
+    require_uri_vault(&uri, vault_slug)?;
     let vault = client
-        .get_vault_by_slug(vault_slug)
+        .vault()
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    if vault.slug.as_str() != vault_slug {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
     client
-        .verify_agent_token_precheck(vault.id, token)
+        .verify_agent_token_precheck(token)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
-    let item = client
-        .store()
-        .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
-        .await
-        .map_err(|_| DaemonError::Forbidden("access denied"))?;
+    let (item, policy_field) = resolve_agent_target(client, &uri, true).await?;
     let now = floor_micros(Timestamp::now_utc())?;
-    if item.disabled || item.expires_at.is_some_and(|exp| exp <= now) {
+    if !agent_target_is_active(&item, now) {
         return Err(DaemonError::Forbidden("access denied"));
     }
 
-    let policy_field = if item.secret_kind == VaultSecretKind::Key {
-        let km = client
-            .store()
-            .read_key_meta(client.tenant_id(), vault.id, item.id)
-            .await
-            .map_err(|_| DaemonError::Forbidden("access denied"))?;
-        if km.visibility == KeyVisibility::Private && uri.field.as_deref() != Some("public_key") {
-            Some("private_key".to_owned())
-        } else {
-            uri.field.clone()
-        }
-    } else {
-        uri.field.clone()
-    };
-
     let _ = client
         .verify_and_consume_agent_token(
-            vault.id,
             item.id,
             token,
             AgentCapability::ReadSecret,
-            policy_field.as_deref(),
+            Some(policy_field.as_str()),
             None,
         )
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
-    let payload = client
-        .reveal_secret_payload_for_agent(vault.id, item.id)
-        .await?;
-    if payload_contains_private_key(&payload)
-        && uri.field.as_deref() != Some("public_key")
-        && policy_field.as_deref() != Some("private_key")
-    {
-        return Err(DaemonError::Forbidden("access denied"));
-    }
-    Ok(extract_vg_field_from_payload(
-        payload,
-        uri.field.as_deref(),
-    )?)
+    // Exact equivalent of `resolve_vg_uri_for_agent`'s post-consume decrypt,
+    // retaining the `private_key` policy-field mapping above.
+    Ok(client.resolve_vg_uri(&uri).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelguard_core::{
-        KeyBody, KeyBytes, KeyKind, KeyUsage, SshKeyAlg, SshPrivateKey, UnifiedKeyMaterial,
-    };
+    use vaelguard_core::{FieldKey, PathSegment};
+
+    fn secret_of_type(secret_type: &str) -> VaultSecret {
+        let now = floor_micros(Timestamp::now_utc()).expect("now");
+        VaultSecret {
+            id: Id::now_v7(),
+            vault_id: Id::now_v7(),
+            group_id: None,
+            group_slot: vaelguard_core::slot_for_optional(None),
+            leaf_key: PathSegment::parse("item").expect("leaf"),
+            secret_type: secret_type.to_owned(),
+            template_revision: 1,
+            url: None,
+            url_origin: None,
+            username: None,
+            sort_order: 0,
+            icon_id: None,
+            row_version: 1,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            expires_at: None,
+            disabled: false,
+            created_by_kind: vaelguard_core::ActorKind::User,
+            created_by_id: None,
+            updated_by_kind: vaelguard_core::ActorKind::User,
+            updated_by_id: None,
+            value_cipher: vec![1],
+            value_seal_id: Id::now_v7(),
+            value_key_id: Id::now_v7(),
+            value_outer_key_id: None,
+            notes_cipher: None,
+            notes_seal_id: None,
+            notes_key_id: None,
+            notes_outer_key_id: None,
+        }
+    }
 
     #[test]
-    fn payload_contains_private_key_checks_decrypted_payload() {
-        let priv_raw = Payload::Key(KeyBody {
-            key_usage: KeyUsage::Signing,
-            visibility: KeyVisibility::Private,
-            algorithm: "ed25519".to_owned(),
-            format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"secret")),
-        });
-        assert!(payload_contains_private_key(&priv_raw));
+    fn policy_field_name_maps_ssh_value_to_private_key() {
+        let ssh = secret_of_type("ssh");
+        assert_eq!(
+            policy_field_name(&ssh, &CanonicalSelector::Value, true),
+            "private_key"
+        );
+        // Metadata reads keep the canonical name (no value is disclosed).
+        assert_eq!(
+            policy_field_name(&ssh, &CanonicalSelector::Value, false),
+            "value"
+        );
+        let public_key =
+            CanonicalSelector::CustomField(FieldKey::parse("public_key").expect("field key"));
+        assert_eq!(policy_field_name(&ssh, &public_key, true), "public_key");
 
-        let priv_ext = Payload::Extended {
-            inner: Box::new(Payload::Key(KeyBody {
-                key_usage: KeyUsage::Ssh,
-                visibility: KeyVisibility::Private,
-                algorithm: "ssh-ed25519".to_owned(),
-                format: KeyBodyFormat::SshParsed {
-                    alg: SshKeyAlg::Ed25519,
-                    pub_blob: vec![1, 2, 3],
-                    comment: String::new(),
-                    private: Some(SshPrivateKey::Ed25519 {
-                        seed: KeyBytes::new([0x11; 32]),
-                    }),
-                },
-            })),
-            custom_fields: vec![],
-            hotp: None,
-            urls: vec![],
-            notes: SecretBytes::new(Vec::new()),
-        };
-        assert!(payload_contains_private_key(&priv_ext));
+        let login = secret_of_type("login");
+        assert_eq!(
+            policy_field_name(&login, &CanonicalSelector::Value, true),
+            "value"
+        );
+        assert_eq!(
+            policy_field_name(&login, &CanonicalSelector::Username, true),
+            "username"
+        );
 
-        let priv_unified = Payload::Key(KeyBody {
-            key_usage: KeyUsage::Symmetric,
-            visibility: KeyVisibility::Public,
-            algorithm: "symmetric-256".to_owned(),
-            format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
-                key_kind: KeyKind::Symmetric256,
-                public_key: None,
-                private_key: Some(SecretBytes::from_slice(&[0x42; 32])),
-                comment: String::new(),
-            }),
-        });
-        assert!(payload_contains_private_key(&priv_unified));
-
-        let pub_only = Payload::Key(KeyBody {
-            key_usage: KeyUsage::Ssh,
-            visibility: KeyVisibility::Public,
-            algorithm: "ssh-ed25519".to_owned(),
-            format: KeyBodyFormat::SshParsed {
-                alg: SshKeyAlg::Ed25519,
-                pub_blob: vec![1, 2, 3],
-                comment: String::new(),
-                private: None,
-            },
-        });
-        assert!(!payload_contains_private_key(&pub_only));
+        // `"*"` must not satisfy the mapped `private_key` field, while an
+        // explicit `private_key` allow does.
+        assert!(!AgentPolicyMatcher::allows_field(
+            &["*".to_owned()],
+            Some("private_key")
+        ));
+        assert!(AgentPolicyMatcher::allows_field(
+            &["private_key".to_owned()],
+            Some("private_key")
+        ));
         assert!(matches!(
             validate_target_env_var("RUSTC_WORKSPACE_WRAPPER"),
             Err(DaemonError::Forbidden(_))

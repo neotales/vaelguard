@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use vaelguard_core::{
-    Id, SecretBytes, SecretTemplateManifest, StoreError, VaultAudit, VaultIcon, VaultStore,
-    builtin_templates, validate_and_normalize_icon, validate_template_manifest,
+    ActorKind, Id, SecretBytes, SecretTemplateManifest, StoreError, VaultAudit, VaultIcon,
+    VaultStore, builtin_templates, validate_and_normalize_icon, validate_template_manifest,
 };
 use vaelguard_seal::{BreachResult, VGDB1_FLAG_FIPS_MODE, Vgdb1SealParams};
 
@@ -179,6 +179,27 @@ impl LocalVaultClient {
             .store
             .list_audit(self.scope_id, Some(self.vault_id), after_seq, limit)
             .await?)
+    }
+
+    /// Append a system-actor audit entry for the singleton vault (e.g. the
+    /// daemon's `local.idle_lock` record on idle expiry, written while the
+    /// client is still unlocked, immediately before locking).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock or DB failure.
+    pub async fn record_system_audit(
+        &self,
+        action: &str,
+        subject_kind: Option<&str>,
+        subject_id: Option<Id>,
+    ) -> Result<(), ClientError> {
+        let _ = self.require_mk()?;
+        let now = now_micros()?;
+        let mut audit = self.make_audit(Some(self.vault_id), action, subject_kind, subject_id, now);
+        audit.actor_kind = ActorKind::System;
+        audit.actor_id = None;
+        let _ = self.store.append_audit(audit).await?;
+        Ok(())
     }
 
     /// Crash-safe backup to `dest_path` (`VACUUM INTO` for plaintext stores,

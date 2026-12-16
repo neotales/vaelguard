@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(resp) = DaemonResponse::decode_body(frame.body) {
             if matches!(
                 resp,
-                DaemonResponse::RevealedPayload { .. }
+                DaemonResponse::RevealedSecret(_)
                     | DaemonResponse::Otp { .. }
                     | DaemonResponse::IssuedToken { .. }
                     | DaemonResponse::ExecOutput(_)

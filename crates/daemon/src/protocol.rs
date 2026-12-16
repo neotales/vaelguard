@@ -6,20 +6,23 @@
 //! Every frame is allocated in a single exact-size [`Zeroizing<Vec<u8>>`] buffer (never resized or
 //! cleared via `.clear()`). All secret-bearing fields (`Password`, `KeyFileBytes`, `Recovery`,
 //! `YubiKeyResponse`, `Fido2HmacSecret`, `OsKeyring`, `vgc_*` tokens, `daemon.token`, OTP codes,
-//! clipboard secrets, revealed payloads) are encoded/decoded in binary directly into [`SecretBytes`],
+//! clipboard secrets, revealed secrets) are encoded/decoded in binary directly into [`SecretBytes`],
 //! [`SecretText`], [`KeyBytes`], and [`YubiKeyResponse`] with zero intermediate bare `String`s.
+//! Mark 2 secret writes use `CreateSecretDto`/`UpdateSecretDto` wire wrappers and reveals use
+//! `RevealedLocalSecret` (value/notes/fields in zeroizing buffers).
 
 use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use vaelguard_client::RevealedLocalSecret;
 use vaelguard_core::api::{
-    CertMetaInputDto, KeyMetaInputDto, SecretDetailDto, SecretSummaryDto, VaultDto,
+    CreateSecretDto, SecretDetailDto, SecretSummaryDto, UpdateSecretDto, VaultDto,
 };
 use vaelguard_core::{
-    GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
-    VaultAgentPolicy, VaultSecretKind, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+    FieldTypeHint, GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
+    VaultAgentPolicy, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
     timestamp_to_unix_micros,
 };
 use vaelguard_seal::YubiKeyResponse;
@@ -62,9 +65,9 @@ pub enum Opcode {
     ListSecrets = 0x0011,
     /// Fetch secret detail metadata.
     GetSecret = 0x0012,
-    /// Decrypt and return a secret payload (`SecretBytes` canonical codec bytes).
+    /// Decrypt and return a revealed secret (value, notes, fields).
     RevealSecret = 0x0013,
-    /// Create or update a secret (`SecretBytes` canonical codec bytes).
+    /// Create or update a secret (Mark 2 DTOs).
     PutSecret = 0x0014,
     /// Trash or hard-purge a secret.
     DeleteSecret = 0x0015,
@@ -370,8 +373,35 @@ impl fmt::Debug for WireFactorInput {
 pub struct AgentEnvBinding {
     /// Target environment variable name in child process.
     pub env_var: String,
-    /// Canonical `vg://<vault>/<kind>/<path>[#<field>]` URI.
+    /// Canonical `vg://<vault>/<key>[#<selector>]` URI.
     pub vg_uri: String,
+}
+
+/// Mark 2 secret write carried by `PutSecret` (create or CAS update).
+#[derive(Serialize, Deserialize)]
+pub enum SecretWriteInput {
+    /// Create a new secret from a [`CreateSecretDto`].
+    Create(CreateSecretDto),
+    /// Update an existing secret by ID from an [`UpdateSecretDto`].
+    Update {
+        /// Target secret UUID.
+        secret_id: Id,
+        /// CAS update DTO (`expected_row_version` inside).
+        dto: UpdateSecretDto,
+    },
+}
+
+impl fmt::Debug for SecretWriteInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Create(_) => f.write_str("SecretWriteInput::Create([redacted])"),
+            Self::Update { secret_id, .. } => f
+                .debug_struct("SecretWriteInput::Update")
+                .field("secret_id", secret_id)
+                .field("dto", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Wire DTO for `PolicyUpsert` request.
@@ -386,10 +416,10 @@ pub struct PolicyUpsertInput {
     pub description: Option<String>,
     /// `allow` or `deny`.
     pub effect: GrantEffect,
-    /// Optional folder scope.
-    pub folder_id: Option<Id>,
-    /// Include descendant folders.
-    pub include_subfolders: bool,
+    /// Optional group scope.
+    pub group_id: Option<Id>,
+    /// Include descendant groups.
+    pub include_subgroups: bool,
     /// Optional specific secret scope.
     pub secret_id: Option<Id>,
     /// Optional non-regex path pattern.
@@ -411,7 +441,7 @@ pub struct PolicyUpsertInput {
     /// Allowed canonical absolute executable paths.
     pub allowed_commands: Vec<String>,
     /// Priority hint.
-    pub priority: i32,
+    pub priority: i64,
     /// Administrative disable flag.
     pub disabled: bool,
 }
@@ -463,8 +493,8 @@ pub enum DaemonRequest {
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Optional kind filter.
-        kind: Option<VaultSecretKind>,
+        /// Optional secret-type (template) filter.
+        secret_type: Option<String>,
         /// Include trashed secrets.
         include_deleted: bool,
         /// Optional substring query.
@@ -490,38 +520,14 @@ pub enum DaemonRequest {
         /// Optional specific version number.
         version_num: Option<u64>,
     },
-    /// `0x0014 PutSecret` (create when `secret_id == None`, update when `Some`).
+    /// `0x0014 PutSecret` (Mark 2 create or CAS update DTO).
     PutSecret {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Existing secret ID for updates, or `None` for create.
-        secret_id: Option<Id>,
-        /// Optional folder ID.
-        folder_id: Option<Id>,
-        /// Secret path.
-        path: String,
-        /// Optional secret title.
-        title: Option<String>,
-        /// Secret metadata tags.
-        tags: Vec<String>,
-        /// Optional secret summary.
-        summary: Option<String>,
-        /// Optional icon ID.
-        icon_id: Option<String>,
-        /// Disabled flag.
-        disabled: bool,
-        /// Optional expiry timestamp (RFC3339 microseconds or unix micros).
-        expires_at: Option<Timestamp>,
-        /// Canonical `PayloadCodec::encode` bytes (`SecretBytes`).
-        payload_bytes: SecretBytes,
-        /// Expected row version for updates.
-        expected_row_version: Option<u64>,
-        /// Optional key metadata.
-        key_meta: Option<KeyMetaInputDto>,
-        /// Optional cert metadata.
-        cert_meta: Option<CertMetaInputDto>,
+        /// Create or update DTO (secret values in redacted wire wrappers).
+        write: SecretWriteInput,
     },
     /// `0x0015 DeleteSecret`.
     DeleteSecret {
@@ -692,14 +698,14 @@ impl fmt::Debug for DaemonRequest {
             Self::ListSecrets {
                 db_path,
                 vault_slug,
-                kind,
+                secret_type,
                 include_deleted,
                 ..
             } => f
                 .debug_struct("DaemonRequest::ListSecrets")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("kind", kind)
+                .field("secret_type", secret_type)
                 .field("include_deleted", include_deleted)
                 .finish(),
             Self::GetSecret {
@@ -727,16 +733,12 @@ impl fmt::Debug for DaemonRequest {
             Self::PutSecret {
                 db_path,
                 vault_slug,
-                secret_id,
-                path,
-                ..
+                write,
             } => f
                 .debug_struct("DaemonRequest::PutSecret")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("secret_id", secret_id)
-                .field("path", path)
-                .field("payload_bytes", &"[redacted]")
+                .field("write", write)
                 .finish(),
             Self::DeleteSecret {
                 db_path,
@@ -933,14 +935,36 @@ pub struct DiscoverSlotDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct AgentPolicyDto {
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
+    /// Owning vault identifier.
+    pub vault_id: Id,
     /// Policy ID.
     pub id: Id,
     /// Policy name.
     pub name: String,
+    /// Optional policy description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// Effect (`allow` / `deny`).
     pub effect: GrantEffect,
+    /// Optional group scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Id>,
+    /// Whether descendant groups are also matched.
+    #[serde(default)]
+    pub include_subgroups: bool,
+    /// Optional specific secret scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Id>,
     /// Optional path pattern.
     pub path_pattern: Option<String>,
+    /// Optional tag key scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_key: Option<String>,
+    /// Optional tag value scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_value: Option<String>,
     /// Capabilities.
     pub can_use: bool,
     /// Metadata read capability.
@@ -953,6 +977,18 @@ pub struct AgentPolicyDto {
     pub allowed_commands: Vec<String>,
     /// Allowed fields.
     pub allowed_fields: Vec<String>,
+    /// Priority hint.
+    #[serde(default)]
+    pub priority: i64,
+    /// Administrative disable flag.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Creation timestamp (RFC3339).
+    #[serde(default)]
+    pub created_at: String,
+    /// Last update timestamp (RFC3339).
+    #[serde(default)]
+    pub updated_at: String,
     /// Optimistic row version.
     pub row_version: u64,
     /// Revoked timestamp if revoked.
@@ -966,16 +1002,28 @@ impl AgentPolicyDto {
     /// Returns [`DaemonError`] on timestamp formatting failure.
     pub fn from_policy(p: &VaultAgentPolicy) -> Result<Self, DaemonError> {
         Ok(Self {
+            scope_id: p.scope_id,
+            vault_id: p.vault_id,
             id: p.id,
             name: p.name.clone(),
+            description: p.description.clone(),
             effect: p.effect,
+            group_id: p.group_id,
+            include_subgroups: p.include_subgroups,
+            secret_id: p.secret_id,
             path_pattern: p.path_pattern.clone(),
+            tag_key: p.tag_key.clone(),
+            tag_value: p.tag_value.clone(),
             can_use: p.can_use,
             can_read_meta: p.can_read_meta,
             can_reveal: p.can_reveal,
             can_write: p.can_write,
             allowed_commands: p.allowed_commands.clone(),
             allowed_fields: p.allowed_fields.clone(),
+            priority: p.priority,
+            disabled: p.disabled,
+            created_at: format_rfc3339_micros(p.created_at)?,
+            updated_at: format_rfc3339_micros(p.updated_at)?,
             row_version: p.row_version,
             revoked_at: p.revoked_at.map(format_rfc3339_micros).transpose()?,
         })
@@ -1038,13 +1086,8 @@ pub enum DaemonResponse {
     SecretsList(Vec<SecretSummaryDto>),
     /// `GetSecret` / `AgentReadMeta` result.
     SecretDetail(SecretDetailDto),
-    /// `RevealSecret` result (`SecretBytes` canonical payload).
-    RevealedPayload {
-        /// Secret kind.
-        secret_kind: VaultSecretKind,
-        /// Canonical `PayloadCodec::encode` bytes (`SecretBytes`).
-        payload_bytes: SecretBytes,
-    },
+    /// `RevealSecret` result (Mark 2 revealed value, notes, and fields).
+    RevealedSecret(RevealedLocalSecret),
     /// `PutSecret` result.
     PutSecretResult(SecretSummaryDto),
     /// `ComputeOtp` result (`SecretText`).
@@ -1095,10 +1138,11 @@ impl fmt::Debug for DaemonResponse {
                 .debug_struct("DaemonResponse::SecretDetail")
                 .field("secret_id", &d.secret.id)
                 .finish(),
-            Self::RevealedPayload { secret_kind, .. } => f
-                .debug_struct("DaemonResponse::RevealedPayload")
-                .field("secret_kind", secret_kind)
-                .field("payload_bytes", &"[redacted]")
+            Self::RevealedSecret(r) => f
+                .debug_struct("DaemonResponse::RevealedSecret")
+                .field("secret_id", &r.secret_id)
+                .field("row_version", &r.row_version)
+                .field("value", &"[redacted]")
                 .finish(),
             Self::PutSecretResult(s) => f
                 .debug_struct("DaemonResponse::PutSecretResult")
@@ -1310,12 +1354,13 @@ impl DaemonRequest {
             Self::ListSecrets {
                 db_path,
                 vault_slug,
-                kind,
+                secret_type,
                 include_deleted,
                 query,
             } => {
-                let json = serde_json::to_vec(&(db_path, vault_slug, kind, include_deleted, query))
-                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let json =
+                    serde_json::to_vec(&(db_path, vault_slug, secret_type, include_deleted, query))
+                        .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
@@ -1343,51 +1388,15 @@ impl DaemonRequest {
             Self::PutSecret {
                 db_path,
                 vault_slug,
-                secret_id,
-                folder_id,
-                path,
-                title,
-                tags,
-                summary,
-                icon_id,
-                disabled,
-                expires_at,
-                payload_bytes,
-                expected_row_version,
-                key_meta,
-                cert_meta,
+                write,
             } => {
-                let meta_json = serde_json::to_vec(&(
-                    db_path,
-                    vault_slug,
-                    secret_id,
-                    folder_id,
-                    path,
-                    title,
-                    tags,
-                    summary,
-                    icon_id,
-                    disabled,
-                    expires_at.map(format_rfc3339_micros).transpose()?,
-                    expected_row_version,
-                    key_meta,
-                    cert_meta,
-                ))
-                .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                let meta_len = check_u32(meta_json.len())?;
-                let payload_len = check_u32(payload_bytes.expose().len())?;
-                let total = checked_total(
-                    4usize
-                        .checked_add(meta_len)
-                        .and_then(|n| n.checked_add(4))
-                        .and_then(|n| n.checked_add(payload_len))
-                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
-                )?;
-                let mut out = Zeroizing::new(Vec::with_capacity(total));
-                push_u32_bytes(&mut out, &meta_json)?;
-                push_u32_bytes(&mut out, payload_bytes.expose())?;
-                debug_assert_eq!(out.len(), total);
-                Ok(out)
+                // Mark 2 DTOs carry secret values in redacted wire wrappers
+                // (`WireSecretBytes`/`WireSecretText`); the JSON body is moved
+                // into a zeroizing buffer before framing.
+                let json = serde_json::to_vec(&(db_path, vault_slug, write))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::DeleteSecret {
                 db_path,
@@ -1677,17 +1686,17 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             Ok(DaemonRequest::ListVaults { db_path })
         }
         Opcode::ListSecrets => {
-            let (db_path, vault_slug, kind, include_deleted, query): (
+            let (db_path, vault_slug, secret_type, include_deleted, query): (
                 PathBuf,
                 String,
-                Option<VaultSecretKind>,
+                Option<String>,
                 bool,
                 Option<String>,
             ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
             Ok(DaemonRequest::ListSecrets {
                 db_path,
                 vault_slug,
-                kind,
+                secret_type,
                 include_deleted,
                 query,
             })
@@ -1712,64 +1721,13 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             })
         }
         Opcode::PutSecret => {
-            let mut r = BinReader::new(body);
-            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
-            let payload_bytes = r.read_u32_secret_bytes(65_536)?;
-            r.finish()?;
-            #[allow(clippy::type_complexity)]
-            let (
-                db_path,
-                vault_slug,
-                secret_id,
-                folder_id,
-                path,
-                title,
-                tags,
-                summary,
-                icon_id,
-                disabled,
-                expires_str,
-                expected_row_version,
-                key_meta,
-                cert_meta,
-            ): (
-                PathBuf,
-                String,
-                Option<Id>,
-                Option<Id>,
-                String,
-                Option<String>,
-                Vec<String>,
-                Option<String>,
-                Option<String>,
-                bool,
-                Option<String>,
-                Option<u64>,
-                Option<KeyMetaInputDto>,
-                Option<CertMetaInputDto>,
-            ) = serde_json::from_slice(meta_bytes)
-                .map_err(|_| DaemonError::Protocol("invalid PutSecret JSON"))?;
-            let expires_at = expires_str
-                .as_deref()
-                .map(parse_rfc3339_micros)
-                .transpose()
-                .map_err(|_| DaemonError::Protocol("invalid expires_at"))?;
+            let (db_path, vault_slug, write): (PathBuf, String, SecretWriteInput) =
+                serde_json::from_slice(body)
+                    .map_err(|_| DaemonError::Protocol("invalid PutSecret JSON"))?;
             Ok(DaemonRequest::PutSecret {
                 db_path,
                 vault_slug,
-                secret_id,
-                folder_id,
-                path,
-                title,
-                tags,
-                summary,
-                icon_id,
-                disabled,
-                expires_at,
-                payload_bytes,
-                expected_row_version,
-                key_meta,
-                cert_meta,
+                write,
             })
         }
         Opcode::DeleteSecret => {
@@ -2080,20 +2038,78 @@ impl DaemonResponse {
                 RESP_ITEM_DETAIL,
                 serde_json::to_vec(d).map_err(|_| DaemonError::Protocol("encode failed"))?,
             ),
-            Self::RevealedPayload {
-                secret_kind,
-                payload_bytes,
-            } => {
-                let payload_len = check_u32(payload_bytes.expose().len())?;
-                let total = 2usize
+            Self::RevealedSecret(revealed) => {
+                // Binary body: tag || secret_id(16) || row_version(u64le) ||
+                // value(u32len+bytes) || notes_flag(u8[+u32len+bytes]) ||
+                // field_count(u32le) || fields{ id, key(u16str), label(opt u16str),
+                // type_hint(u16str), encrypted(u8), value(u32len+bytes) }.
+                let mut total = 1usize + 16 + 8;
+                total = total
                     .checked_add(4)
-                    .and_then(|n| n.checked_add(payload_len))
+                    .and_then(|n| n.checked_add(revealed.value.expose().len()))
+                    .ok_or(DaemonError::Protocol("frame size overflow"))?;
+                total = total
+                    .checked_add(1)
+                    .ok_or(DaemonError::Protocol("overflow"))?;
+                if let Some(notes) = &revealed.notes {
+                    total = total
+                        .checked_add(4)
+                        .and_then(|n| n.checked_add(notes.as_bytes().len()))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?;
+                }
+                total = total
+                    .checked_add(4)
+                    .ok_or(DaemonError::Protocol("overflow"))?;
+                for field in &revealed.fields {
+                    let mut field_len = 16
+                        + 2
+                        + field.field_key.len()
+                        + 1
+                        + 2
+                        + field.type_hint.as_str().len()
+                        + 1
+                        + 4
+                        + field.value.as_bytes().len();
+                    if field.label.is_some() {
+                        field_len += 2 + field.label.as_ref().map_or(0, String::len);
+                    }
+                    total = total
+                        .checked_add(field_len)
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?;
+                }
+                let total = total
+                    .checked_add(0)
                     .filter(|&n| n <= MAX_FRAME_PAYLOAD_BYTES)
                     .ok_or(DaemonError::Protocol("response body exceeds 256 KiB"))?;
                 let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_REVEALED_PAYLOAD);
-                out.push(secret_kind.profile_tag());
-                push_u32_bytes(&mut out, payload_bytes.expose())?;
+                out.extend_from_slice(revealed.secret_id.as_bytes());
+                out.extend_from_slice(&revealed.row_version.to_le_bytes());
+                push_u32_bytes(&mut out, revealed.value.expose())?;
+                match &revealed.notes {
+                    None => out.push(0),
+                    Some(notes) => {
+                        out.push(1);
+                        push_u32_bytes(&mut out, notes.as_bytes())?;
+                    }
+                }
+                let field_count = u32::try_from(revealed.fields.len())
+                    .map_err(|_| DaemonError::Protocol("field count overflow"))?;
+                out.extend_from_slice(&field_count.to_le_bytes());
+                for field in &revealed.fields {
+                    out.extend_from_slice(field.field_id.as_bytes());
+                    push_u16_bytes(&mut out, field.field_key.as_bytes())?;
+                    match &field.label {
+                        None => out.push(0),
+                        Some(label) => {
+                            out.push(1);
+                            push_u16_bytes(&mut out, label.as_bytes())?;
+                        }
+                    }
+                    push_u16_bytes(&mut out, field.type_hint.as_str().as_bytes())?;
+                    out.push(u8::from(field.encrypted));
+                    push_u32_bytes(&mut out, field.value.as_bytes())?;
+                }
                 debug_assert_eq!(out.len(), total);
                 Ok(out)
             }
@@ -2238,13 +2254,54 @@ impl DaemonResponse {
             )),
             RESP_REVEALED_PAYLOAD => {
                 let mut r = BinReader::new(rest);
-                let kind = secret_kind_from_tag(r.read_u8()?)?;
-                let payload_bytes = r.read_u32_secret_bytes(65_536)?;
+                let secret_id = r.read_id()?;
+                let row_version = r.read_u64()?;
+                let value = r.read_u32_secret_bytes(MAX_FRAME_PAYLOAD_BYTES)?;
+                let notes = match r.read_u8()? {
+                    0 => None,
+                    1 => Some(r.read_u32_secret_text(MAX_FRAME_PAYLOAD_BYTES)?),
+                    _ => return Err(DaemonError::Protocol("invalid notes flag")),
+                };
+                let field_count = usize::try_from(r.read_u32()?)
+                    .map_err(|_| DaemonError::Protocol("field count overflow"))?;
+                if field_count > 1024 {
+                    return Err(DaemonError::Protocol("field count exceeds bound"));
+                }
+                let mut fields = Vec::with_capacity(field_count);
+                for _ in 0..field_count {
+                    let field_id = r.read_id()?;
+                    let field_key = r.read_u16_str(1, 1024)?;
+                    let label = match r.read_u8()? {
+                        0 => None,
+                        1 => Some(r.read_u16_str(0, 4096)?),
+                        _ => return Err(DaemonError::Protocol("invalid label flag")),
+                    };
+                    let type_hint_raw = r.read_u16_str(1, 64)?;
+                    let type_hint = FieldTypeHint::parse(&type_hint_raw)
+                        .map_err(|_| DaemonError::Protocol("invalid field type_hint"))?;
+                    let encrypted = match r.read_u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DaemonError::Protocol("invalid encrypted flag")),
+                    };
+                    let value = r.read_u32_secret_text(MAX_FRAME_PAYLOAD_BYTES)?;
+                    fields.push(vaelguard_client::RevealedLocalField {
+                        field_id,
+                        field_key,
+                        label,
+                        type_hint,
+                        encrypted,
+                        value,
+                    });
+                }
                 r.finish()?;
-                Ok(Self::RevealedPayload {
-                    secret_kind: kind,
-                    payload_bytes,
-                })
+                Ok(Self::RevealedSecret(RevealedLocalSecret {
+                    secret_id,
+                    row_version,
+                    value,
+                    notes,
+                    fields,
+                }))
             }
             RESP_PUT_ITEM => Ok(Self::PutSecretResult(
                 serde_json::from_slice(rest)
@@ -2326,20 +2383,20 @@ impl DaemonResponse {
 /// # Errors
 /// Returns [`DaemonError`] on timestamp failure.
 pub fn policy_from_upsert_input(
-    tenant_id: Id,
+    scope_id: Id,
     vault_id: Id,
     input: PolicyUpsertInput,
 ) -> Result<VaultAgentPolicy, DaemonError> {
     let now = floor_micros(Timestamp::now_utc())?;
     Ok(VaultAgentPolicy {
         id: input.id.unwrap_or_else(Id::now_v7),
-        tenant_id,
+        scope_id,
         vault_id,
         name: input.name,
         description: input.description,
         effect: input.effect,
-        folder_id: input.folder_id,
-        include_subfolders: input.include_subfolders,
+        group_id: input.group_id,
+        include_subgroups: input.include_subgroups,
         secret_id: input.secret_id,
         path_pattern: input.path_pattern,
         tag_key: input.tag_key,
@@ -2363,18 +2420,6 @@ pub fn policy_from_upsert_input(
 #[allow(dead_code)]
 fn _ts_helper(ts: Timestamp) -> Result<i64, DaemonError> {
     Ok(timestamp_to_unix_micros(ts)?)
-}
-
-fn secret_kind_from_tag(tag: u8) -> Result<VaultSecretKind, DaemonError> {
-    match tag {
-        0x01 => Ok(VaultSecretKind::Secret),
-        0x02 => Ok(VaultSecretKind::Login),
-        0x03 => Ok(VaultSecretKind::Certificate),
-        0x04 => Ok(VaultSecretKind::Key),
-        0x05 => Ok(VaultSecretKind::Note),
-        0x06 => Ok(VaultSecretKind::Passkey),
-        _ => Err(DaemonError::Protocol("unknown secret_kind tag")),
-    }
 }
 
 fn push_u16_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), DaemonError> {
@@ -2543,5 +2588,89 @@ impl<'a> BinReader<'a> {
             return Err(DaemonError::Protocol("trailing bytes in frame body"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelguard_client::RevealedLocalField;
+    use vaelguard_core::api::WireSecretBytes;
+
+    #[test]
+    fn revealed_secret_roundtrip_and_redacted_debug() {
+        let secret_id = Id::now_v7();
+        let resp = DaemonResponse::RevealedSecret(RevealedLocalSecret {
+            secret_id,
+            row_version: 7,
+            value: SecretBytes::from_slice(b"pw-value"),
+            notes: Some(SecretText::new("a note")),
+            fields: vec![
+                RevealedLocalField {
+                    field_id: Id::now_v7(),
+                    field_key: "host".to_owned(),
+                    label: Some("Host".to_owned()),
+                    type_hint: FieldTypeHint::Text,
+                    encrypted: false,
+                    value: SecretText::new("db.internal"),
+                },
+                RevealedLocalField {
+                    field_id: Id::now_v7(),
+                    field_key: "token".to_owned(),
+                    label: None,
+                    type_hint: FieldTypeHint::Secret,
+                    encrypted: true,
+                    value: SecretText::new("tok-123"),
+                },
+            ],
+        });
+        assert!(format!("{resp:?}").contains("[redacted]"));
+        let body = resp.encode_body().expect("encode revealed");
+        let decoded = DaemonResponse::decode_body(&body).expect("decode revealed");
+        let DaemonResponse::RevealedSecret(r) = decoded else {
+            panic!("expected RevealedSecret");
+        };
+        assert_eq!(r.secret_id, secret_id);
+        assert_eq!(r.row_version, 7);
+        assert_eq!(r.value.expose(), b"pw-value");
+        assert_eq!(r.notes.as_ref().map(SecretText::as_str), Some("a note"));
+        assert_eq!(r.fields.len(), 2);
+        assert_eq!(r.fields[0].field_key, "host");
+        assert_eq!(r.fields[0].label.as_deref(), Some("Host"));
+        assert_eq!(r.fields[0].value.as_str(), "db.internal");
+        assert_eq!(r.fields[1].field_key, "token");
+        assert_eq!(r.fields[1].label, None);
+        assert_eq!(r.fields[1].type_hint, FieldTypeHint::Secret);
+        assert!(r.fields[1].encrypted);
+        assert_eq!(r.fields[1].value.as_str(), "tok-123");
+    }
+
+    #[test]
+    fn put_secret_create_roundtrip_and_redacted_debug() {
+        let req = DaemonRequest::PutSecret {
+            db_path: PathBuf::from("/tmp/test.vgdb"),
+            vault_slug: "default".to_owned(),
+            write: SecretWriteInput::Create(CreateSecretDto {
+                key: Some("app/db".to_owned()),
+                create_missing_groups: true,
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t"))),
+                ..CreateSecretDto::default()
+            }),
+        };
+        assert!(format!("{req:?}").contains("[redacted]"));
+        let body = req.encode_body().expect("encode put");
+        let decoded = decode_request(Opcode::PutSecret as u16, &body).expect("decode put");
+        assert_eq!(decoded.opcode(), Opcode::PutSecret);
+        let DaemonRequest::PutSecret { write, .. } = decoded else {
+            panic!("expected PutSecret");
+        };
+        let SecretWriteInput::Create(dto) = write else {
+            panic!("expected Create");
+        };
+        assert_eq!(dto.key.as_deref(), Some("app/db"));
+        assert_eq!(
+            dto.value.as_ref().map(|v| v.as_secret().expose().to_vec()),
+            Some(b"s3cr3t".to_vec())
+        );
     }
 }
