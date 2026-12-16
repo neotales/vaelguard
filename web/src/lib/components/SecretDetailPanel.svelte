@@ -477,7 +477,7 @@
 		const cleanPart = (value: string): string =>
 			(value.split(/[\\/]/).pop() ?? '')
 				// eslint-disable-next-line no-control-regex
-				.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '')
+				.replace(/[\u0000-\u001f\u007f-\u009f<>:"|?*]/gu, '')
 				.trim()
 				.replace(/^\.+/, '')
 				.slice(0, 255);
