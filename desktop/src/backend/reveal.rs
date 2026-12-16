@@ -151,13 +151,19 @@ impl RevealedSecretField {
             .value
             .as_ref()
             .map_or_else(SecretText::default, |v| v.as_secret().clone());
+        // Passkey credential JSON must never reach the display buffer.
+        let display_text = if dto.type_hint == FieldTypeHint::Passkey {
+            SecretText::new("[passkey credential \u{2014} redacted]")
+        } else {
+            value.clone()
+        };
         Self {
             field_id: dto.field_id,
             name: dto.name.clone(),
             label: dto.label.clone(),
             type_hint: dto.type_hint,
             encrypted: dto.encrypted,
-            display_text: value.clone(),
+            display_text,
             value,
         }
     }
@@ -165,13 +171,20 @@ impl RevealedSecretField {
     /// Build from a locally decrypted field.
     #[must_use]
     pub fn from_local(field: RevealedLocalField) -> Self {
+        let type_hint = field.type_hint;
+        // Passkey credential JSON must never reach the display buffer.
+        let display_text = if type_hint == FieldTypeHint::Passkey {
+            SecretText::new("[passkey credential \u{2014} redacted]")
+        } else {
+            field.value.clone()
+        };
         Self {
             field_id: Some(field.field_id),
             name: field.field_key,
             label: field.label,
-            type_hint: field.type_hint,
+            type_hint,
             encrypted: field.encrypted,
-            display_text: field.value.clone(),
+            display_text,
             value: field.value,
         }
     }

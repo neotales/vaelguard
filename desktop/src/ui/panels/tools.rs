@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::ui::controls::{Button, TextInput};
+use crate::ui::controls::{Button, TextInput, inset_well};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
@@ -115,6 +115,9 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         .unwrap_or_else(|| "None (Root)".to_owned());
 
     let has_local = s.backend.is_active_ready() && s.backend.selected_vault_id().is_some();
+    // Built-in icons can only be seeded on new groups; assigning one to an
+    // existing group is refused by the backend, so disable the picker then.
+    let modifying_existing_group = s.backend.selected_group_id().is_some();
     let mut builtin_grid = row().w_full().gap(6.0).flex_wrap();
     for slug_s in BUILTIN_ICONS {
         let active = s.group_selected_icon == slug_s;
@@ -127,7 +130,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .disabled(!has_local)
+                .disabled(!has_local || modifying_existing_group)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_group_icon(slug_s))
                 .build(k),
         );
@@ -356,9 +359,13 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         .child(groups_list)
         .child(Divider::horizontal().build(k))
         .child(
-            text("Built-in 16 Icon Selector")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
+            text(if modifying_existing_group {
+                "Built-in Icons (new groups only; import a custom icon for this group)"
+            } else {
+                "Built-in 16 Icon Selector"
+            })
+            .font(k.ty.ui_medium)
+            .color(c.text_base),
         )
         .child(builtin_grid)
         .child(Divider::horizontal().build(k))
@@ -690,10 +697,10 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
 
 fn merge_strategy_label(st: MergeStrategy) -> &'static str {
     match st {
-        MergeStrategy::KeepBoth => "KeepBoth",
-        MergeStrategy::PreferNewer => "PreferNewer",
-        MergeStrategy::PreferLocal => "PreferLocal",
-        MergeStrategy::PreferIncoming => "PreferIncoming",
+        MergeStrategy::KeepBoth => "Keep both",
+        MergeStrategy::PreferNewer => "Prefer newer",
+        MergeStrategy::PreferLocal => "Prefer local",
+        MergeStrategy::PreferIncoming => "Prefer incoming",
     }
 }
 
@@ -704,7 +711,12 @@ pub(crate) fn build_import_export_merge_panel(
 ) -> El {
     let c = &k.c;
     let fips = s.backend.has_active_fips_session();
-    let strategies = ["KeepBoth", "PreferNewer", "PreferLocal", "PreferIncoming"];
+    let strategies = [
+        "Keep both",
+        "Prefer newer",
+        "Prefer local",
+        "Prefer incoming",
+    ];
 
     let mut panel = col()
         .key("import-export-merge-panel")
@@ -749,7 +761,7 @@ pub(crate) fn build_import_export_merge_panel(
             .label("Export encryption target")
             .fit()
             .on_pick(|s: &mut DesktopApp, idx, _| {
-                if !s.backend.is_fips_mode() {
+                if !s.backend.has_active_fips_session() {
                     s.age_export_mode_idx = idx;
                 }
             })
@@ -826,14 +838,14 @@ pub(crate) fn build_import_export_merge_panel(
                         })
                         .on_choose(|s: &mut DesktopApp, val: &str, _| {
                             s.merge_strategy = match val {
-                                "PreferNewer" => MergeStrategy::PreferNewer,
-                                "PreferLocal" => MergeStrategy::PreferLocal,
-                                "PreferIncoming" => MergeStrategy::PreferIncoming,
+                                "Prefer newer" => MergeStrategy::PreferNewer,
+                                "Prefer local" => MergeStrategy::PreferLocal,
+                                "Prefer incoming" => MergeStrategy::PreferIncoming,
                                 _ => MergeStrategy::KeepBoth,
                             };
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(&inset_well(k), overlays),
                 )
                 .build(k),
         )
@@ -850,7 +862,7 @@ pub(crate) fn build_import_export_merge_panel(
             .label("Import decryption identity")
             .fit()
             .on_pick(|s: &mut DesktopApp, idx, _| {
-                if !s.backend.is_fips_mode() {
+                if !s.backend.has_active_fips_session() {
                     s.age_import_mode_idx = idx;
                 }
             })
@@ -1100,7 +1112,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                 )
                 .child(
                     Checkbox::new(s.policy_include_subgroups)
-                        .label("Include Subfolders")
+                        .label("Include Subgroups")
                         .on_toggle(|s: &mut DesktopApp| {
                             s.policy_include_subgroups = !s.policy_include_subgroups;
                         })
@@ -1141,6 +1153,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
         for p in s.backend.agent_policies() {
             let pid = p.id;
             let prv = p.row_version;
+            let policy_label = p.name.clone();
             let checked = s.selected_policy_ids.contains(&pid);
             let caps = format!(
                 "{}{}{}{}",
@@ -1178,7 +1191,15 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                         Button::new("Revoke")
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| s.revoke_agent_policy(pid, prv))
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::RevokeAgentPolicy {
+                                        policy_id: pid,
+                                        expected_row_version: prv,
+                                        label: policy_label.clone(),
+                                    },
+                                );
+                            })
                             .build(k)
                     }),
             );
@@ -1283,6 +1304,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
     for tok in s.backend.agent_tokens() {
         let tid = tok.id;
         let trv = tok.row_version;
+        let token_label = tok.label.clone();
         panel = panel.child(
             row()
                 .w_full()
@@ -1303,13 +1325,32 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Revoke")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.revoke_agent_token(tid, trv))
+                        .on_press(move |s: &mut DesktopApp| {
+                            s.active_modal = ActiveModal::ConfirmDestructive(
+                                DestructiveAction::RevokeAgentToken {
+                                    token_id: tid,
+                                    expected_row_version: trv,
+                                    label: token_label.clone(),
+                                },
+                            );
+                        })
                         .build(k)
                 }),
         );
     }
 
     panel
+}
+
+/// Human-readable lease expiry (RFC3339) for an SSH agent remote session.
+fn format_lease_expiry(unix_secs: u64) -> String {
+    let Ok(secs) = i64::try_from(unix_secs) else {
+        return "unknown".to_owned();
+    };
+    vaelguard_core::Timestamp::from_unix_timestamp(secs)
+        .ok()
+        .and_then(|ts| vaelguard_core::format_rfc3339_micros(ts).ok())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
@@ -1346,8 +1387,9 @@ fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
                         .center_y()
                         .child(
                             text(format!(
-                                "Remote vault {} · expires {}",
-                                sess.vault_id, sess.expires_at_unix_secs
+                                "Remote vault {} · lease expires {}",
+                                sess.vault_id,
+                                format_lease_expiry(sess.expires_at_unix_secs)
                             ))
                             .font(k.ty.small.mono())
                             .color(c.text_muted)
@@ -1513,7 +1555,7 @@ fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
         );
         if !attachable {
             section = section.child(
-                text("Attach requires a remote ServerSealed vault.")
+                text("Attach requires a remote Server-encrypted vault.")
                     .font(k.ty.small)
                     .color(c.text_muted),
             );
@@ -1593,7 +1635,7 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                 .label(if vgdb1_active {
                     "Encrypted VGDB1 Backup Path"
                 } else {
-                    "1-File VACUUM INTO Backup Path"
+                    "Backup Database Path"
                 })
                 .control(
                     TextInput::new(&s.backup_dest_edit)
@@ -1608,7 +1650,7 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
             Button::new(if vgdb1_active {
                 "Backup (Encrypted VGDB1)"
             } else {
-                "Backup (VACUUM INTO)"
+                "Backup Database"
             })
             .variant(ButtonVariant::Contrast)
             .disabled(!s.backend.has_direct_local_client())
@@ -1717,7 +1759,7 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(&inset_well(k), overlays),
                 )
                 .build(k),
         )
@@ -2025,6 +2067,7 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
 
         for key in s.backend.api_keys() {
             let kid = key.id;
+            let api_key_label = key.name.clone();
             panel = panel.child(
                 row()
                     .w_full()
@@ -2042,7 +2085,14 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                         Button::new("Revoke")
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut DesktopApp| s.revoke_api_key(kid))
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::RevokeApiKey {
+                                        key_id: kid,
+                                        label: api_key_label.clone(),
+                                    },
+                                );
+                            })
                             .build(k)
                     }),
             );
@@ -2204,6 +2254,7 @@ impl DesktopApp {
                 .create_vault(&slug, &name, desc.as_deref(), kind),
         ) {
             Ok(v) => {
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
                 self.set_info(format!("Vault '{}' ready.", v.name));
@@ -2634,7 +2685,7 @@ impl DesktopApp {
             Ok(()) => self.set_info(if self.backend.has_active_vgdb1_container() {
                 format!("Encrypted VGDB1 backup written to {}", dest.display())
             } else {
-                format!("VACUUM INTO backup written to {}", dest.display())
+                format!("Backup database written to {}", dest.display())
             }),
             Err(e) => self.set_error(e),
         }
@@ -2899,7 +2950,7 @@ impl DesktopApp {
             .selected_vault()
             .is_some_and(|v| v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed)
         {
-            self.set_error("SSH agent attach requires a ServerSealed vault.");
+            self.set_error("SSH agent attach requires a Server-encrypted vault.");
             return;
         }
         let Some(ttl) = self.parse_ssh_ttl() else {

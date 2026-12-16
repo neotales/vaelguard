@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::controls::{Button, TextArea, TextInput};
+use super::controls::{Button, TextArea, TextInput, inset_well};
 use super::heading_style;
 use rune::{El, ScrollSpec, TextEdit, col, row, text};
 use rune_kit::{
@@ -13,7 +13,7 @@ use rune_kit::{
     SelectAppearance,
 };
 use vaelguard_core::api::TemplateDto;
-use vaelguard_core::{BUILTIN_ICONS, FieldTypeHint};
+use vaelguard_core::{BUILTIN_ICONS, FieldTypeHint, SecretKey, VaultSlug, VgAuthority, VgUri};
 
 use crate::backend::{PasskeyAlg, generate_passkey_body};
 use crate::state::{
@@ -62,6 +62,28 @@ fn available_templates(s: &DesktopApp) -> Vec<TemplateDto> {
             .collect()
     } else {
         s.templates.clone()
+    }
+}
+
+/// Canonical `vg://<vault_slug>/<encoded_key>` preview for the editor.
+///
+/// The key is validated and percent-encoded through [`VgUri`] so the
+/// preview is byte-identical to the address that will resolve after save.
+/// While the draft key is still invalid (or no vault is selected yet) the
+/// plain `vg://<key>` form is shown instead of hiding the preview.
+fn canonical_vg_preview(slug: Option<&str>, key: &str) -> String {
+    let key = key.trim().trim_matches('/');
+    if key.is_empty() {
+        return String::new();
+    }
+    if let Some(slug) = slug
+        && let (Ok(slug), Ok(secret_key)) = (VaultSlug::parse(slug), SecretKey::parse(key))
+    {
+        return VgUri::new(VgAuthority::Vault(slug), secret_key, None).to_string();
+    }
+    match slug.filter(|s| !s.is_empty()) {
+        Some(slug) => format!("vg://{slug}/{key}"),
+        None => format!("vg://{key}"),
     }
 }
 
@@ -215,7 +237,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays)
+                        .build(&inset_well(k), overlays)
                         .key("editor-template-input"),
                 )
                 .build(k),
@@ -266,9 +288,9 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             let preview = if leaf.is_empty() {
                 String::new()
             } else {
-                format!(
-                    "vg://{}",
-                    s.backend.preview_key_path(s.editor.group_id, &leaf)
+                canonical_vg_preview(
+                    s.backend.selected_vault().map(|v| v.slug.as_str()),
+                    &s.backend.preview_key_path(s.editor.group_id, &leaf),
                 )
             };
             body = body
@@ -301,7 +323,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                                         pos.checked_sub(1).map(|i| groups_for_choose[i].id);
                                     s.open_dropdown = OpenDropdown::None;
                                 })
-                                .build(k, overlays)
+                                .build(&inset_well(k), overlays)
                                 .key("editor-group-input"),
                         )
                         .build(k),
@@ -325,10 +347,11 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                 body = body.child(
                     text(preview)
                         .key("editor-vg-uri-preview")
+                        .role("status")
+                        .label("Canonical vault address preview")
                         .font(k.ty.small.mono())
                         .color(c.text_muted)
-                        .truncate()
-                        .a11y_hidden(),
+                        .truncate(),
                 );
             }
         }
@@ -351,12 +374,16 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             );
             if !key_text.is_empty() {
                 body = body.child(
-                    text(format!("vg://{key_text}"))
-                        .key("editor-vg-uri-preview")
-                        .font(k.ty.small.mono())
-                        .color(c.text_muted)
-                        .truncate()
-                        .a11y_hidden(),
+                    text(canonical_vg_preview(
+                        s.backend.selected_vault().map(|v| v.slug.as_str()),
+                        &key_text,
+                    ))
+                    .key("editor-vg-uri-preview")
+                    .role("status")
+                    .label("Canonical vault address preview")
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted)
+                    .truncate(),
                 );
             }
             body = body.child(

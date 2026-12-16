@@ -272,6 +272,40 @@ fn forged_palette_hues_depth_and_contrast() {
         assert!(ratio(kit.c.text_base, kit.c.page) >= 4.5);
         assert!(ratio(kit.c.text_muted, kit.c.layer_01) >= 4.5);
         assert!(ratio(kit.c.text_contrast, kit.c.bg_contrast) >= 4.5);
+        // Warning text meets WCAG AA on the page and on its own surface.
+        assert!(
+            ratio(kit.c.warning.fg, kit.c.page) >= 4.5,
+            "{preset:?} warning.fg on page: {}",
+            ratio(kit.c.warning.fg, kit.c.page)
+        );
+        assert!(
+            ratio(kit.c.warning.fg, kit.c.warning.bg) >= 4.5,
+            "{preset:?} warning.fg on warning.bg: {}",
+            ratio(kit.c.warning.fg, kit.c.warning.bg)
+        );
+        // Muted edges stay perceivable (>= 3:1) outside High Contrast.
+        if preset != ThemePreset::HighContrast {
+            assert!(
+                ratio(kit.c.border_muted, kit.c.page) >= 3.0,
+                "{preset:?} border_muted on page: {}",
+                ratio(kit.c.border_muted, kit.c.page)
+            );
+        }
+        if preset == ThemePreset::Dark {
+            let [border_l, _, _, _] = kit.c.border_base.to_oklab();
+            assert!(border_l >= 0.53, "Dark border lightness {border_l}");
+            assert!(ratio(kit.c.border_base, kit.c.page) >= 3.0);
+            assert!(
+                ratio(kit.c.danger.border, kit.c.page) >= 3.0,
+                "Dark danger.border on page: {}",
+                ratio(kit.c.danger.border, kit.c.page)
+            );
+            assert!(
+                ratio(kit.c.danger.border, kit.c.danger.bg) >= 3.0,
+                "Dark danger.border on danger.bg: {}",
+                ratio(kit.c.danger.border, kit.c.danger.bg)
+            );
+        }
         assert_ne!(kit.c.bg_deep, kit.c.layer_01);
         if preset != ThemePreset::HighContrast {
             assert_ne!(kit.c.surface_base, kit.c.bg_button_neutral);
@@ -1173,8 +1207,15 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(find_a11y_node(&tree, "search-clear").is_none());
     assert!(find_a11y_node(&tree, "clear-filters").is_none());
     assert!(rt.presented("kind-api_key").unwrap().0[3] >= 24.0);
-    for key in ["new-entry-btn", "tools-menu-btn", "lock-toggle-btn"] {
-        assert!(rt.presented(key).unwrap().0[3] >= 28.0, "{key} hit target");
+    // Default-size buttons keep the 28pt target; header buttons explicitly
+    // request ControlSize::Small, whose 20pt height is now honored instead
+    // of being silently promoted to Large.
+    assert!(
+        rt.presented("new-entry-btn").unwrap().0[3] >= 28.0,
+        "new-entry-btn hit target"
+    );
+    for key in ["tools-menu-btn", "lock-toggle-btn"] {
+        assert!(rt.presented(key).unwrap().0[3] >= 20.0, "{key} hit target");
     }
     for key in ["group-all", "group-root"] {
         assert!(rt.presented(key).unwrap().0[3] >= 32.0, "{key} row target");
@@ -5609,8 +5650,18 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
         pp_v2_rv
     );
 
-    // Restore v1 from modal -> creates v3 with v1's content while preserving v1..v3 chain!
+    // Restore v1 from modal -> confirm destructive dialog -> creates v3 with
+    // v1's content while preserving v1..v3 chain!
     assert!(rt.accessibility_action("modal-version-restore-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.active_modal,
+        ActiveModal::ConfirmDestructive(
+            vaelguard_desktop::state::DestructiveAction::RestoreVersion { .. }
+        )
+    ));
+    assert_eq!(rt.state.backend.selected_versions().len(), 2);
+    assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
     rt.frame(0.0);
     assert_eq!(rt.state.backend.selected_versions().len(), 3);
     assert!(rt.accessibility_action("detail-reveal-toggle-btn", Ak::Click, None));
@@ -6974,7 +7025,8 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
         Some(b"share-secret-value".to_vec())
     );
 
-    // --- ClientE2eeDouble vault: member-share create/redeem refused. ---
+    // --- ClientE2eeDouble vault: member-share create refused; redeem is not
+    // gated by the selected vault (only Remote + authenticated). ---
     let scope_id = me.scope_id;
     let owner_principal = me.principal_id;
     let slot_aad =
@@ -7032,11 +7084,20 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
         .await
         .expect_err("member share on ClientE2eeDouble vault must be refused");
     assert!(matches!(e2ee_share_err, ClientError::Unsupported(_)));
-    let e2ee_redeem_err = remote
+    // Redeem requires only Remote + authenticated, not a selected
+    // ServerSealed vault: the same (still valid) token redeems even while
+    // the ClientE2eeDouble vault is selected.
+    let redeemed_after_e2ee_select = remote
         .redeem_member_share(SecretText::new(share_token_raw.clone()))
         .await
-        .expect_err("member share redeem against ClientE2eeDouble selection must be refused");
-    assert!(matches!(e2ee_redeem_err, ClientError::Unsupported(_)));
+        .expect("member share redeem must not be gated by the selected vault");
+    assert_eq!(
+        redeemed_after_e2ee_select
+            .value
+            .as_ref()
+            .map(|v| v.as_secret().expose().to_vec()),
+        Some(b"share-secret-value".to_vec())
+    );
 
     // Back to the ServerSealed vault for ssh-agent attach below.
     remote.select_vault(sealed_vault.id).await.unwrap();

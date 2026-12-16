@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::controls::{Button, TextInput};
+use super::controls::{Button, TextInput, inset_well};
 use super::{
     export_format_label, key_usage_label, meta_row, parse_export_format_label,
     parse_key_usage_label, secure_revealed_text,
@@ -16,7 +16,7 @@ use rune_kit::{
 };
 use vaelguard_client::KeyOrCertExportFormat;
 use vaelguard_core::api::{MemberShareCreateDto, ParentIdPatch, UpdateGroupDto};
-use vaelguard_core::{Id, SecretText, ShareDomain};
+use vaelguard_core::{FieldTypeHint, Id, SecretText, ShareDomain};
 use vaelguard_seal::{MAX_CRYPTO_FILE_BYTES, PassphraseGenConfig, PasswordGenConfig};
 
 use crate::backend::{PasskeyAlg, read_bounded_zeroizing};
@@ -440,7 +440,7 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, &mut modal_overlays),
+                        .build(&inset_well(k), &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -472,7 +472,7 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, &mut modal_overlays),
+                        .build(&inset_well(k), &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -599,7 +599,7 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, &mut modal_overlays),
+                        .build(&inset_well(k), &mut modal_overlays),
                 )
                 .build(k),
         );
@@ -748,7 +748,7 @@ fn build_export_dialog(
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, &mut modal_overlays),
+                        .build(&inset_well(k), &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -1004,7 +1004,7 @@ fn build_group_rename_move_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El
                                 pos.checked_sub(1).map(|i| groups_for_choose[i].id);
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, &mut modal_overlays),
+                        .build(&inset_well(k), &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -1149,30 +1149,96 @@ fn build_member_share_create_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<
         ShareDomain::Cert => 1,
         ShareDomain::Key => 2,
     };
+    // Recipient picker: a member select when members are known, falling
+    // back to free-form principal ID entry only when no member list loaded.
+    let recipient_field: El = if s.backend.members().is_empty() {
+        Field::new()
+            .label("Recipient Principal ID")
+            .control(
+                TextInput::new(&s.member_share_modal.recipient_principal_id_edit)
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| {
+                        &mut s.member_share_modal.recipient_principal_id_edit
+                    })
+                    .build(k)
+                    .key("modal-share-recipient-input"),
+            )
+            .build(k)
+    } else {
+        let member_ids: Vec<String> = s
+            .backend
+            .members()
+            .iter()
+            .map(|m| m.principal_id.to_string())
+            .collect();
+        let member_labels: Vec<String> = s
+            .backend
+            .members()
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} [{} · {}]",
+                    m.principal_id,
+                    m.role.as_str(),
+                    m.state.as_str()
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = member_labels.iter().map(String::as_str).collect();
+        let current = member_ids
+            .iter()
+            .position(|id| id == s.member_share_modal.recipient_principal_id_edit.text.trim())
+            .map(|i| member_labels[i].as_str());
+        let labels_for_choose = member_labels.clone();
+        let ids_for_choose = member_ids.clone();
+        Field::new()
+            .label("Recipient")
+            .control(
+                Select::new("modal-share-recipient-select", &refs)
+                    .label("Recipient")
+                    .current(current)
+                    .placeholder("Select a member")
+                    .appearance(SelectAppearance::Field)
+                    .width(320.0)
+                    .open(s.open_dropdown == OpenDropdown::MemberShareDomain)
+                    .on_toggle(|s: &mut DesktopApp| {
+                        s.open_dropdown = if s.open_dropdown == OpenDropdown::MemberShareDomain {
+                            OpenDropdown::None
+                        } else {
+                            OpenDropdown::MemberShareDomain
+                        };
+                    })
+                    .on_close(|s: &mut DesktopApp| {
+                        if s.open_dropdown == OpenDropdown::MemberShareDomain {
+                            s.open_dropdown = OpenDropdown::None;
+                        }
+                    })
+                    .on_choose(move |s: &mut DesktopApp, value, _| {
+                        if let Some(pos) = labels_for_choose.iter().position(|l| l == value) {
+                            s.member_share_modal
+                                .recipient_principal_id_edit
+                                .replace_text(&ids_for_choose[pos]);
+                        }
+                        s.open_dropdown = OpenDropdown::None;
+                    })
+                    .build(&inset_well(k), overlays)
+                    .key("modal-share-recipient-select"),
+            )
+            .build(k)
+    };
     let mut body = col().key("modal-member-share-body").w_full().gap(10.0);
     if let Some(ref err) = s.member_share_modal.error {
         body = body.child(modal_error_banner("modal-member-share-error", err, k));
     }
     body = body
         .child(
-            text("Expiring share links are available for remote ServerSealed vaults. The token is shown once.")
+            text("Expiring share links are available for remote Server-encrypted vaults. The token is shown once.")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap()
                 .w_full(),
         )
-        .child(
-            Field::new()
-                .label("Recipient Principal ID")
-                .control(
-                    TextInput::new(&s.member_share_modal.recipient_principal_id_edit)
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.member_share_modal.recipient_principal_id_edit)
-                        .build(k)
-                        .key("modal-share-recipient-input"),
-                )
-                .build(k),
-        )
+        .child(recipient_field)
         .child(
             SegmentedControl::new(&["Secret", "Certificate", "Key"], Some(domain_idx))
                 .label("Share domain")
@@ -1211,7 +1277,11 @@ fn build_member_share_create_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<
                 )
                 .build(k),
         )
-        .child(
+        ;
+    // Cert/key shares have a single fixed projection (`leaf`/`public_blob`,
+    // resolved on submit), so the free-form projection input is secret-only.
+    if s.member_share_modal.domain == ShareDomain::Secret {
+        body = body.child(
             Field::new()
                 .label("Projection (comma-separated, default value)")
                 .control(
@@ -1222,34 +1292,35 @@ fn build_member_share_create_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<
                         .key("modal-share-projection-input"),
                 )
                 .build(k),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    TextInput::new(&s.member_share_modal.ttl_secs_edit)
-                        .label("TTL seconds (optional)")
-                        .placeholder("TTL secs")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.member_share_modal.ttl_secs_edit)
-                        .build(k)
-                        .key("modal-share-ttl-input")
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    TextInput::new(&s.member_share_modal.max_views_edit)
-                        .label("Max views (optional)")
-                        .placeholder("Max views")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.member_share_modal.max_views_edit)
-                        .build(k)
-                        .key("modal-share-maxviews-input")
-                        .grow(1.0)
-                        .shrink(),
-                ),
         );
+    }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(
+                TextInput::new(&s.member_share_modal.ttl_secs_edit)
+                    .label("TTL seconds (optional)")
+                    .placeholder("TTL secs")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.member_share_modal.ttl_secs_edit)
+                    .build(k)
+                    .key("modal-share-ttl-input")
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                TextInput::new(&s.member_share_modal.max_views_edit)
+                    .label("Max views (optional)")
+                    .placeholder("Max views")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.member_share_modal.max_views_edit)
+                    .build(k)
+                    .key("modal-share-maxviews-input")
+                    .grow(1.0)
+                    .shrink(),
+            ),
+    );
 
     if let Some(token) = s.backend.last_member_share_token() {
         body = body.child(
@@ -1412,6 +1483,89 @@ fn build_member_share_redeem_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<
                 }
             }
         }
+        for field in &redeemed.fields {
+            let Some(value) = &field.value else {
+                continue;
+            };
+            let field_label = field.label.clone().unwrap_or_else(|| field.name.clone());
+            result = result.child(
+                text(field_label)
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+            );
+            if field.type_hint == FieldTypeHint::Passkey || field.name == "passkey" {
+                result = result.child(
+                    text("[passkey credential \u{2014} redacted]")
+                        .font(k.ty.small.mono())
+                        .color(c.text_muted),
+                );
+            } else {
+                result = result.child(secure_revealed_text(
+                    value.as_secret().as_str(),
+                    &field.name,
+                    k.ty.small.mono(),
+                    c.text_base,
+                ));
+            }
+        }
+        if let Some(public_blob) = &redeemed.public_blob {
+            result = result.child(
+                text("Public Key")
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+            );
+            match std::str::from_utf8(&public_blob.0) {
+                Ok(blob_str) => {
+                    result = result.child(
+                        text(blob_str.to_owned())
+                            .font(k.ty.small.mono())
+                            .color(c.text_base)
+                            .wrap()
+                            .w_full(),
+                    );
+                }
+                Err(_) => {
+                    result = result.child(
+                        text(format!("Public key ({} bytes)", public_blob.0.len()))
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted),
+                    );
+                }
+            }
+        }
+        result = result.child(
+            row().gap(8.0).flex_wrap().child(
+                Button::new("Copy (30s)")
+                    .variant(ButtonVariant::Outline)
+                    .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
+                        let copyable = s.backend.redeemed_member_share().and_then(|r| {
+                            if let Some(value) = &r.value {
+                                SecretText::from_utf8(value.as_secret().expose()).ok()
+                            } else if let Some(field) = r.fields.iter().find(|f| {
+                                f.value.is_some() && f.type_hint != FieldTypeHint::Passkey
+                            }) {
+                                field.value.as_ref().map(|v| v.as_secret().clone())
+                            } else if let Some(leaf) = &r.leaf {
+                                SecretText::from_utf8(&leaf.0).ok()
+                            } else if let Some(public_blob) = &r.public_blob {
+                                SecretText::from_utf8(&public_blob.0).ok()
+                            } else {
+                                None
+                            }
+                        });
+                        match copyable {
+                            Some(sec) => s.copy_secret_with_ttl(
+                                tx,
+                                &sec,
+                                "Redeemed share copied to clipboard (30s).",
+                            ),
+                            None => s.set_info("Nothing copyable in the redeemed share."),
+                        }
+                    })
+                    .build(k)
+                    .key("modal-share-redeemed-copy-btn"),
+            ),
+        );
         body = body.child(result.key("modal-share-redeemed-box"));
     }
 
@@ -1500,8 +1654,12 @@ fn build_version_inspect_dialog(
                 Button::new("Restore as New Version")
                     .variant(ButtonVariant::Contrast)
                     .on_press(move |s: &mut DesktopApp| {
-                        s.restore_version_action(secret_id, version_num);
-                        s.dismiss_active_modal();
+                        s.active_modal =
+                            ActiveModal::ConfirmDestructive(DestructiveAction::RestoreVersion {
+                                secret_id,
+                                version_num,
+                                label: format!("v{version_num}"),
+                            });
                     })
                     .build(k)
                     .key("modal-version-restore-btn"),
@@ -1561,6 +1719,49 @@ fn build_confirm_destructive_dialog(
             "Confirm Move Key to Trash",
             format!("Move key '{label}' to trash?"),
             "Confirm Trash Key",
+        ),
+        DestructiveAction::DeleteAttachment { label, .. } => (
+            "Confirm Delete Attachment",
+            format!("Permanently delete attachment '{label}'? This cannot be undone."),
+            "Confirm Delete Attachment",
+        ),
+        DestructiveAction::RestoreVersion {
+            label, version_num, ..
+        } => (
+            "Confirm Restore Version",
+            format!(
+                "Restore '{label}' (v{version_num}) as a new current version? The current version is kept in history."
+            ),
+            "Confirm Restore",
+        ),
+        DestructiveAction::RevokeMemberShare { label, .. } => (
+            "Confirm Revoke Share Link",
+            format!(
+                "Revoke share link '{label}'? Anyone holding the link will no longer be able to redeem it."
+            ),
+            "Confirm Revoke Share Link",
+        ),
+        DestructiveAction::RevokeAgentPolicy { label, .. } => (
+            "Confirm Revoke Agent Policy",
+            format!(
+                "Revoke agent policy '{label}'? Tokens issued under it will stop matching this policy."
+            ),
+            "Confirm Revoke Policy",
+        ),
+        DestructiveAction::RevokeAgentToken { label, .. } => (
+            "Confirm Revoke Agent Token",
+            format!("Revoke agent token '{label}'? It can no longer be used."),
+            "Confirm Revoke Token",
+        ),
+        DestructiveAction::RevokeApiKey { label, .. } => (
+            "Confirm Revoke API Key",
+            format!("Revoke API key '{label}'? Clients using it will be refused."),
+            "Confirm Revoke API Key",
+        ),
+        DestructiveAction::RevokeUnlockSlot { label, .. } => (
+            "Confirm Revoke Unlock Slot",
+            format!("Revoke unlock slot '{label}'? It will no longer unlock this database."),
+            "Confirm Revoke Slot",
         ),
     };
 
@@ -1706,6 +1907,37 @@ impl DesktopApp {
                     Err(e) => self.set_error(e),
                 }
             }
+            // The destructive work itself lives in the per-panel action
+            // helpers; confirmation only gates reaching them.
+            DestructiveAction::DeleteAttachment { attachment_id, .. } => {
+                self.delete_attachment_action(attachment_id);
+            }
+            DestructiveAction::RestoreVersion {
+                secret_id,
+                version_num,
+                ..
+            } => self.restore_version_action(secret_id, version_num),
+            DestructiveAction::RevokeMemberShare { share_id, .. } => {
+                self.revoke_share_action(share_id);
+            }
+            DestructiveAction::RevokeAgentPolicy {
+                policy_id,
+                expected_row_version,
+                ..
+            } => self.revoke_agent_policy(policy_id, expected_row_version),
+            DestructiveAction::RevokeAgentToken {
+                token_id,
+                expected_row_version,
+                ..
+            } => self.revoke_agent_token(token_id, expected_row_version),
+            DestructiveAction::RevokeApiKey { key_id, .. } => {
+                self.revoke_api_key(key_id);
+            }
+            DestructiveAction::RevokeUnlockSlot {
+                slot_id,
+                expected_row_version,
+                ..
+            } => self.revoke_unlock_slot(slot_id, expected_row_version),
         }
     }
 
@@ -2095,14 +2327,20 @@ impl DesktopApp {
                 Some("Item not found in the current vault lists.".to_owned());
             return;
         };
-        let mut projection: Vec<String> = self
-            .member_share_modal
-            .projection_edit
-            .text
-            .split(',')
-            .map(|p| p.trim().to_owned())
-            .filter(|p| !p.is_empty())
-            .collect();
+        // Cert/key domains have exactly one shareable projection; the
+        // free-form input is only consulted for secret shares.
+        let mut projection: Vec<String> = match self.member_share_modal.domain {
+            ShareDomain::Cert => vec!["leaf".to_owned()],
+            ShareDomain::Key => vec!["public_blob".to_owned()],
+            ShareDomain::Secret => self
+                .member_share_modal
+                .projection_edit
+                .text
+                .split(',')
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect(),
+        };
         if projection.is_empty() {
             projection.push("value".to_owned());
         }
@@ -2144,12 +2382,12 @@ impl DesktopApp {
 
     pub(crate) fn submit_member_share_redeem(&mut self) {
         self.member_share_modal.error = None;
-        let raw = self.member_share_modal.token_edit.text.trim().to_owned();
-        if raw.is_empty() {
+        let trimmed = self.member_share_modal.token_edit.text.trim();
+        if trimmed.is_empty() {
             self.member_share_modal.error = Some("Share token is required.".to_owned());
             return;
         }
-        let token = SecretText::new(raw.as_str());
+        let token = SecretText::new(trimmed);
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.redeem_member_share(token)) {
             Ok(_) => {

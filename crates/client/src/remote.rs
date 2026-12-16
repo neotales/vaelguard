@@ -1573,6 +1573,8 @@ impl RemoteClient {
     ///
     /// The server returns a target-shaped JSON value (text, bytes, or an OTP
     /// projection); it is returned uninterpreted as `serde_json::Value`.
+    /// This is the non-consuming form: OTP fields return their stored seed
+    /// text instead of a computed code.
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
@@ -1582,11 +1584,31 @@ impl RemoteClient {
         secret_id: Id,
         field_key: &str,
     ) -> Result<serde_json::Value, ClientError> {
+        self.reveal_secret_field_with_consume(vault_id, secret_id, field_key, false)
+            .await
+    }
+
+    /// Reveal one custom field, optionally consuming stateful OTP material.
+    ///
+    /// With `consume: true` the server performs the stateful computation for
+    /// `totp`/`hotp`/`recovery_codes` fields on `ServerSealed` vaults
+    /// (computing the current TOTP code, or computing HOTP and atomically
+    /// advancing its counter before releasing the code).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn reveal_secret_field_with_consume(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+        field_key: &str,
+        consume: bool,
+    ) -> Result<serde_json::Value, ClientError> {
         let key_seg = encode_path_segment(field_key)?;
         self.request_json(
             Method::POST,
             &format!("/api/v1/vaults/{vault_id}/secrets/{secret_id}/fields/{key_seg}/reveal"),
-            Some(&serde_json::json!({})),
+            Some(&serde_json::json!({ "consume": consume })),
         )
         .await
     }

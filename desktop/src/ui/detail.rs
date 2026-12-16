@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::controls::{Button, TextArea, TextInput};
+use super::controls::{Button, TextArea, TextInput, inset_well};
 use super::{
     heading_style, kind_icon_slug, kind_label, meta_row, render_entry_icon, secure_revealed_text,
 };
@@ -469,7 +469,7 @@ fn build_detail_move_bar(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El 
                                 pos.checked_sub(1).map(|i| groups_for_choose[i].id);
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(&inset_well(k), overlays),
                 ),
         )
         .child(
@@ -862,7 +862,9 @@ fn build_attachments_section(s: &DesktopApp, k: &Kit) -> El {
     }
     for att in &attachments {
         let att_id = att.attachment_id;
+        let secret_id = s.backend.selected_detail().map(|d| d.secret.id);
         let label = att.filename.clone().unwrap_or_else(|| att.name.clone());
+        let delete_label = label.clone();
         let media = att.media_type.clone().unwrap_or_default();
         section = section.child(
             row()
@@ -908,7 +910,17 @@ fn build_attachments_section(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Delete")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.delete_attachment_action(att_id))
+                        .on_press(move |s: &mut DesktopApp| {
+                            if let Some(secret_id) = secret_id {
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::DeleteAttachment {
+                                        secret_id,
+                                        attachment_id: att_id,
+                                        label: delete_label.clone(),
+                                    },
+                                );
+                            }
+                        })
                         .build(k)
                         .key(format!("detail-attachment-delete-{att_id}")),
                 ),
@@ -1028,7 +1040,13 @@ fn build_versions_section(s: &DesktopApp, k: &Kit) -> El {
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
                         .on_press(move |s: &mut DesktopApp| {
-                            s.restore_version_action(secret_id, row_version);
+                            s.active_modal = ActiveModal::ConfirmDestructive(
+                                DestructiveAction::RestoreVersion {
+                                    secret_id,
+                                    version_num: row_version,
+                                    label: format!("v{row_version}"),
+                                },
+                            );
                         })
                         .build(k)
                         .key(format!("detail-version-restore-{row_version}")),
@@ -1154,7 +1172,14 @@ fn build_share_section(
                     Button::new("Revoke")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.revoke_share_action(share_id))
+                        .on_press(move |s: &mut DesktopApp| {
+                            s.active_modal = ActiveModal::ConfirmDestructive(
+                                DestructiveAction::RevokeMemberShare {
+                                    share_id,
+                                    label: share_id.to_string(),
+                                },
+                            );
+                        })
                         .build(k)
                         .key(format!("detail-share-revoke-{share_id}")),
                 ),
@@ -2029,6 +2054,7 @@ impl DesktopApp {
         match rt.block_on(self.backend.update_cert(cert_id, dto)) {
             Ok(_) => {
                 let _ = rt.block_on(self.backend.reveal_cert(cert_id));
+                self.sync_domain_state();
                 self.set_info("Certificate updated.");
             }
             Err(e) => self.set_error(e),
@@ -2062,11 +2088,14 @@ impl DesktopApp {
         };
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.update_cert(cert_id, dto)) {
-            Ok(_) => self.set_info(if disabled {
-                "Certificate disabled."
-            } else {
-                "Certificate enabled."
-            }),
+            Ok(_) => {
+                self.sync_domain_state();
+                self.set_info(if disabled {
+                    "Certificate disabled."
+                } else {
+                    "Certificate enabled."
+                });
+            }
             Err(e) => self.set_error(e),
         }
     }
@@ -2076,6 +2105,7 @@ impl DesktopApp {
         match rt.block_on(self.backend.link_cert_key(cert_id, key_id)) {
             Ok(()) => {
                 let _ = rt.block_on(self.backend.reveal_cert(cert_id));
+                self.sync_domain_state();
                 self.set_info("Certificate paired with key.");
             }
             Err(e) => self.set_error(e),
@@ -2175,7 +2205,10 @@ impl DesktopApp {
         };
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.update_key(key_id, dto)) {
-            Ok(_) => self.set_info("Key updated."),
+            Ok(_) => {
+                self.sync_domain_state();
+                self.set_info("Key updated.");
+            }
             Err(e) => self.set_error(e),
         }
     }

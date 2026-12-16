@@ -1,6 +1,15 @@
 //! Shared tactile skins over Rune Kit's native button behavior and accessibility.
-use rune::{Color, El, Icon, Shadow, Tx};
+use rune::{Color, El, Icon, Shadow, Tx, oklch};
 use rune_kit::{ButtonVariant, ControlSize, Kit};
+
+/// Inset-well [`Kit`] clone for field controls: `bg_base` becomes the inset
+/// input surface so `SelectAppearance::Field` triggers (which fill from
+/// `bg_base`) match [`TextInput`] wells instead of the page background.
+pub(crate) fn inset_well(k: &Kit) -> Kit {
+    let mut well = k.clone();
+    well.c.bg_base = k.c.surface_base;
+    well
+}
 
 /// Keeps Kit's disabled/keyboard/tooltip semantics; adds crisp desktop control edges.
 pub(crate) struct Button {
@@ -8,6 +17,7 @@ pub(crate) struct Button {
     variant: ButtonVariant,
     disabled: bool,
     chip: Option<bool>,
+    size: ControlSize,
 }
 
 impl Button {
@@ -17,6 +27,7 @@ impl Button {
             variant: ButtonVariant::Neutral,
             disabled: false,
             chip: None,
+            size: ControlSize::Large,
         }
     }
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
@@ -24,9 +35,11 @@ impl Button {
         self.inner = self.inner.variant(variant);
         self
     }
-    pub(crate) fn control_size(mut self, _size: ControlSize) -> Self {
-        // Even dense actions retain a 28pt target and readable label.
-        self.inner = self.inner.control_size(ControlSize::Large);
+    pub(crate) fn control_size(mut self, size: ControlSize) -> Self {
+        // Honor the requested size (Mini/Small dense actions stay compact)
+        // instead of silently promoting every button to Large.
+        self.size = size;
+        self.inner = self.inner.control_size(size);
         self
     }
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
@@ -37,6 +50,7 @@ impl Button {
     /// Quiet 28-point selection chip, without action-button elevation.
     pub(crate) fn chip(mut self, selected: bool) -> Self {
         self.chip = Some(selected);
+        self.size = ControlSize::Regular;
         self.inner = self.inner.control_size(ControlSize::Regular);
         self
     }
@@ -60,6 +74,17 @@ impl Button {
         let mut skin = k.clone();
         skin.elevation.button_neutral.clear();
         skin.elevation.button_contrast.clear();
+        // Size metrics follow rune-kit's control sizes so Mini/Small stay
+        // compact instead of being promoted to Large.
+        let (height, pad_x) = match self.size {
+            ControlSize::Mini => (16.0, 8.0),
+            ControlSize::Small => (20.0, 10.0),
+            ControlSize::Regular => (24.0, 12.0),
+            ControlSize::Large => (28.0, 14.0),
+            ControlSize::ExtraLarge => (36.0, 18.0),
+            _ => (28.0, 14.0),
+        };
+        let edge_width = if k.forced.is_some() { 2.0 } else { 1.0 };
         if self.disabled {
             skin.c.text_base = k.c.text_muted;
             return self
@@ -67,9 +92,11 @@ impl Button {
                 .variant(ButtonVariant::Neutral)
                 .build(&skin)
                 .opacity(1.0)
+                .h(height)
+                .px(pad_x)
                 .radius(4.0)
                 .fill(k.c.surface_disabled)
-                .border(1.0, k.c.border_disabled);
+                .border(edge_width, k.c.border_disabled);
         }
         if let Some(selected) = self.chip {
             skin.c.text_base = if selected {
@@ -90,7 +117,7 @@ impl Button {
                     k.c.layer_02
                 })
                 .border(
-                    if k.forced.is_some() { 1.0 } else { 0.5 },
+                    edge_width,
                     if selected {
                         k.c.border_focus
                     } else {
@@ -110,6 +137,7 @@ impl Button {
             self.variant,
             ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint
         );
+        let outline = self.variant == ButtonVariant::Outline;
         let danger = self.variant == ButtonVariant::Danger;
         let edge = if danger {
             k.c.danger.border
@@ -118,20 +146,84 @@ impl Button {
         } else {
             k.c.border_base
         };
+        // Rest/hover/pressed must all read differently, with press darker
+        // (lower) than hover and rest. Dark neutral: rest 0.245 (the
+        // `bg_button_neutral` control token), hover 0.275, pressed 0.17.
+        // High Contrast neutral: rest 0.14, hover 0.22, pressed 0.05.
+        // Light: rest white, hover `layer_02`, pressed `layer_03`.
+        // Disabled uses the distinct `surface_disabled` token (see theme).
+        let stone = |l: f32| oklch(l, if k.forced.is_some() { 0.0 } else { 0.008 }, 62.0);
+        let (neutral_hover, neutral_pressed) = if k.forced.is_some() {
+            (stone(0.22), stone(0.05))
+        } else if k.dark {
+            (stone(0.275), stone(0.17))
+        } else {
+            (k.c.layer_02, k.c.layer_03)
+        };
+        let (surface_hover, surface_pressed) = if k.forced.is_some() {
+            (stone(0.22), stone(0.05))
+        } else if k.dark {
+            (
+                k.on(k.c.hover, k.c.layer_01),
+                k.on(k.c.pressed, k.c.layer_01),
+            )
+        } else {
+            (k.c.layer_02, k.c.layer_03)
+        };
+        let (rest_fill, hover_fill, press_fill) = match self.variant {
+            ButtonVariant::Contrast | ButtonVariant::Submit => (
+                None,
+                None,
+                Some(k.on(k.c.contrast_pressed, k.c.bg_contrast)),
+            ),
+            ButtonVariant::Danger => (
+                Some(k.c.danger.bg),
+                Some(k.on(k.c.hover, k.c.danger.bg)),
+                Some(k.on(k.c.pressed, k.c.danger.bg)),
+            ),
+            ButtonVariant::Warning => (
+                Some(k.c.warning.bg),
+                Some(k.on(k.c.hover, k.c.warning.bg)),
+                Some(k.on(k.c.pressed, k.c.warning.bg)),
+            ),
+            // Ghost variants are borderless and transparent at rest; only
+            // hover/press gain a surface fill. Outline shares that flat
+            // rest but keeps its edge, cleanly separating it from the
+            // solid-filled Neutral button.
+            ButtonVariant::Ghost
+            | ButtonVariant::GhostMuted
+            | ButtonVariant::GhostFaint
+            | ButtonVariant::Outline => (
+                Some(Color::TRANSPARENT),
+                Some(surface_hover),
+                Some(surface_pressed),
+            ),
+            ButtonVariant::Loading => (
+                Some(k.c.layer_02),
+                Some(neutral_hover),
+                Some(neutral_pressed),
+            ),
+            ButtonVariant::Neutral => (
+                Some(k.c.bg_button_neutral),
+                Some(neutral_hover),
+                Some(neutral_pressed),
+            ),
+        };
         let mut e = self
             .inner
             .build(&skin)
             .radius(4.0)
-            .px(if subtle { 8.0 } else { 11.0 })
-            .border(if k.forced.is_some() { 2.0 } else { 1.0 }, edge);
-        if !primary {
-            e = e.fill(if subtle {
-                k.c.layer_01
+            .h(height)
+            .px(if subtle {
+                (pad_x - 4.0).max(8.0)
             } else {
-                k.c.bg_button_neutral
-            });
+                pad_x
+            })
+            .border(if subtle { 0.0 } else { edge_width }, edge);
+        if let Some(fill) = rest_fill {
+            e = e.fill(fill);
         }
-        if !subtle {
+        if !subtle && !outline {
             // Solid fill plus a 1px drop shadow: tactile elevation without decoration.
             e = e.box_shadow(Shadow {
                 y: 1.0,
@@ -142,14 +234,18 @@ impl Button {
         }
         if !self.disabled {
             e = e
-                .hover_border(k.c.border_strong)
-                .press_border(k.c.border_focus)
                 .press_offset(0.0, 1.0)
                 .focus_ring(2.0, 2.0, k.c.border_focus);
-            if !primary {
-                e = e.hover_fill(k.c.layer_02).press_fill(k.c.layer_03);
-            } else {
-                e = e.press_fill(k.on(k.c.contrast_pressed, k.c.bg_contrast));
+            if !subtle {
+                e = e
+                    .hover_border(k.c.border_strong)
+                    .press_border(k.c.border_focus);
+            }
+            if let Some(hover) = hover_fill {
+                e = e.hover_fill(hover);
+            }
+            if let Some(press) = press_fill {
+                e = e.press_fill(press);
             }
         }
         e
@@ -209,8 +305,7 @@ macro_rules! inset_field {
                 self
             }
             pub(crate) fn build(self, k: &Kit) -> El {
-                let mut well = k.clone();
-                well.c.bg_base = k.c.surface_base;
+                let well = inset_well(k);
                 self.0
                     .build(&well)
                     .min_h(32.0)

@@ -610,7 +610,7 @@ impl DesktopBackend {
         name: &str,
         key_body: KeyBody,
     ) -> Result<KeySummaryDto, ClientError> {
-        if self.is_fips_mode() {
+        if self.has_active_fips_session() {
             super::validate_key_algorithm_fips(key_body.key_usage, &key_body.algorithm)?;
             if let KeyBodyFormat::Unified(u) = &key_body.format
                 && !u.key_kind.is_fips_allowed()
@@ -1055,6 +1055,20 @@ impl DesktopBackend {
 
     // -- Expiring member-share links (Remote ServerSealed only) -------------------
 
+    /// Gate for link redemption/revocation: the caller must be connected to
+    /// a remote server. Unlike creation, redemption needs no selected vault
+    /// (the recipient may not have the source vault selected, or may have
+    /// no ServerSealed vault selected at all).
+    fn require_authenticated_remote(&self) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => Err(ClientError::Unsupported(
+                "member shares require a remote server",
+            )),
+            BackendMode::Remote if self.remote.is_some() => Ok(()),
+            BackendMode::Remote => Err(ClientError::AuthFailed),
+        }
+    }
+
     fn require_shareable_remote(&self, target_vault_id: Option<Id>) -> Result<(), ClientError> {
         match self.mode {
             BackendMode::Local => Err(ClientError::Unsupported(
@@ -1076,7 +1090,7 @@ impl DesktopBackend {
                 match mode {
                     Some(EncryptionMode::ServerSealed) => Ok(()),
                     _ => Err(ClientError::Unsupported(
-                        "member shares support ServerSealed vaults only",
+                        "Member shares are supported for Server-encrypted vaults only.",
                     )),
                 }
             }
@@ -1111,7 +1125,7 @@ impl DesktopBackend {
     /// # Errors
     /// Returns [`ClientError::Unsupported`] in Local mode, or [`ClientError`] on failure.
     pub async fn revoke_member_share(&mut self, share_id: Id) -> Result<(), ClientError> {
-        self.require_shareable_remote(None)?;
+        self.require_authenticated_remote()?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         remote.revoke_member_share(share_id).await?;
         if self
@@ -1135,7 +1149,7 @@ impl DesktopBackend {
         &mut self,
         token: SecretText,
     ) -> Result<MemberShareRedeemResponseDto, ClientError> {
-        self.require_shareable_remote(None)?;
+        self.require_authenticated_remote()?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let resp = remote
             .redeem_member_share(&MemberShareRedeemDto {

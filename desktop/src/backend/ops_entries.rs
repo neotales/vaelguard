@@ -1279,9 +1279,13 @@ impl DesktopBackend {
                 let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 let value = remote
-                    .reveal_secret_field(vault_id, secret_id, "totp")
+                    .reveal_secret_field_with_consume(vault_id, secret_id, "totp", true)
                     .await?;
-                totp_code_from_value(&value, super::current_unix_secs(), self.is_fips_mode())?
+                totp_code_from_value(
+                    &value,
+                    super::current_unix_secs(),
+                    self.has_active_fips_session(),
+                )?
             }
         };
         let remaining = u64::from(code.remaining_secs);
@@ -1331,7 +1335,7 @@ impl DesktopBackend {
                 let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 let value = remote
-                    .reveal_secret_field(vault_id, secret_id, "hotp")
+                    .reveal_secret_field_with_consume(vault_id, secret_id, "hotp", true)
                     .await?;
                 otp_value_to_text(&value).ok_or(ClientError::Decode)?
             }
@@ -1489,17 +1493,20 @@ fn totp_code_from_value(
     unix_secs: u64,
     fips_mode: bool,
 ) -> Result<TotpCode, ClientError> {
-    // Server OTP projection: {code, remaining_secs, period_secs}
+    // Server OTP projection: {code, remaining_secs, period} (`TotpRevealDto`).
+    // Only the dedicated `code` member is a computed code; a `value` member
+    // holds the raw stored seed (e.g. an `otpauth://` URI) and must never be
+    // returned as the code. Such values fall through to local computation.
     if let serde_json::Value::Object(map) = value
-        && let Some(code) = map
-            .get("code")
-            .or_else(|| map.get("value"))
-            .and_then(serde_json::Value::as_str)
+        && let Some(code) = map.get("code").and_then(serde_json::Value::as_str)
     {
         let period_secs = map
-            .get("period_secs")
+            .get("period")
+            .or_else(|| map.get("period_secs"))
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(30) as u16;
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .unwrap_or(30);
         let remaining_secs = map
             .get("remaining_secs")
             .and_then(serde_json::Value::as_u64)

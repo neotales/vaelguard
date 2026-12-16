@@ -5,7 +5,7 @@ use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{ButtonVariant, Kit, Select, SelectAppearance, glyphs};
 use vaelguard_core::api::{CertSummaryDto, KeySummaryDto};
 
-use super::controls::{Button, TextInput, selection_row};
+use super::controls::{Button, TextInput, inset_well, selection_row};
 use super::{key_usage_label, kind_icon_slug, kind_label, render_entry_icon};
 use crate::backend::{
     BackendMode, EntryFilterChip, EntrySort, ExpiryState, HealthFilter, classify_expiry,
@@ -325,9 +325,8 @@ fn key_row(s: &DesktopApp, k: &Kit, key: &KeySummaryDto, selected: bool) -> El {
 
 fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
-    let mut input_kit = k.clone();
-    input_kit.c.bg_base = k.c.surface_base;
-    input_kit.c.bg_button_neutral = k.c.surface_base;
+    let mut well = inset_well(k);
+    well.c.bg_button_neutral = k.c.surface_base;
     let mut search_row = row().w_full().gap(6.0).center_y().child(
         TextInput::new(&s.search_edit)
             .label("Search entry metadata")
@@ -336,7 +335,7 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .width(None)
             .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
             .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
-            .build(&input_kit)
+            .build(&well)
             .key("search-box")
             .grow(1.0)
             .shrink()
@@ -382,6 +381,8 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let health = Select::new("health-filter", &health_labels)
         .label("Entry health")
         .current(Some(health_labels[health_index]))
+        .appearance(SelectAppearance::Field)
+        .width(132.0)
         .open(s.open_dropdown == OpenDropdown::ListHealth)
         .on_toggle(|s: &mut DesktopApp| {
             s.open_dropdown = if s.open_dropdown == OpenDropdown::ListHealth {
@@ -398,12 +399,13 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             }
             s.open_dropdown = OpenDropdown::None;
         })
-        .build(k, overlays)
-        .px(4.0);
+        .build(&well, overlays);
     let sort_labels = EntrySort::ALL.map(EntrySort::label);
     let sorting = Select::new("sort-entries", &sort_labels)
         .label("Sort entries")
         .current(Some(s.backend.entry_sort().label()))
+        .appearance(SelectAppearance::Field)
+        .width(96.0)
         .open(s.open_dropdown == OpenDropdown::ListSort)
         .on_toggle(|s: &mut DesktopApp| {
             s.open_dropdown = if s.open_dropdown == OpenDropdown::ListSort {
@@ -422,8 +424,7 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             }
             s.open_dropdown = OpenDropdown::None;
         })
-        .build(k, overlays)
-        .px(4.0);
+        .build(&well, overlays);
     let mut facets = col().w_full().gap(6.0).child(kinds);
     if !s.backend.vault_tags().is_empty() {
         let tags = s.backend.vault_tags().to_vec();
@@ -459,7 +460,7 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
                     );
                     s.open_dropdown = OpenDropdown::None;
                 })
-                .build(k, overlays),
+                .build(&well, overlays),
         );
     }
 
@@ -588,6 +589,7 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .role("status")
             .font(k.ty.small.mono())
             .color(c.text_muted)
+            .truncate()
             .grow(1.0),
         );
     if s.backend.has_entry_filters() {

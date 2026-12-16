@@ -15,7 +15,9 @@ use vaelguard_client::{
 use vaelguard_core::{Id, SecretBytes};
 use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
 
-use crate::state::{BgTaskOutcome, DesktopApp, PendingEditorNav, RightPaneView};
+use crate::state::{
+    ActiveModal, BgTaskOutcome, DesktopApp, DestructiveAction, PendingEditorNav, RightPaneView,
+};
 use crate::ui::{heading_style, parse_hex_32};
 
 fn build_db_profiles_section(s: &DesktopApp, k: &Kit) -> El {
@@ -528,6 +530,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
         for slot in s.backend.unlock_slots() {
             let sid = slot.id;
             let srv = slot.row_version;
+            let slot_label = slot.slot_label.clone();
             slots_box = slots_box.child(
                 row()
                     .w_full()
@@ -543,7 +546,15 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         Button::new("Revoke")
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| s.revoke_unlock_slot(sid, srv))
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::RevokeUnlockSlot {
+                                        slot_id: sid,
+                                        expected_row_version: srv,
+                                        label: slot_label.clone(),
+                                    },
+                                );
+                            })
                             .build(k),
                     ),
             );
@@ -563,7 +574,10 @@ impl DesktopApp {
             .backend
             .attach_vgdb(&alias, &path, Some("default"), litestream)
         {
-            Ok(()) => self.set_info(format!("Attached .vgdb profile '{alias}'.")),
+            Ok(()) => {
+                self.sync_domain_state();
+                self.set_info(format!("Attached .vgdb profile '{alias}'."));
+            }
             Err(e) => self.set_error(e),
         }
     }
@@ -580,6 +594,7 @@ impl DesktopApp {
                 self.local_db_path_edit
                     .replace_text(path.display().to_string());
                 self.enforce_fips_ui_defaults();
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 if self.backend.is_local_unlocked() {
                     self.pane = RightPaneView::Detail;
@@ -603,6 +618,7 @@ impl DesktopApp {
         match rt.block_on(self.backend.connect_daemon(dir.as_deref())) {
             Ok(ping) => {
                 self.enforce_fips_ui_defaults();
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 if self.backend.is_local_unlocked() {
                     self.pane = RightPaneView::Detail;
@@ -811,6 +827,7 @@ impl DesktopApp {
         match res {
             Ok(()) => {
                 self.enforce_fips_ui_defaults();
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
                 self.set_info(if create_new {
@@ -883,6 +900,7 @@ impl DesktopApp {
         match res {
             Ok(()) => {
                 self.enforce_fips_ui_defaults();
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
                 self.set_info(if self.backend.is_fips_mode() {

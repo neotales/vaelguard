@@ -222,8 +222,10 @@ const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
         c: 0.15,
         h: 148.0,
     },
+    // Lightness <= 0.50 keeps warning text at >= 4.5:1 on `bg` and on the
+    // derived `warning.bg` surface (WCAG AA).
     warning: OklchSpec {
-        l: 0.58,
+        l: 0.48,
         c: 0.16,
         h: 72.0,
     },
@@ -315,7 +317,7 @@ pub fn preset_theme_json(preset: ThemePreset) -> String {
         "sidebar": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.125 } else { 0.945 }, 0.006, 62.0).hex(),
         "input": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.115 } else { 0.935 }, 0.006, 62.0).hex(),
         "control": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.245 } else { 0.995 }, 0.006, 62.0).hex(),
-        "border": oklch(if t.high_contrast { 1.0 } else if t.dark { 0.49 } else { 0.61 }, if t.high_contrast { 0.0 } else { 0.008 }, 62.0).hex(),
+        "border": oklch(if t.high_contrast { 1.0 } else if t.dark { 0.55 } else { 0.61 }, if t.high_contrast { 0.0 } else { 0.008 }, 62.0).hex(),
     });
     let doc = serde_json::json!({
         "name": t.name,
@@ -404,11 +406,13 @@ impl DesktopTheme {
             kit.c.page = self.seed.bg;
             kit.c.bg_base = self.seed.bg;
             let stone = |l| oklch(l, if self.high_contrast { 0.0 } else { 0.008 }, 62.0);
-            kit.c.layer_02 = stone(if self.dark { 0.245 } else { 0.935 });
+            kit.c.layer_02 = stone(if self.dark { 0.275 } else { 0.935 });
             kit.c.layer_03 = stone(if self.dark { 0.31 } else { 0.87 });
             kit.c.layer_04 = stone(if self.dark { 0.37 } else { 0.81 });
-            kit.c.border_muted = stone(if self.dark { 0.38 } else { 0.73 });
-            kit.c.border_base = stone(if self.dark { 0.49 } else { 0.61 });
+            // Muted edges stay perceivable (>= 3:1 against `bg`) in both
+            // appearances instead of sinking into the canvas.
+            kit.c.border_muted = stone(if self.dark { 0.50 } else { 0.60 });
+            kit.c.border_base = stone(if self.dark { 0.55 } else { 0.61 });
             kit.c.border_strong = stone(if self.dark { 0.61 } else { 0.47 });
             kit.c.text_muted = stone(if self.dark { 0.78 } else { 0.40 });
             kit.c.text_faint = stone(if self.dark { 0.69 } else { 0.46 });
@@ -430,8 +434,21 @@ impl DesktopTheme {
             kit.c.bg_button_neutral = if self.dark { control } else { Color::WHITE };
             kit.c.surface_raised_base = control;
         }
-        // Unavailable actions are neutral, independent of the action's accent/danger role.
-        kit.c.surface_disabled = kit.c.layer_02;
+        // Unavailable actions are neutral, independent of the action's accent/danger role,
+        // and distinct from rest/hover/pressed button surfaces: Dark rests at
+        // 0.245, hovers at 0.275, presses at 0.17, and disables at 0.20;
+        // High Contrast disables at 0.10 (rest 0.14, hover 0.22, press 0.05).
+        kit.c.surface_disabled = oklch(
+            if self.high_contrast {
+                0.10
+            } else if self.dark {
+                0.20
+            } else {
+                0.965
+            },
+            if self.high_contrast { 0.0 } else { 0.008 },
+            62.0,
+        );
         kit.c.border_disabled = kit.c.border_muted;
         kit.elevation = kit.elevation.clone().with_input(vec![rune::Shadow {
             inset: true,
@@ -455,6 +472,9 @@ impl DesktopTheme {
         apply_status_color(&self.rune_theme, "info", self.seed.bg, &mut kit.c.info);
 
         if self.high_contrast {
+            // Neutral buttons rest on the raised surface (0.14) so hover
+            // (0.22) and pressed (0.05) stay distinct from rest/disabled.
+            kit.c.bg_button_neutral = oklch(0.14, 0.0, 62.0);
             let border = self
                 .rune_theme
                 .try_color("border")
@@ -485,10 +505,12 @@ fn apply_status_color(theme: &Theme, token: &str, bg: Color, slot: &mut rune_kit
             bb + (bf - bb) * 0.14,
             1.0,
         ]);
+        // 82% toward the status foreground keeps status borders at
+        // >= 3:1 against both `bg` and their own `bg` surface.
         slot.border = Color::from_oklab([
-            lb + (lf - lb) * 0.38,
-            ab + (af - ab) * 0.38,
-            bb + (bf - bb) * 0.38,
+            lb + (lf - lb) * 0.82,
+            ab + (af - ab) * 0.82,
+            bb + (bf - bb) * 0.82,
             1.0,
         ]);
     }

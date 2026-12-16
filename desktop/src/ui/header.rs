@@ -1,7 +1,7 @@
 //! Slim top header bar (`vaelguard`, mode switch, status/DB/FIPS badges, compact Tools menu,
 //! Theme selector, and Lock/Unlock).
 
-use super::controls::Button;
+use super::controls::{Button, inset_well};
 use rune::{El, Tx, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement,
@@ -113,12 +113,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .item(
             MenuItem::new("Redeem Share Link…")
                 .key("header-redeem-share-btn")
-                .disabled(
-                    s.backend.mode() != BackendMode::Remote
-                        || !s.backend.selected_vault().is_some_and(|v| {
-                            v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed
-                        }),
-                )
+                .disabled(s.backend.mode() != BackendMode::Remote || !s.backend.is_active_ready())
                 .on_select(|s: &mut DesktopApp| {
                     s.open_dropdown = OpenDropdown::None;
                     s.member_share_modal.wipe_secrets();
@@ -201,7 +196,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
             }
             s.open_dropdown = OpenDropdown::None;
         })
-        .build(k, overlays);
+        .build(&inset_well(k), overlays);
 
     let can_lock = s.backend.is_local_unlocked()
         || s.backend.is_remote_connected()

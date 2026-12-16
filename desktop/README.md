@@ -7,9 +7,10 @@ Standalone native Rust themeable desktop client (`vaelguard-desktop`) powered by
 `desktop/` defines its own `[workspace]` in `desktop/Cargo.toml` (isolated from the root Cargo workspace so Rune git dependencies and `[patch.crates-io]` stay self-contained) and enforces `#![forbid(unsafe_code)]`.
 
 - **Binary (`src/main.rs`)** — Starts `rune::App::new(vaelguard_desktop::app_spec()).exclude_from_capture(true).run()` so OS window capture protection is enabled by default.
-- **`backend`** — `DesktopBackend`: unified async controller bridging Rune UI state to [`vaelguard-client`](../crates/client/README.md) (`LocalVaultClient`, `RemoteClient`, `sync_vault`) and [`vaelguard-daemon`](../crates/daemon/README.md) (`DaemonClient`), supporting `BackendMode::{Local, Remote}`, `VaultSummary`, `ContainerProbe`, `RevealedSecret`, `RevealedPayload`, `classify_expiry`, `generate_ssh_key_body`, and `generate_passkey_body`.
+- **`backend`** — `DesktopBackend`: unified async controller bridging Rune UI state to [`vaelguard-client`](../crates/client/README.md) (`LocalVaultClient`, `RemoteClient`, `sync_vault`) and [`vaelguard-daemon`](../crates/daemon/README.md) (`DaemonClient`), supporting `BackendMode::{Local, Remote}`, `VaultSummary`, `ContainerProbe`, `RevealedSecret`, `RevealedSecretField`, `RevealedCustomField`, `classify_expiry`, `generate_ssh_key_body`, and `generate_passkey_body`.
 - **`theme`** — Token-driven OKLCH theme engine (`ThemePreset::{Dark, Light, HighContrast}` for **Vaelguard Dark**, **Vaelguard Light**, and **High Contrast**), `DesktopTheme`, `ThemeState`, `OklchSpec`, `preset_theme_json`, and bounded custom JSON theme loading (`load_theme_json`, `MAX_THEME_JSON_BYTES`).
-- **`ui`** — `DesktopApp`, `RightPaneView`, `app_spec`, and `view` implementing the 3-pane native Rune desktop UI, masked secret reveal/copy with timed clipboard auto-clear, and composite multi-factor unlock forms.
+- **`state`** — `DesktopApp` and `RightPaneView`: shared Rune application state (entry editor drafts, modal/dropdown state, domain caches).
+- **`ui`** — `app_spec` and `view` implementing the 3-pane native Rune desktop UI, masked secret reveal/copy with timed clipboard auto-clear, and composite multi-factor unlock forms.
 - **`ui/controls.rs`** — Reusable 28-point tactile Kit buttons, inset fields, gold focus rings, and flat navigation rows with selection rails.
 
 ## Search and KeePass transfer

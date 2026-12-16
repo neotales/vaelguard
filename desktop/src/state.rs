@@ -91,7 +91,7 @@ pub enum RightPaneView {
     ImportExportMerge,
     /// Scoped Agent Policies & show-once `vgc_*` tokens panel.
     AgentPolicies,
-    /// Local `VACUUM INTO` backup, Litestream YAML, and Cloud Sync panel.
+    /// Local database backup, Litestream YAML, and Cloud Sync panel.
     BackupAndSync,
     /// Remote server connection, Lock/Unlock, API keys, Roles/Members, and Audit panel.
     RemoteAdmin,
@@ -201,6 +201,65 @@ pub enum DestructiveAction {
     DeleteKey {
         /// Key UUID.
         key_id: Id,
+        /// Display label.
+        label: String,
+    },
+    /// Permanently delete attachment `attachment_id` from `secret_id`.
+    DeleteAttachment {
+        /// Owning secret UUID.
+        secret_id: Id,
+        /// Attachment UUID.
+        attachment_id: Id,
+        /// Display label.
+        label: String,
+    },
+    /// Restore historical version `version_num` of `secret_id` as a new version.
+    RestoreVersion {
+        /// Secret UUID.
+        secret_id: Id,
+        /// Historical snapshot `row_version` to restore.
+        version_num: u64,
+        /// Display label.
+        label: String,
+    },
+    /// Revoke expiring member-share link `share_id`.
+    RevokeMemberShare {
+        /// Share UUID.
+        share_id: Id,
+        /// Display label.
+        label: String,
+    },
+    /// Revoke SSH agent policy `policy_id`.
+    RevokeAgentPolicy {
+        /// Policy UUID.
+        policy_id: Id,
+        /// Expected optimistic concurrency version.
+        expected_row_version: u64,
+        /// Display label.
+        label: String,
+    },
+    /// Revoke issued SSH agent token `token_id`.
+    RevokeAgentToken {
+        /// Token UUID.
+        token_id: Id,
+        /// Expected optimistic concurrency version.
+        expected_row_version: u64,
+        /// Display label.
+        label: String,
+    },
+    /// Revoke remote API key `key_id`.
+    RevokeApiKey {
+        /// API key UUID.
+        key_id: Id,
+        /// Display label.
+        label: String,
+    },
+    /// Revoke local unlock slot `slot_id`.
+    RevokeUnlockSlot {
+        /// Unlock slot UUID.
+        slot_id: Id,
+        /// Expected optimistic concurrency version.
+        expected_row_version: u64,
         /// Display label.
         label: String,
     },
@@ -487,14 +546,14 @@ pub struct EntryEditorState {
     // Dirty-tracking snapshots (populated by `from_existing`; empty on Create)
     pub(crate) initial_value: SecretText,
     pub(crate) initial_notes: SecretText,
-    pub(crate) initial_username: String,
-    pub(crate) initial_url: String,
-    pub(crate) initial_leaf: String,
-    pub(crate) initial_key: String,
-    pub(crate) initial_expires: String,
+    pub(crate) initial_username: SecretText,
+    pub(crate) initial_url: SecretText,
+    pub(crate) initial_leaf: SecretText,
+    pub(crate) initial_key: SecretText,
+    pub(crate) initial_expires: SecretText,
     pub(crate) initial_icon_id: Option<String>,
-    pub(crate) initial_tags: Vec<(String, String)>,
-    pub(crate) initial_field_values: Vec<(String, String)>,
+    pub(crate) initial_tags: Vec<(String, SecretText)>,
+    pub(crate) initial_field_values: Vec<(String, SecretText)>,
     pub(crate) had_reveal: bool,
     pub(crate) value_is_binary: bool,
 }
@@ -575,11 +634,11 @@ impl EntryEditorState {
             passkey_alg_is_ed25519: false,
             initial_value: SecretText::default(),
             initial_notes: SecretText::default(),
-            initial_username: String::new(),
-            initial_url: String::new(),
-            initial_leaf: String::new(),
-            initial_key: String::new(),
-            initial_expires: String::new(),
+            initial_username: SecretText::default(),
+            initial_url: SecretText::default(),
+            initial_leaf: SecretText::default(),
+            initial_key: SecretText::default(),
+            initial_expires: SecretText::default(),
             initial_icon_id: None,
             initial_tags: Vec::new(),
             initial_field_values: Vec::new(),
@@ -687,24 +746,24 @@ impl EntryEditorState {
             }
         }
 
-        st.initial_value = SecretText::new(st.value_edit.text.clone());
-        st.initial_notes = SecretText::new(st.notes_edit.text.clone());
-        st.initial_username = st.username_edit.text.clone();
-        st.initial_url = st.url_edit.text.clone();
-        st.initial_leaf = st.leaf_key_edit.text.clone();
-        st.initial_key = st.key_edit.text.clone();
-        st.initial_expires = st.expires_edit.text.clone();
+        st.initial_value = SecretText::new(st.value_edit.text.as_str());
+        st.initial_notes = SecretText::new(st.notes_edit.text.as_str());
+        st.initial_username = SecretText::new(st.username_edit.text.as_str());
+        st.initial_url = SecretText::new(st.url_edit.text.as_str());
+        st.initial_leaf = SecretText::new(st.leaf_key_edit.text.as_str());
+        st.initial_key = SecretText::new(st.key_edit.text.as_str());
+        st.initial_expires = SecretText::new(st.expires_edit.text.as_str());
         st.initial_icon_id = st.icon_id.clone();
         st.initial_tags = detail
             .secret
             .tags
             .iter()
-            .map(|t| (t.key.clone(), t.value.clone()))
+            .map(|t| (t.key.clone(), SecretText::new(t.value.as_str())))
             .collect();
         st.initial_field_values = st
             .fields
             .iter()
-            .map(|f| (f.name.text.clone(), f.value.text.clone()))
+            .map(|f| (f.name.text.clone(), SecretText::new(f.value.text.as_str())))
             .collect();
         st
     }
@@ -723,8 +782,19 @@ impl EntryEditorState {
         self.passkey_user_name_edit.replace_text("");
         self.initial_value.wipe();
         self.initial_notes.wipe();
-        self.initial_username.clear();
-        self.initial_url.clear();
+        self.initial_username.wipe();
+        self.initial_url.wipe();
+        self.initial_leaf.wipe();
+        self.initial_key.wipe();
+        self.initial_expires.wipe();
+        for (_, value) in &mut self.initial_tags {
+            value.wipe();
+        }
+        self.initial_tags.clear();
+        for (_, value) in &mut self.initial_field_values {
+            value.wipe();
+        }
+        self.initial_field_values.clear();
         self.validation_error = None;
     }
 
@@ -882,8 +952,8 @@ impl EntryEditorState {
             expected_row_version,
             secret_type: Some(self.secret_type.clone()),
             template_revision: Some(self.template_revision),
-            username: patch_str(&self.username_edit.text, &self.initial_username),
-            url: patch_str(&self.url_edit.text, &self.initial_url),
+            username: patch_str(&self.username_edit.text, self.initial_username.as_str()),
+            url: patch_str(&self.url_edit.text, self.initial_url.as_str()),
             icon_id: if self.icon_id == self.initial_icon_id {
                 PatchField::Unchanged
             } else {
@@ -894,7 +964,7 @@ impl EntryEditorState {
             },
             expires_at: {
                 let cur = self.expires_edit.text.trim();
-                if cur == self.initial_expires.trim() {
+                if cur == self.initial_expires.as_str().trim() {
                     PatchField::Unchanged
                 } else if cur.is_empty() {
                     PatchField::Clear
@@ -1000,25 +1070,37 @@ impl EntryEditorState {
     pub fn is_dirty(&self) -> bool {
         match self.mode {
             EntryEditorMode::NewVersion { .. } => {
+                // Tag contents, not just row count: compare canonical
+                // trimmed key/value pairs against the initial snapshot.
+                let current_tags: Vec<(&str, &str)> = self
+                    .tags
+                    .iter()
+                    .map(|t| (t.key.text.trim(), t.value.text.trim()))
+                    .filter(|(k, v)| !k.is_empty() || !v.is_empty())
+                    .collect();
+                let initial_tags: Vec<(&str, &str)> = self
+                    .initial_tags
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
                 self.value_edit.text != self.initial_value.as_str()
                     || self.notes_edit.text != self.initial_notes.as_str()
-                    || self.username_edit.text.trim() != self.initial_username.trim()
-                    || self.url_edit.text.trim() != self.initial_url.trim()
-                    || self.leaf_key_edit.text.trim() != self.initial_leaf.trim()
-                    || self.key_edit.text.trim() != self.initial_key.trim()
-                    || self.expires_edit.text.trim() != self.initial_expires.trim()
+                    || self.username_edit.text.trim() != self.initial_username.as_str().trim()
+                    || self.url_edit.text.trim() != self.initial_url.as_str().trim()
+                    || self.leaf_key_edit.text.trim() != self.initial_leaf.as_str().trim()
+                    || self.key_edit.text.trim() != self.initial_key.as_str().trim()
+                    || self.expires_edit.text.trim() != self.initial_expires.as_str().trim()
                     || self.icon_id != self.initial_icon_id
                     || !self.removed_field_keys.is_empty()
-                    || self.tags.len() != self.initial_tags.len()
+                    || current_tags != initial_tags
                     || self.fields.iter().enumerate().any(|(i, f)| {
-                        self.initial_field_values
-                            .get(i)
-                            .is_none_or(|(n, v)| n != &f.name.text || v != &f.value.text)
-                            || !f.name.text.trim().is_empty()
-                                && self
-                                    .initial_field_values
-                                    .iter()
-                                    .all(|(n, _)| n != &f.name.text)
+                        self.initial_field_values.get(i).is_none_or(|(n, v)| {
+                            n != &f.name.text || v.as_str() != f.value.text.as_str()
+                        }) || !f.name.text.trim().is_empty()
+                            && self
+                                .initial_field_values
+                                .iter()
+                                .all(|(n, _)| n != &f.name.text)
                     })
             }
             EntryEditorMode::Create => {
@@ -2221,9 +2303,19 @@ impl DesktopApp {
             return;
         };
         let secret_id = detail.secret.id;
-        if self.backend.revealed().is_none() {
+        // Fail closed: an edit draft built without the revealed payload
+        // could overwrite sealed fields with empty values on save, so a
+        // reveal failure surfaces an error and opens nothing.
+        let needs_reveal = self
+            .backend
+            .revealed()
+            .is_none_or(|r| r.secret_id != secret_id);
+        if needs_reveal {
             let rt = Arc::clone(&self.tokio_rt);
-            let _ = rt.block_on(self.backend.reveal_secret(secret_id));
+            if let Err(e) = rt.block_on(self.backend.reveal_secret(secret_id)) {
+                self.set_error(format!("Could not reveal entry for editing: {e}"));
+                return;
+            }
         }
 
         let secret_type = detail.secret.secret_type.clone();

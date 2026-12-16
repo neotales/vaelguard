@@ -1521,13 +1521,15 @@ impl DesktopBackend {
             BackendMode::Remote => {
                 let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let group = remote.get_group(vault_id, group_id).await?;
+                // Honor the caller's CAS version: overwriting it with a
+                // freshly fetched row version would silently defeat
+                // optimistic-concurrency conflicts.
                 remote
                     .update_group(
                         vault_id,
                         group_id,
                         &UpdateGroupDto {
-                            expected_row_version: group.row_version,
+                            expected_row_version,
                             parent_id: ParentIdPatch::Keep,
                             name: None,
                             slug: None,
@@ -1538,7 +1540,6 @@ impl DesktopBackend {
                     .await?;
             }
         }
-        let _ = expected_row_version;
         self.refresh_secrets().await
     }
 
