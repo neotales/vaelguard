@@ -219,7 +219,7 @@ struct DaemonState {
     /// Canonical `.vgdb` path -> ssh-agent lease expiry instant.
     ssh_leases: Mutex<BTreeMap<PathBuf, Instant>>,
     /// Remote vault id -> attached remote ssh-agent session (credentials inside client).
-    ssh_remote_sessions: Mutex<BTreeMap<Id, RemoteSshSession>>,
+    ssh_remote_sessions: std::sync::Mutex<BTreeMap<Id, RemoteSshSession>>,
 }
 
 impl DaemonState {
@@ -235,7 +235,10 @@ impl DaemonState {
             leases.clear();
         }
         let removed: Vec<RemoteSshSession> = {
-            let mut sessions = self.ssh_remote_sessions.lock().await;
+            let mut sessions = self
+                .ssh_remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *sessions).into_values().collect()
         };
         for session in removed {
@@ -257,7 +260,10 @@ impl DaemonState {
             leases.retain(|_path, expiry| *expiry > now);
         }
         let expired: Vec<RemoteSshSession> = {
-            let mut sessions = self.ssh_remote_sessions.lock().await;
+            let mut sessions = self
+                .ssh_remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let expired_keys: Vec<Id> = sessions
                 .iter()
                 .filter(|(_vault, session)| session.expires_at <= now)
@@ -396,7 +402,7 @@ impl DaemonServer {
             shutdown_tx,
             conn_tasks: Mutex::new(tokio::task::JoinSet::new()),
             ssh_leases: Mutex::new(BTreeMap::new()),
-            ssh_remote_sessions: Mutex::new(BTreeMap::new()),
+            ssh_remote_sessions: std::sync::Mutex::new(BTreeMap::new()),
         });
 
         #[cfg(unix)]
@@ -546,7 +552,12 @@ impl Drop for DaemonServer {
         if let Ok(mut leases) = self.state.ssh_leases.try_lock() {
             leases.clear();
         }
-        if let Ok(mut sessions) = self.state.ssh_remote_sessions.try_lock() {
+        {
+            let mut sessions = self
+                .state
+                .ssh_remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for session in sessions.values() {
                 let _ = session.cancel_tx.send(true);
             }
@@ -776,7 +787,10 @@ async fn collect_remote_ssh_identities(state: &Arc<DaemonState>) -> Vec<Collecte
     }
     state.purge_expired_ssh_state().await;
     let sessions: Vec<(Id, Arc<RemoteClient>, Instant, watch::Receiver<bool>)> = {
-        let map = state.ssh_remote_sessions.lock().await;
+        let map = state
+            .ssh_remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.iter()
             .map(|(vault_id, session)| {
                 (
@@ -803,7 +817,10 @@ async fn collect_remote_ssh_identities(state: &Arc<DaemonState>) -> Vec<Collecte
         };
         // Re-check the session was not detached/expired while listing.
         let still_attached = {
-            let map = state.ssh_remote_sessions.lock().await;
+            let map = state
+                .ssh_remote_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.get(&vault_id)
                 .is_some_and(|session| session.expires_at > Instant::now())
         };
@@ -876,16 +893,18 @@ async fn handle_ssh_agent_request(
                 CollectedSshSource::Local { db_path, secret_id } => {
                     // Live lease revalidation at signing time: never rely
                     // solely on the identity-enumeration snapshot above.
-                    let lease_valid = {
-                        let leases = state.ssh_leases.lock().await;
-                        leases
-                            .get(&db_path)
-                            .is_some_and(|expires_at| Instant::now() < *expires_at)
-                    };
+                    // Lock order is `unlocked` first, then `ssh_leases`;
+                    // both guards are held across signing so neither
+                    // `LockDb`/`LockAll` nor `SshAgentSetLease(0)` can
+                    // race signing.
+                    let map = state.unlocked.lock().await;
+                    let leases = state.ssh_leases.lock().await;
+                    let lease_valid = leases
+                        .get(&db_path)
+                        .is_some_and(|expires_at| Instant::now() < *expires_at);
                     if !lease_valid {
                         return SshAgentResponse::Failure;
                     }
-                    let map = state.unlocked.lock().await;
                     let Some(entry) = map.get(&db_path) else {
                         return SshAgentResponse::Failure;
                     };
@@ -908,7 +927,10 @@ async fn handle_ssh_agent_request(
                     secret_id,
                 } => {
                     let (client, expires_at, mut cancel_rx) = {
-                        let map = state.ssh_remote_sessions.lock().await;
+                        let map = state
+                            .ssh_remote_sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         match map.get(&vault_id) {
                             Some(session) if session.expires_at > Instant::now() => (
                                 Arc::clone(&session.client),
@@ -1717,7 +1739,10 @@ async fn dispatch_request(
             state.purge_expired_ssh_state().await;
             let local_identities = collect_local_ssh_identities(state).await.len();
             let remote_sessions = {
-                let map = state.ssh_remote_sessions.lock().await;
+                let map = state
+                    .ssh_remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 map.iter()
                     .map(|(vault_id, session)| SshAgentRemoteSessionDto {
                         vault_id: *vault_id,
@@ -1771,7 +1796,10 @@ async fn dispatch_request(
             let expires_at = Instant::now() + Duration::from_secs(lease_ttl_secs);
             let (cancel_tx, _cancel_rx) = watch::channel(false);
             let replaced = {
-                let mut sessions = state.ssh_remote_sessions.lock().await;
+                let mut sessions = state
+                    .ssh_remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 sessions.insert(
                     vault_id,
                     RemoteSshSession {
@@ -1789,7 +1817,10 @@ async fn dispatch_request(
         }
         DaemonRequest::SshAgentDetachRemote { vault_id } => {
             let removed: Vec<RemoteSshSession> = {
-                let mut sessions = state.ssh_remote_sessions.lock().await;
+                let mut sessions = state
+                    .ssh_remote_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match vault_id {
                     Some(vault_id) => sessions.remove(&vault_id).into_iter().collect(),
                     None => std::mem::take(&mut *sessions).into_values().collect(),

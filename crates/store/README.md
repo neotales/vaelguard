@@ -13,9 +13,10 @@ databases fail closed.
 
 - **`LocalSqlite`** — strictly one `vault_scope` and one `vault` per database
   (schema-level `singleton` constraints), opened directly by the CLI, desktop
-  app, and local `ssh-agent`. Multi-vault create/delete, multi-user
-  members/groups/grants, agent policies/tokens, and `vault_member_share`
-  operations all fail with `StoreError::Unsupported`.
+  app, and local `ssh-agent`. Agent policies/tokens are enabled on
+  `LocalSqlite` for the local daemon `AgentExec`. Multi-vault create/delete,
+  multi-user members/groups/grants, and `vault_member_share` operations all
+  fail with `StoreError::Unsupported`.
 - **`RemoteServer`** — single-instance multi-vault server (one `vault_scope`
   of flavor `user`, `family`, or `business`) served over `/api/v1`, sharing
   the same table layout so one `DbapiVaultStore` engine executes both

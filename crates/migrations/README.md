@@ -33,9 +33,11 @@ Mark 2 is a clean slate (no upgrade path from pre-Mark-2 `vaelguard-vault/v1`):
 - Two store formats, persisted verbatim in `vault_meta.store_format`:
   - `StoreFormat::LocalSqlite` (`local_sqlite`): one vault/scope per database
     file, enforced by `singleton` columns; server-only tables are omitted.
+    Includes the shared `vault_agent_policy` / `vault_agent_token` tables
+    (27 tables in total).
   - `StoreFormat::RemoteServer` (`remote_server`): the single-instance
     multi-vault server layout, additionally carrying the member/sharing,
-    access-policy, PKI/SSH-CA, JIT, wrapping, and agent tables.
+    access-policy, PKI/SSH-CA, JIT, and wrapping tables.
 - `vault_*` tables never carry hard SQL foreign keys into `auth_*` tables, so
   single-DB and split-DB deployments behave identically on every provider.
 - Legacy per-dialect trigger files (`sqlite_triggers.rs`,

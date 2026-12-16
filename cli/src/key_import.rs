@@ -643,28 +643,28 @@ fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CliError> {
 }
 
 fn openssh_pem_wrap(der: &[u8]) -> Zeroizing<Vec<u8>> {
-    const HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
-    const FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----\n";
-    // Base64 of the DER (private key material) goes into a pre-sized
-    // zeroizing string at its exact encoded length — never a bare,
-    // reallocating `String` intermediate.
-    let mut encoded = Zeroizing::new(String::with_capacity(der.len().div_ceil(3) * 4));
-    B64.encode_string(der, &mut encoded);
-    let newline_count = encoded.len().div_ceil(70);
-    let mut out = Zeroizing::new(String::with_capacity(
-        HEADER.len() + encoded.len() + newline_count + FOOTER.len(),
+    const HEADER: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----\n";
+    const FOOTER: &[u8] = b"-----END OPENSSH PRIVATE KEY-----\n";
+    let encoded_len = der.len().div_ceil(3) * 4;
+    let mut encoded = Zeroizing::new(vec![0u8; encoded_len]);
+    let written = B64
+        .encode_slice(der, &mut encoded)
+        .expect("exact base64 buffer");
+    let encoded_slice = &encoded[..written];
+    let newline_count = written.div_ceil(70);
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        HEADER.len() + written + newline_count + FOOTER.len(),
     ));
-    out.push_str(HEADER);
+    out.extend_from_slice(HEADER);
     let mut idx = 0;
-    while idx < encoded.len() {
-        let end = (idx + 70).min(encoded.len());
-        out.push_str(&encoded[idx..end]);
-        out.push('\n');
+    while idx < written {
+        let end = (idx + 70).min(written);
+        out.extend_from_slice(&encoded_slice[idx..end]);
+        out.push(b'\n');
         idx = end;
     }
-    out.push_str(FOOTER);
-    let inner = std::mem::take(&mut *out);
-    Zeroizing::new(inner.into_bytes())
+    out.extend_from_slice(FOOTER);
+    out
 }
 
 fn encode_openssh_ed25519_pem(
@@ -962,9 +962,9 @@ fn parse_openssh_priv_section(
                 },
             ))
         }
-        _ => Err(CliError::InvalidArgs(format!(
-            "unsupported OpenSSH private key type '{key_type}'"
-        ))),
+        _ => Err(CliError::InvalidArgs(
+            "unsupported OpenSSH private key type".to_owned(),
+        )),
     }
 }
 
