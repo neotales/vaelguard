@@ -448,8 +448,27 @@ fn fips_temp_copy_path(path_ref: &Path) -> Result<PathBuf, ClientError> {
 /// writes the on-disk container only after this returns `Ok`. A failure
 /// therefore leaves the plaintext file byte-identical (fail closed, no
 /// partial conversion).
-#[allow(clippy::too_many_lines)]
 async fn reseal_ram_client_to_fips(
+    client: &mut LocalVaultClient,
+    factors: &[LocalFactorInput<'_>],
+) -> Result<(), ClientError> {
+    // Confine legacy pre-upgrade non-FIPS reads strictly to this RAM
+    // upgrade phase: start with `fips_mode = false` so pre-upgrade
+    // (standard/XChaCha20-Poly1305) DEK slots and cells can be opened
+    // exactly once for resealing, and restore `fips_mode = true`
+    // immediately on return — including on error — so no resealed
+    // writes or post-upgrade reads ever run under standard limits.
+    // Inside the legacy phase, `fips_mode` is flipped back to `true`
+    // before every FIPS reseal/write and to `false` only for the next
+    // legacy read.
+    client.fips_mode = false;
+    let result = reseal_ram_client_to_fips_legacy(client, factors).await;
+    client.fips_mode = true;
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reseal_ram_client_to_fips_legacy(
     client: &mut LocalVaultClient,
     factors: &[LocalFactorInput<'_>],
 ) -> Result<(), ClientError> {
@@ -458,7 +477,9 @@ async fn reseal_ram_client_to_fips(
     let db_id = client.db_id;
     let local_mk = KeyBytes::new(*client.require_mk()?.expose());
     let now = now_micros()?;
-    client.fips_mode = true;
+    // Legacy pre-upgrade phase (see wrapper): non-FIPS reads below run
+    // with `fips_mode = false`; every reseal/write restores `true`.
+    client.fips_mode = false;
 
     let mut replacements: Vec<DekEpochReseal> = Vec::new();
     let mut seen: HashSet<Id> = HashSet::new();
@@ -473,6 +494,7 @@ async fn reseal_ram_client_to_fips(
             ));
         }
         let fields = client.list_secret_fields(secret.id).await?;
+        client.fips_mode = false;
         let passphrase = match fields.iter().find(|f| f.field_key.as_str() == "passphrase") {
             Some(field) => Some(client.field_text(secret.id, field).await?),
             None => None,
@@ -492,6 +514,7 @@ async fn reseal_ram_client_to_fips(
             )?;
         }
         {
+            client.fips_mode = false;
             let (epoch, dek) = cached_dek(client, &mut dek_cache, secret.value_key_id).await?;
             client.fips_mode = true;
             let cipher = client.seal_value(
@@ -515,6 +538,7 @@ async fn reseal_ram_client_to_fips(
             secret.notes_seal_id,
             secret.notes_key_id,
         ) {
+            client.fips_mode = false;
             let notes = client
                 .decrypt_notes(secret.id, notes_cipher, notes_seal_id, notes_key_id)
                 .await?;
@@ -547,6 +571,7 @@ async fn reseal_ram_client_to_fips(
                             "outer-sealed field cells cannot be resealed locally",
                         ));
                     }
+                    client.fips_mode = false;
                     let text = client
                         .decrypt_field_text(secret.id, field.field_id, cipher_in, seal_id, key_id)
                         .await?;
@@ -586,6 +611,7 @@ async fn reseal_ram_client_to_fips(
                 .store
                 .list_secret_version_fields(scope_id, vault_id, secret.id, meta.row_version)
                 .await?;
+            client.fips_mode = false;
             let v_passphrase = match v_fields
                 .iter()
                 .find(|f| f.field_key.as_str() == "passphrase")
@@ -606,6 +632,7 @@ async fn reseal_ram_client_to_fips(
                     .map(vaelguard_core::SecretText::new),
                 None => passphrase.clone(),
             };
+            client.fips_mode = false;
             let v_value = client
                 .decrypt_value(
                     secret.id,
@@ -647,6 +674,7 @@ async fn reseal_ram_client_to_fips(
                 version.notes_key_id,
             ) && !seen.contains(&ns)
             {
+                client.fips_mode = false;
                 let notes = client.decrypt_notes(secret.id, nc, ns, nk).await?;
                 let (epoch, dek) = cached_dek(client, &mut dek_cache, nk).await?;
                 client.fips_mode = true;
@@ -670,6 +698,7 @@ async fn reseal_ram_client_to_fips(
                         }
                         let cipher_in =
                             field.sealed_value.as_deref().ok_or(ClientError::NotFound)?;
+                        client.fips_mode = false;
                         let text = client
                             .decrypt_field_text(
                                 secret.id,
@@ -710,6 +739,7 @@ async fn reseal_ram_client_to_fips(
             let att = client
                 .get_secret_attachment(secret.id, meta.attachment_id)
                 .await?;
+            client.fips_mode = false;
             let (epoch, dek) = cached_dek(client, &mut dek_cache, att.blob.key_id).await?;
             client.fips_mode = false;
             let plain = client
@@ -754,6 +784,7 @@ async fn reseal_ram_client_to_fips(
         if seen.contains(&blob.seal_id) {
             continue;
         }
+        client.fips_mode = false;
         let (epoch, dek) = cached_dek(client, &mut dek_cache, blob.key_id).await?;
         client.fips_mode = false;
         let plain = client
@@ -796,6 +827,7 @@ async fn reseal_ram_client_to_fips(
         if seen.contains(&cert.seal_id) {
             continue;
         }
+        client.fips_mode = false;
         let body = client
             .decrypt_cert(cert.id, &cert.cert_cipher, cert.seal_id, cert.key_id_dek)
             .await?;
@@ -830,6 +862,7 @@ async fn reseal_ram_client_to_fips(
             if seen.contains(&seal_id) {
                 continue;
             }
+            client.fips_mode = false;
             let body = client
                 .decrypt_key(row.id, cipher_in, seal_id, key_dek)
                 .await?;
@@ -863,6 +896,9 @@ async fn reseal_ram_client_to_fips(
             slot.principal_id,
             slot.recipient_key_id,
         )?;
+        // Legacy pre-upgrade DEK slot: the only standard-limits open in
+        // this phase, confined to `fips_mode = false` before resealing.
+        client.fips_mode = false;
         let (_hdr, dek_body) = VgEnvelope::open(
             KeyMaterial::Symmetric(&local_mk),
             KeyKind::SymmetricKey,
@@ -876,6 +912,7 @@ async fn reseal_ram_client_to_fips(
             slot_id: Some(slot.id),
             ..HeaderExt::default()
         };
+        client.fips_mode = true;
         let cipher = VgEnvelope::seal(
             &SealConfig::symmetric_fips(),
             KeyMaterial::Symmetric(&local_mk),
@@ -897,6 +934,9 @@ async fn reseal_ram_client_to_fips(
             .wrapped_local_mk
             .clone()
             .ok_or(ClientError::Store(StoreError::Corrupt))?;
+        // Legacy pre-upgrade unlock slot: standard-limits manifest
+        // decode/verify only, confined to `fips_mode = false`.
+        client.fips_mode = false;
         let old_manifest = FactorManifest::decode(&slot.factor_manifest, &OpenLimits::standard())
             .map_err(|err| match err {
             SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
@@ -954,6 +994,7 @@ async fn reseal_ram_client_to_fips(
         new_manifest
             .validate_for_limits(&OpenLimits::fips())
             .map_err(ClientError::from)?;
+        client.fips_mode = true;
         let (manifest_bytes, wrapped_new) = reseal_unlock_slot_blocking(
             db_id,
             slot.id,
@@ -968,6 +1009,7 @@ async fn reseal_ram_client_to_fips(
 
     // -- Apply (RAM store only; the on-disk file is untouched until the
     // caller atomically writes the sealed container) -------------------------
+    client.fips_mode = true;
     let mut grouped: HashMap<Id, Vec<DekEpochReseal>> = HashMap::new();
     for replacement in replacements {
         grouped

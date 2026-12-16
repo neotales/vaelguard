@@ -15,6 +15,19 @@ use crate::params::{bytes, i64_p, id, map_db_error, opt_id, opt_text, u64_p, var
 use crate::provider::VaultSessionProvider;
 use crate::rows::{row_to_attachment_meta, row_to_version_attachment};
 
+/// Byte budget for a single `vault_attachment_blob` row fetch.
+///
+/// Blob ciphertexts run up to the 16 MiB attachment maximum (plus envelope
+/// overhead), far above the generic one-row budget from [`row_limit`]
+/// (8 KiB): fetching a large blob under that budget fails with a dbapi
+/// overflow (`StoreError::Store`) on reveal. Size single-blob fetches to
+/// the attachment maximum instead.
+const MAX_BLOB_ROW_BYTES: usize = 16 * 1024 * 1024 + 64 * 1024;
+
+fn blob_row_limit() -> Result<neotales_dbapi::RowLimit, StoreError> {
+    neotales_dbapi::RowLimit::new(1, MAX_BLOB_ROW_BYTES).map_err(map_db_error)
+}
+
 const MANIFEST_COLS: [&str; 9] = [
     "vault_id",
     "secret_id",
@@ -268,7 +281,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                     .where_eq("secret_id", id(meta.secret_id).value().clone())
                     .where_eq("attachment_id", id(meta.attachment_id).value().clone())
                     .where_eq("seal_id", id(meta.seal_id).value().clone()),
-                row_limit(1),
+                blob_row_limit()?,
             )
             .await
             .map_err(map_db_error)?;
@@ -470,7 +483,7 @@ pub(crate) async fn load_attachment_tx(
                 .where_eq("secret_id", id(secret_id).value().clone())
                 .where_eq("attachment_id", id(meta.attachment_id).value().clone())
                 .where_eq("seal_id", id(meta.seal_id).value().clone()),
-            row_limit(1),
+            blob_row_limit()?,
         )
         .await
         .map_err(map_db_error)?

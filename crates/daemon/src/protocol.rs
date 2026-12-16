@@ -668,8 +668,13 @@ pub enum DaemonRequest {
     /// `0x0050 SshAgentStatus` (`human.sock` only).
     SshAgentStatus,
     /// `0x0051 SshAgentAttachRemote` (`human.sock` only).
+    ///
+    /// Prerequisite: the target remote vault must use
+    /// `EncryptionMode::ServerSealed`; the daemon rejects
+    /// `ClientE2eeDouble` vaults because the server cannot sign SSH
+    /// challenges for client-sealed material it cannot open.
     SshAgentAttachRemote {
-        /// Remote server base URL.
+        /// Remote server base URL (redacted in `Debug`).
         base_url: String,
         /// Remote vault UUID whose `ssh` secrets are served.
         vault_id: Id,
@@ -897,13 +902,12 @@ impl fmt::Debug for DaemonRequest {
                 .finish(),
             Self::SshAgentStatus => f.write_str("DaemonRequest::SshAgentStatus"),
             Self::SshAgentAttachRemote {
-                base_url,
                 vault_id,
                 lease_ttl_secs,
                 ..
             } => f
                 .debug_struct("DaemonRequest::SshAgentAttachRemote")
-                .field("base_url", base_url)
+                .field("base_url", &"[redacted]")
                 .field("vault_id", vault_id)
                 .field("api_key", &"[redacted]")
                 .field("lease_ttl_secs", lease_ttl_secs)
@@ -952,7 +956,7 @@ pub struct PingStatus {
 
 /// One attached remote server session advertised by [`SshAgentStatus`]
 /// (never carries credentials).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshAgentRemoteSessionDto {
     /// Remote vault UUID.
     pub vault_id: Id,
@@ -962,12 +966,24 @@ pub struct SshAgentRemoteSessionDto {
     pub expires_at_unix_secs: u64,
 }
 
+impl fmt::Debug for SshAgentRemoteSessionDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshAgentRemoteSessionDto")
+            .field("vault_id", &self.vault_id)
+            .field("base_url", &"[redacted]")
+            .field("expires_at_unix_secs", &self.expires_at_unix_secs)
+            .finish()
+    }
+}
+
 /// Status of the dedicated OpenSSH `ssh-agent` listener and its leases.
 ///
 /// Returned by `DaemonRequest::SshAgentStatus` over `human.sock` only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshAgentStatus {
-    /// Canonical ssh-agent socket path (`ssh-agent.sock` in the runtime dir).
+    /// Configured canonical ssh-agent socket path (`ssh-agent.sock` in the
+    /// runtime dir). This is the configured path; the listener is bound
+    /// only when `enabled == true` on Unix.
     pub socket_path: PathBuf,
     /// Whether the ssh-agent listener is enabled.
     pub enabled: bool,
@@ -1286,6 +1302,46 @@ impl fmt::Debug for DaemonResponse {
 // Request Encoding / Decoding (Zero bare Strings for secrets!)
 // ============================================================================
 
+/// Bounded [`std::io::Write`] target for secret-bearing JSON encoding.
+///
+/// Preallocates the full `MAX_FRAME_PAYLOAD_BYTES` (256 KiB) capacity up
+/// front, so serialization never reallocates: a [`Zeroizing`] buffer that
+/// cannot grow can never leave an unzeroized heap fragment behind. Writes
+/// that would exceed the frame bound are rejected instead of growing.
+struct BoundedZeroizingWriter {
+    inner: Zeroizing<Vec<u8>>,
+}
+
+impl BoundedZeroizingWriter {
+    fn new() -> Self {
+        Self {
+            inner: Zeroizing::new(Vec::with_capacity(MAX_FRAME_PAYLOAD_BYTES)),
+        }
+    }
+}
+
+impl std::io::Write for BoundedZeroizingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self
+            .inner
+            .len()
+            .checked_add(buf.len())
+            .is_none_or(|n| n > MAX_FRAME_PAYLOAD_BYTES)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "body exceeds 256 KiB frame bound",
+            ));
+        }
+        self.inner.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl DaemonRequest {
     /// Wire [`Opcode`] for this request.
     #[must_use]
@@ -1495,12 +1551,19 @@ impl DaemonRequest {
                 write,
             } => {
                 // Mark 2 DTOs carry secret values in redacted wire wrappers
-                // (`WireSecretBytes`/`WireSecretText`); the JSON body is moved
-                // into a zeroizing buffer before framing.
-                let json = serde_json::to_vec(&(db_path, vault_slug, write))
-                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                let _ = checked_total(json.len())?;
-                Ok(Zeroizing::new(json))
+                // (`WireSecretBytes`/`WireSecretText`); serialize directly
+                // into a preallocated, bounded zeroizing buffer so the
+                // JSON body (which embeds secret values) never passes
+                // through a bare, reallocating `Vec<u8>`.
+                let mut writer = BoundedZeroizingWriter::new();
+                {
+                    let mut serializer = serde_json::Serializer::new(&mut writer);
+                    (db_path, vault_slug, write)
+                        .serialize(&mut serializer)
+                        .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                }
+                let _ = checked_total(writer.inner.len())?;
+                Ok(writer.inner)
             }
             Self::DeleteSecret {
                 db_path,

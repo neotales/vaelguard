@@ -461,9 +461,12 @@ impl LocalVaultClient {
         }
     }
 
-    #[allow(clippy::unused_self)]
     pub(crate) const fn open_limits(&self) -> OpenLimits {
-        OpenLimits::standard()
+        if self.fips_mode {
+            OpenLimits::fips()
+        } else {
+            OpenLimits::standard()
+        }
     }
 
     pub(crate) const fn open_limits_attachment(&self) -> OpenLimits {
@@ -536,7 +539,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(mk),
             SealKeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &aad,
             &slot.wrapped_key,
         )?;
@@ -746,7 +749,7 @@ impl LocalVaultClient {
             epoch,
         )?;
         let pt = self
-            .open_cell(key_id, aad, cipher, &OpenLimits::standard())
+            .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
         match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::VALUE)? {
             Vgpm2Payload::Value(bytes) => Ok(bytes),
@@ -771,7 +774,7 @@ impl LocalVaultClient {
             epoch,
         )?;
         let pt = self
-            .open_cell(key_id, aad, cipher, &OpenLimits::standard())
+            .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
         match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::NOTES)? {
             Vgpm2Payload::Notes(text) => Ok(text),
@@ -798,7 +801,7 @@ impl LocalVaultClient {
             epoch,
         )?;
         let pt = self
-            .open_cell(key_id, aad, cipher, &OpenLimits::standard())
+            .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
         match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::FIELD)? {
             Vgpm2Payload::Field(text) => Ok(text),
@@ -845,7 +848,7 @@ impl LocalVaultClient {
             epoch,
         )?;
         let pt = self
-            .open_cell(key_id, aad, cipher, &OpenLimits::standard())
+            .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
         match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::CERTIFICATE)? {
             Vgpm2Payload::Certificate(body) => Ok(body),
@@ -870,7 +873,7 @@ impl LocalVaultClient {
             epoch,
         )?;
         let pt = self
-            .open_cell(key_id, aad, cipher, &OpenLimits::standard())
+            .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
         match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::KEY)? {
             Vgpm2Payload::Key(body) => Ok(body),

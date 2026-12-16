@@ -1365,6 +1365,11 @@ impl RemoteClient {
     /// (`POST .../secrets/{secret_id}/ssh-sign`). Private key material never
     /// leaves the server.
     ///
+    /// Prerequisite: `vault_id` must name a
+    /// `vaelguard_core::EncryptionMode::ServerSealed` vault. The server
+    /// cannot open or sign client-sealed (`ClientE2eeDouble`) material,
+    /// so callers must not expect this route to succeed for such vaults.
+    ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
     pub async fn ssh_sign(
@@ -1386,6 +1391,12 @@ impl RemoteClient {
     /// material. (Secret detail descriptors never carry field values, so
     /// the plain `public_key` field is read through the metadata-class
     /// field reveal route.)
+    ///
+    /// Prerequisite: `vault_id` must name a
+    /// `vaelguard_core::EncryptionMode::ServerSealed` vault; this
+    /// enumeration is the identity half of the server-side
+    /// [`Self::ssh_sign`] prerequisite and must not be relied on for
+    /// `ClientE2eeDouble` vaults.
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
@@ -1615,13 +1626,19 @@ impl RemoteClient {
             filename: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             media_type: Option<&'a str>,
-            data: String,
+            data: Zeroizing<String>,
         }
+        // Pre-size the base64 buffer to its exact encoded length so the
+        // encoding never reallocates an unzeroized `String` copy of the
+        // (secret) attachment bytes.
+        let mut encoded =
+            Zeroizing::new(String::with_capacity(data.expose().len().div_ceil(3) * 4));
+        B64.encode_string(data.expose(), &mut encoded);
         let body = AttachmentUpload {
             name,
             filename,
             media_type,
-            data: B64.encode(data.expose()),
+            data: encoded,
         };
         self.request_json(
             Method::POST,

@@ -40,17 +40,18 @@ vaelguard-store = { path = "../store", features = ["postgres"] }
   `DekEpochReseal` batch type.
 - **`sqlite`**: `vaelguard_store::sqlite::{SqliteVaultStore, OpenOptions,
   OpenError, open, open_with_options, open_with_pool}`, local-singleton
-  bootstrap (`bootstrap_local_sqlite`), schema rendering/migration entry
-  points, integrity/audit verification, `VACUUM INTO` backups, and RAM-only
-  `RamSqlitePool` / `VaultSqlitePool` support.
+  bootstrap (`bootstrap_local_sqlite` / `bootstrap_local_singleton`), schema
+  rendering/migration entry points, integrity/audit verification, `VACUUM INTO`
+  backups, and RAM-only `RamSqlitePool` / `VaultSqlitePool` support.
 - **`postgres`**: `vaelguard_store::postgres::{PostgresVaultStore, OpenOptions,
   OpenError, connect_postgres_url, open_url, open_with_pool}`, schema
   rendering and migration entry points.
 
 Both features can be enabled together. Driver-specific migration
 compatibility exports live under `sqlite::migrations` and
-`postgres::migrations`; schemas, migrations, and triggers remain owned by
-[`vaelguard-migrations`](../migrations/README.md).
+`postgres::migrations`; schemas and migrations remain owned by
+[`vaelguard-migrations`](../migrations/README.md) (Mark 2 has no per-dialect
+trigger files).
 
 ## Layout and invariants
 
@@ -83,9 +84,12 @@ The shared engine is modular under `store_impl/`:
   `view_count` increment and audit before release; `client_e2ee_double` and
   private keys rejected), and agent policies/tokens with atomic consume.
 - `audit_sync` — tamper-evident `vault_audit` hash chain, `vault_change_log`,
-  sync cursors, and `apply_dek_epoch_reseal_batch` (bounded, CAS-guarded,
+  sync cursors, `apply_dek_epoch_reseal_batch` (bounded, CAS-guarded,
   per distinct `seal_id`, live + historical rows, retiring the old epoch
-  only once nothing references it).
+  only once nothing references it), and the local-only FIPS-upgrade CAS
+  reseal helpers `reseal_local_unlock_slot` / `reseal_key_slot_wrapped`
+  (`ensure_local`-gated; missing slot → `NotFound`, row-version mismatch →
+  `PreconditionFailed`).
 
 `provider`, `dialect`, `params`, `rows`, and `tx_helpers` provide the
 dialect-neutral session, binding, decoding, and transaction plumbing;

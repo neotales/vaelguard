@@ -66,8 +66,12 @@ impl DaemonError {
             | Self::Conflict
             | Self::Client(ClientError::Conflict | ClientError::Store(StoreError::Conflict)) => 409,
             Self::KeyRevoked | Self::Client(ClientError::KeyRevoked) => 410,
-            Self::Locked(_) | Self::Client(ClientError::Locked | ClientError::VaultLocked) => 423,
-            Self::Unavailable(_) => 503,
+            Self::Client(ClientError::Store(StoreError::PreconditionFailed)) => 412,
+            Self::Locked(_) | Self::Client(ClientError::Locked) => 423,
+            Self::Client(
+                ClientError::Unsupported(_) | ClientError::Store(StoreError::Unsupported),
+            ) => 501,
+            Self::Unavailable(_) | Self::Client(ClientError::VaultLocked) => 503,
             Self::Io(_) | Self::Client(_) => 500,
         }
     }

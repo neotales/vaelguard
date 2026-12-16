@@ -1186,6 +1186,316 @@ async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
     }
 }
 
+/// Build a hand-sealed `VGDB1` FIPS container (known `local_mk`/DEK) whose
+/// inner DEK slot and/or secret cell are sealed under the standard
+/// (XChaCha20-Poly1305) config, so a steady-state FIPS-mode client can be
+/// pointed at non-FIPS inner envelopes. The container header, cipher
+/// suite, KDF policy, and unlock slot are all genuinely FIPS.
+#[allow(clippy::too_many_lines)]
+async fn build_manual_fips_container(
+    dir: &std::path::Path,
+    file_name: &str,
+    dek_slot_fips: bool,
+    cell_fips: bool,
+) -> (std::path::PathBuf, Id) {
+    use vaelguard_client::vgdb1_io::build_vgdb1_slots_from_rows;
+    use vaelguard_core::{
+        ActorKind, CreateSecretRequest, EncryptionMode, InstanceFlavor, KeyEpochLayer, KeyStatus,
+        PathSegment, PrincipalKind, ScopeStatus, SecretAddressWrite, SlotLayer, StoreFormat, Vault,
+        VaultKeyEpoch, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultScope, VaultSecret,
+        VaultSlug, VaultStore, Vgpm2Codec, Vgpm2Payload, WrappedDekBody, slot_for_optional,
+    };
+    use vaelguard_seal::{
+        ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE, HeaderExt,
+        KeyMaterial, SealConfig, VgEnvelope,
+    };
+    use vaelguard_store::sqlite::{
+        LocalSqliteBootstrap, OpenOptions, RamSqlitePool, VaultSqlitePool,
+        bootstrap_local_singleton, open_with_pool,
+    };
+
+    let local_mk = KeyBytes::new([0x11u8; 32]);
+    let dek = KeyBytes::new([0x22u8; 32]);
+    let scope_id = Id::now_v7();
+    let vault_id = Id::now_v7();
+    let dek_id = Id::now_v7();
+    let key_slot_id = Id::now_v7();
+    let unlock_slot_id = Id::now_v7();
+    let secret_id = Id::now_v7();
+    let seal_id = Id::now_v7();
+    let db_id = *unlock_slot_id.as_bytes();
+    let now = floor_micros(Timestamp::now_utc()).unwrap();
+
+    let dek_aad = ContextAad::key_slot(
+        scope_id,
+        vault_id,
+        SlotLayer::VaultDek,
+        key_slot_id,
+        dek_id,
+        1,
+        PrincipalKind::LocalMk,
+        scope_id,
+        None,
+    )
+    .expect("dek slot aad");
+    let dek_body = WrappedDekBody {
+        dek: KeyBytes::new(*dek.expose()),
+    }
+    .encode();
+    let dek_config = if dek_slot_fips {
+        SealConfig::symmetric_fips()
+    } else {
+        SealConfig::symmetric_default()
+    };
+    let wrapped_dek = VgEnvelope::seal(
+        &dek_config,
+        KeyMaterial::Symmetric(&local_mk),
+        &HeaderExt {
+            dek_id: Some(dek_id),
+            dek_epoch: Some(1),
+            slot_id: Some(key_slot_id),
+            ..HeaderExt::default()
+        },
+        &dek_aad,
+        dek_body.expose(),
+    )
+    .expect("seal dek slot");
+
+    let pool = RamSqlitePool::open_ram_new().await.expect("open ram pool");
+    let store = open_with_pool(
+        VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
+        OpenOptions {
+            store_format: StoreFormat::LocalSqlite,
+            ..OpenOptions::default()
+        },
+        false,
+    )
+    .await
+    .expect("open ram store");
+    let bootstrap = LocalSqliteBootstrap {
+        scope: VaultScope {
+            id: scope_id,
+            flavor: InstanceFlavor::User,
+            status: ScopeStatus::Active,
+            created_at: now,
+            updated_at: now,
+            row_version: 1,
+        },
+        vault: Vault {
+            id: vault_id,
+            scope_id,
+            slug: VaultSlug::parse("default").expect("valid slug"),
+            name: "Default".to_owned(),
+            description: None,
+            vault_kind: VaultKind::Personal,
+            encryption_mode: EncryptionMode::ServerSealed,
+            current_inner_key_id: dek_id,
+            current_outer_key_id: None,
+            rekey_required: false,
+            sync_seq: 0,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            row_version: 1,
+        },
+        epochs: vec![VaultKeyEpoch {
+            vault_id,
+            id: dek_id,
+            layer: KeyEpochLayer::Inner,
+            epoch: 1,
+            created_at: now,
+            retired_at: None,
+        }],
+        slots: vec![VaultKeySlot {
+            vault_id,
+            id: key_slot_id,
+            key_id: dek_id,
+            layer: KeyEpochLayer::Inner,
+            epoch: 1,
+            principal_kind: PrincipalKind::LocalMk,
+            principal_id: scope_id,
+            recipient_key_id: None,
+            wrapped_key: wrapped_dek,
+            status: KeyStatus::Active,
+            expires_at: None,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 1,
+        }],
+    };
+    bootstrap_local_singleton(store.provider(), false, false, &bootstrap)
+        .await
+        .expect("bootstrap manual container");
+
+    let pw = SecretBytes::from_slice(b"fips-cell-password-1");
+    let factors = [LocalFactorInput::Password(&pw)];
+    let (manifest, wrapped_mk) = combine_factors_and_seal_local_mk_fips(
+        &db_id,
+        unlock_slot_id,
+        1,
+        &local_mk,
+        &factors,
+        DEFAULT_FIPS_PBKDF2_ITERATIONS,
+    )
+    .expect("seal fips unlock slot");
+    store
+        .create_local_unlock_slot(&VaultLocalUnlockSlot {
+            id: unlock_slot_id,
+            slot_label: "slot1".to_owned(),
+            factor_manifest: manifest,
+            wrapped_local_mk: Some(wrapped_mk),
+            status: KeyStatus::Active,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 1,
+        })
+        .await
+        .expect("insert unlock slot");
+
+    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(
+        b"fips-cell-secret-value",
+    )))
+    .expect("encode cell");
+    let cell_aad = ContextAad::secret_value(scope_id, vault_id, secret_id, seal_id, dek_id, 1)
+        .expect("cell aad");
+    let cell_config = if cell_fips {
+        SealConfig::symmetric_fips()
+    } else {
+        SealConfig::symmetric_default()
+    };
+    let value_cipher = VgEnvelope::seal(
+        &cell_config,
+        KeyMaterial::Symmetric(&dek),
+        &HeaderExt {
+            dek_id: Some(dek_id),
+            dek_epoch: Some(1),
+            ..HeaderExt::default()
+        },
+        &cell_aad,
+        encoded.expose(),
+    )
+    .expect("seal secret cell");
+    let leaf = PathSegment::parse("fips-cell").expect("valid leaf");
+    let secret = VaultSecret {
+        id: secret_id,
+        vault_id,
+        group_id: None,
+        group_slot: slot_for_optional(None),
+        leaf_key: leaf.clone(),
+        secret_type: "login".to_owned(),
+        template_revision: 1,
+        url: None,
+        url_origin: None,
+        username: None,
+        sort_order: 0,
+        icon_id: None,
+        row_version: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+        expires_at: None,
+        disabled: false,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(scope_id),
+        updated_by_kind: ActorKind::User,
+        updated_by_id: Some(scope_id),
+        value_cipher,
+        value_seal_id: seal_id,
+        value_key_id: dek_id,
+        value_outer_key_id: None,
+        notes_cipher: None,
+        notes_seal_id: None,
+        notes_key_id: None,
+        notes_outer_key_id: None,
+    };
+    secret.validate().expect("valid secret row");
+    store
+        .create_secret(CreateSecretRequest {
+            scope_id,
+            secret,
+            address: SecretAddressWrite::ByGroup {
+                group_id: None,
+                leaf_key: leaf,
+            },
+            fields: Vec::new(),
+            tags: Vec::new(),
+            audit: None,
+        })
+        .await
+        .expect("insert secret row");
+
+    let slot_rows = store
+        .list_local_unlock_slots()
+        .await
+        .expect("list unlock slots");
+    let sqlite_bytes = pool.snapshot_bytes().await.expect("snapshot sqlite");
+    let (_, unlock_slots) =
+        build_vgdb1_slots_from_rows(&slot_rows, &[], Some(db_id), true, Vgdb1KdfPolicy::Fips)
+            .expect("build header slots");
+    let sealed = vaelguard_seal::seal_vgdb1_container(
+        &vaelguard_seal::Vgdb1SealParams {
+            flags: VGDB1_FLAG_FIPS_MODE,
+            cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
+            kdf_policy: Vgdb1KdfPolicy::Fips,
+            chunk_size: DEFAULT_VGDB1_CHUNK_SIZE,
+            db_id,
+            generation: 1,
+            unlock_slots,
+        },
+        &local_mk,
+        &sqlite_bytes,
+    )
+    .expect("seal fips container");
+    let path = dir.join(file_name);
+    std::fs::write(&path, sealed).expect("write container");
+    drop(store);
+    pool.close_and_zeroize();
+    (path, secret_id)
+}
+
+#[tokio::test]
+async fn fips_mode_client_fails_closed_on_non_fips_dek_slot_and_secret_cell() {
+    let dir = canonical_tempdir().unwrap();
+    let pw = SecretBytes::from_slice(b"fips-cell-password-1");
+    let factors = [LocalFactorInput::Password(&pw)];
+
+    // Case 1: non-FIPS DEK slot envelope inside a FIPS container/client.
+    let (path_dek, secret_dek) =
+        build_manual_fips_container(dir.path(), "fips-dek-standard.vgdb", false, false).await;
+    let client_dek = LocalVaultClient::unlock_with_options(&path_dek, None, &factors, false, true)
+        .await
+        .expect("FIPS unlock slot and container must open");
+    assert!(client_dek.is_fips_mode());
+    let dek_err = client_dek
+        .reveal_secret(secret_dek)
+        .await
+        .expect_err("non-FIPS DEK slot must fail closed in FIPS mode");
+    assert!(
+        matches!(dek_err, ClientError::FipsDisallowed(_)),
+        "expected FipsDisallowed for non-FIPS DEK slot, got {dek_err:?}"
+    );
+    drop(client_dek);
+
+    // Case 2: FIPS DEK slot, but the secret cell itself is non-FIPS.
+    let (path_cell, secret_cell) =
+        build_manual_fips_container(dir.path(), "fips-cell-standard.vgdb", true, false).await;
+    let client_cell =
+        LocalVaultClient::unlock_with_options(&path_cell, None, &factors, false, true)
+            .await
+            .expect("FIPS unlock slot and container must open");
+    assert!(client_cell.is_fips_mode());
+    let cell_err = client_cell
+        .reveal_secret(secret_cell)
+        .await
+        .expect_err("non-FIPS secret cell must fail closed in FIPS mode");
+    assert!(
+        matches!(cell_err, ClientError::FipsDisallowed(_)),
+        "expected FipsDisallowed for non-FIPS secret cell, got {cell_err:?}"
+    );
+}
+
 // On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
 fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
     #[cfg(target_os = "macos")]

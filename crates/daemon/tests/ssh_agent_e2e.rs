@@ -18,9 +18,11 @@ use tokio::sync::Mutex as TokioMutex;
 use vaelguard_client::{InMemoryClipboard, LocalVaultClient};
 use vaelguard_core::api::{
     Base64Bytes, CreateSecretDto, ListSecretsResponseDto, SecretDetailDto, SecretFieldDto,
-    SecretSummaryDto, SshSignResponseDto, WireSecretBytes,
+    SecretSummaryDto, SshSignResponseDto, VaultDto, WireSecretBytes,
 };
-use vaelguard_core::{FieldTypeHint, Id, KeyKind, KeyUsage, SecretBytes, SecretText};
+use vaelguard_core::{
+    EncryptionMode, FieldTypeHint, Id, KeyKind, KeyUsage, SecretBytes, SecretText, VaultKind,
+};
 use vaelguard_daemon::protocol::SecretWriteInput;
 use vaelguard_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonRequest, DaemonResponse, DaemonServer,
@@ -295,6 +297,10 @@ async fn local_vgdb_ssh_agent_e2e() {
         "attach debug must redact: {attach_dbg}"
     );
     assert!(!attach_dbg.contains("super-secret-api-key-value"));
+    assert!(
+        !attach_dbg.contains("127.0.0.1:1"),
+        "attach debug must redact base_url: {attach_dbg}"
+    );
 
     let status = human.ssh_agent_status().await.expect("ssh-agent status");
     assert!(status.enabled);
@@ -543,10 +549,31 @@ async fn local_vgdb_ssh_agent_e2e() {
 
 struct MockRemoteState {
     vault_id: Id,
+    e2ee_vault_id: Id,
     secret_id: Id,
     pem: String,
     line: String,
     paths: Arc<TokioMutex<Vec<String>>>,
+}
+
+fn mock_vault_dto(vault_id: Id, encryption_mode: EncryptionMode) -> VaultDto {
+    VaultDto {
+        id: vault_id,
+        scope_id: Id::now_v7(),
+        slug: "default".to_owned(),
+        name: "Mock Vault".to_owned(),
+        description: None,
+        vault_kind: VaultKind::Personal,
+        encryption_mode,
+        current_inner_key_id: Id::now_v7(),
+        current_outer_key_id: None,
+        rekey_required: false,
+        sync_seq: 0,
+        created_at: FIXED_TS.to_owned(),
+        updated_at: FIXED_TS.to_owned(),
+        deleted_at: None,
+        row_version: 1,
+    }
 }
 
 fn remote_summary(state: &MockRemoteState) -> SecretSummaryDto {
@@ -641,6 +668,18 @@ async fn handle_mock_connection(mut stream: tokio::net::TcpStream, state: Arc<Mo
     let vault_seg = format!("/api/v1/vaults/{}/secrets", state.vault_id);
     let secret_seg = format!("{vault_seg}/{}", state.secret_id);
 
+    if method == "GET" && path == format!("/api/v1/vaults/{}", state.vault_id) {
+        let dto = mock_vault_dto(state.vault_id, EncryptionMode::ServerSealed);
+        let json = serde_json::to_vec(&dto).expect("encode vault");
+        write_http_json(&mut stream, "200 OK", &json).await;
+        return;
+    }
+    if method == "GET" && path == format!("/api/v1/vaults/{}", state.e2ee_vault_id) {
+        let dto = mock_vault_dto(state.e2ee_vault_id, EncryptionMode::ClientE2eeDouble);
+        let json = serde_json::to_vec(&dto).expect("encode e2ee vault");
+        write_http_json(&mut stream, "200 OK", &json).await;
+        return;
+    }
     if method == "POST" && path == format!("{secret_seg}/ssh-sign") {
         let value: serde_json::Value =
             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -707,6 +746,7 @@ async fn remote_ssh_agent_e2e_via_mock_api() {
     let wire = wire_blob_from_line(&line);
     let state = Arc::new(MockRemoteState {
         vault_id: Id::now_v7(),
+        e2ee_vault_id: Id::now_v7(),
         secret_id: Id::now_v7(),
         pem: pem.clone(),
         line: line.clone(),
@@ -755,6 +795,46 @@ async fn remote_ssh_agent_e2e_via_mock_api() {
     assert!(
         matches!(ttl_err, DaemonError::InvalidInput(_)),
         "got {ttl_err:?}"
+    );
+
+    // TTL above the 86400 bound is rejected outright (no silent clamp).
+    let oversized_ttl_err = human
+        .request(&DaemonRequest::SshAgentAttachRemote {
+            base_url: base_url.clone(),
+            vault_id: state.vault_id,
+            api_key: None,
+            lease_ttl_secs: 86_401,
+        })
+        .await
+        .expect_err("attach with ttl > 86400 must fail");
+    assert!(
+        matches!(oversized_ttl_err, DaemonError::InvalidInput(_)),
+        "got {oversized_ttl_err:?}"
+    );
+
+    // A ClientE2eeDouble vault must be rejected: the server prerequisite
+    // check fetches the vault and refuses non-ServerSealed modes.
+    let e2ee_err = human
+        .ssh_agent_attach_remote(
+            &base_url,
+            state.e2ee_vault_id,
+            Some(SecretText::new("test-api-key-123")),
+            900,
+        )
+        .await
+        .expect_err("attach of ClientE2eeDouble vault must be rejected");
+    assert!(
+        matches!(e2ee_err, DaemonError::InvalidInput(_)),
+        "got {e2ee_err:?}"
+    );
+    assert_eq!(
+        human
+            .ssh_agent_status()
+            .await
+            .expect("status after e2ee rejection")
+            .remote_sessions
+            .len(),
+        0
     );
 
     human

@@ -423,7 +423,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     assert_eq!(hotp_counter(revealed_field(&revealed, "hotp")), 9);
 
     // 6. Attachment put/reveal/delete.
-    let large_payload = (0..512u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let large_payload = vec![0xA5u8; 160 * 1024];
     let att_meta = client
         .put_secret_attachment(
             item.id,

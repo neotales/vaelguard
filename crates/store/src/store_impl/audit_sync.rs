@@ -13,7 +13,8 @@ use super::{DbapiVaultStore, DialectExec, append_audit_opt, cas_check, row_limit
 use crate::params::{bytes, id, map_db_error, opt_id, ts_p, u64_p};
 use crate::provider::{DialectTx, VaultSessionProvider};
 use crate::rows::{
-    row_to_attachment_blob, row_to_audit, row_to_change_log, row_to_local_unlock_slot,
+    row_to_attachment_blob, row_to_audit, row_to_change_log, row_to_key_slot,
+    row_to_local_unlock_slot,
 };
 use crate::tx_helpers::{append_audit_row, lock_vault_meta};
 
@@ -270,6 +271,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         wrapped_key: &[u8],
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        self.ensure_local()?;
         if wrapped_key.len() < 62
             || slot_id == vaelguard_core::ROOT_UUID
             || vault_id == vaelguard_core::ROOT_UUID
@@ -279,6 +281,24 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
+        let existing = tx
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_slot")
+                    .select_all()
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq("id", id(slot_id).value().clone()),
+                row_limit(1),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let existing_slot = row_to_key_slot(&existing)?;
+        if existing_slot.vault_id != vault_id || existing_slot.id != slot_id {
+            return Err(StoreError::NotFound);
+        }
+        if existing_slot.row_version != expected_row_version {
+            return Err(StoreError::PreconditionFailed);
+        }
         let params = [
             bytes(wrapped_key),
             ts_p(now)?,

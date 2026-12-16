@@ -578,7 +578,7 @@ fn parse_ssh_alg(raw: &str) -> Result<SshKeyAlg, CliError> {
 }
 
 /// Decode `OPENSSH PRIVATE KEY` PEM armor leniently (any line length).
-fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Vec<u8>, CliError> {
+fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let err = || CliError::InvalidArgs("invalid OPENSSH PRIVATE KEY PEM".to_owned());
     let text = std::str::from_utf8(pem_bytes).map_err(|_| err())?;
     let trimmed = text.trim();
@@ -588,7 +588,10 @@ fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Vec<u8>, CliError> {
     let body = rest
         .strip_suffix("-----END OPENSSH PRIVATE KEY-----")
         .ok_or_else(err)?;
-    let mut compact = String::with_capacity(body.len());
+    // The compact base64 body is an encoding of private key material:
+    // keep it in a pre-sized zeroizing buffer (exact `body` capacity, so
+    // stripping whitespace can never reallocate an unzeroized copy).
+    let mut compact = Zeroizing::new(String::with_capacity(body.len()));
     for c in body.chars() {
         if !c.is_whitespace() {
             compact.push(c);
@@ -597,7 +600,15 @@ fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Vec<u8>, CliError> {
     if compact.is_empty() {
         return Err(err());
     }
-    B64.decode(compact.as_bytes()).map_err(|_| err())
+    // Decode into a pre-sized zeroizing buffer sized by the base64
+    // length estimate (no reallocating bare `Vec<u8>` intermediate).
+    let estimated = (compact.len() / 4) * 3 + 3;
+    let mut decoded = Zeroizing::new(vec![0u8; estimated]);
+    let written = B64
+        .decode_slice(compact.as_bytes(), &mut decoded)
+        .map_err(|_| err())?;
+    decoded.truncate(written);
+    Ok(decoded)
 }
 
 /// Canonical `KeyBody.algorithm` for a private SSH import.
@@ -632,9 +643,18 @@ fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CliError> {
 }
 
 fn openssh_pem_wrap(der: &[u8]) -> Zeroizing<Vec<u8>> {
-    let encoded = B64.encode(der);
-    let mut out = String::with_capacity(encoded.len() + 128);
-    out.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    const HEADER: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\n";
+    const FOOTER: &str = "-----END OPENSSH PRIVATE KEY-----\n";
+    // Base64 of the DER (private key material) goes into a pre-sized
+    // zeroizing string at its exact encoded length — never a bare,
+    // reallocating `String` intermediate.
+    let mut encoded = Zeroizing::new(String::with_capacity(der.len().div_ceil(3) * 4));
+    B64.encode_string(der, &mut encoded);
+    let newline_count = encoded.len().div_ceil(70);
+    let mut out = Zeroizing::new(String::with_capacity(
+        HEADER.len() + encoded.len() + newline_count + FOOTER.len(),
+    ));
+    out.push_str(HEADER);
     let mut idx = 0;
     while idx < encoded.len() {
         let end = (idx + 70).min(encoded.len());
@@ -642,8 +662,9 @@ fn openssh_pem_wrap(der: &[u8]) -> Zeroizing<Vec<u8>> {
         out.push('\n');
         idx = end;
     }
-    out.push_str("-----END OPENSSH PRIVATE KEY-----\n");
-    Zeroizing::new(out.into_bytes())
+    out.push_str(FOOTER);
+    let inner = std::mem::take(&mut *out);
+    Zeroizing::new(inner.into_bytes())
 }
 
 fn encode_openssh_ed25519_pem(
@@ -655,7 +676,12 @@ fn encode_openssh_ed25519_pem(
     let mut priv_key = Zeroizing::new(Vec::with_capacity(64));
     priv_key.extend_from_slice(seed.expose());
     priv_key.extend_from_slice(vk.as_bytes());
-    let mut section = Vec::new();
+    // `section` embeds the private key: pre-size the zeroizing buffer to
+    // its exact upper bound (checkints + alg + pubkey + privkey + comment
+    // + padding) so it never reallocates.
+    let mut section = Zeroizing::new(Vec::with_capacity(
+        8 + (4 + b"ssh-ed25519".len()) + (4 + 32) + (4 + 64) + (4 + comment.len()) + 8,
+    ));
     let mut check = Zeroizing::new([0u8; 4]);
     let _ = getrandom::fill(&mut *check);
     section.extend_from_slice(&*check);
@@ -684,13 +710,22 @@ fn encode_openssh_p256_pem(
         ));
     }
     let d = strip_leading_zero_bytes(scalar.expose());
-    let mut mpint = Vec::with_capacity(d.len() + 1);
+    let mut mpint = Zeroizing::new(Vec::with_capacity(d.len() + 1));
     if d.first().is_some_and(|b| b & 0x80 != 0) {
         mpint.push(0);
     }
     mpint.extend_from_slice(d);
 
-    let mut section = Vec::new();
+    // Pre-sized zeroizing `section` (embeds the scalar in `mpint`):
+    // checkints + alg + curve + point + mpint + comment + padding.
+    let mut section = Zeroizing::new(Vec::with_capacity(
+        8 + (4 + b"ecdsa-sha2-nistp256".len())
+            + (4 + b"nistp256".len())
+            + (4 + point.len())
+            + (4 + mpint.len())
+            + (4 + comment.len())
+            + 8,
+    ));
     let mut check = Zeroizing::new([0u8; 4]);
     let _ = getrandom::fill(&mut *check);
     section.extend_from_slice(&*check);
@@ -713,7 +748,18 @@ fn finish_openssh_section(section: &mut Vec<u8>) {
 }
 
 fn openssh_wire_pem(pub_blob: &[u8], priv_section: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let mut wire = Vec::new();
+    // `wire` embeds the private section: pre-size the zeroizing buffer
+    // exactly (magic + cipher/kdf/kdf_options strings + key count +
+    // public blob string + private section string).
+    let mut wire = Zeroizing::new(Vec::with_capacity(
+        b"openssh-key-v1\0".len()
+            + (4 + 4)
+            + (4 + 4)
+            + 4
+            + 4
+            + (4 + pub_blob.len())
+            + (4 + priv_section.len()),
+    ));
     wire.extend_from_slice(b"openssh-key-v1\0");
     ssh_string(&mut wire, b"none")?;
     ssh_string(&mut wire, b"none")?;

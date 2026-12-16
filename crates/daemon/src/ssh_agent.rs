@@ -199,6 +199,11 @@ pub fn decode_ssh_agent_request(payload: &[u8]) -> Result<SshAgentRequest, Daemo
     if payload.is_empty() {
         return Err(DaemonError::Protocol("ssh-agent payload is empty"));
     }
+    if payload.len() > MAX_SSH_AGENT_FRAME_BYTES {
+        return Err(DaemonError::Protocol(
+            "ssh-agent payload exceeds frame bound",
+        ));
+    }
     let opcode = payload[0];
     match opcode {
         SSH_AGENTC_REQUEST_IDENTITIES => {
@@ -372,6 +377,12 @@ mod tests {
         );
         assert!(decode_ssh_agent_request(&[SSH_AGENTC_REQUEST_IDENTITIES, 0]).is_err());
         assert!(decode_ssh_agent_request(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_rejects_oversized_payload_before_dispatch() {
+        let oversized = vec![255u8; MAX_SSH_AGENT_FRAME_BYTES + 1];
+        assert!(decode_ssh_agent_request(&oversized).is_err());
     }
 
     #[test]

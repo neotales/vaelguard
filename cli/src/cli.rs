@@ -2777,7 +2777,7 @@ fn ssh_agent_cmd() -> Command {
                         .long("ttl")
                         .required(true)
                         .value_name("SECS")
-                        .value_parser(clap::value_parser!(u64))
+                        .value_parser(clap::value_parser!(u64).range(0..=86400))
                         .help("Lease TTL in seconds; 0 revokes"),
                 ),
         )

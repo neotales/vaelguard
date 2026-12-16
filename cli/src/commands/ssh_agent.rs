@@ -12,7 +12,9 @@ use clap::ArgMatches;
 use serde::Serialize;
 use vaelguard::error::CliError;
 use vaelguard_core::Id;
-use vaelguard_daemon::{DaemonClient, SshAgentStatus, ssh_agent_socket_path};
+#[cfg(unix)]
+use vaelguard_daemon::ssh_agent_socket_path;
+use vaelguard_daemon::{DaemonClient, SshAgentStatus};
 
 use crate::commands::resolve_runtime_dir;
 use crate::factors::{MAX_PASSWORD_STDIN_BYTES, read_env_secret_text, read_stdin_text};
@@ -42,6 +44,7 @@ struct SshAgentIdentityOut {
 }
 
 /// Handle `vaelguard ssh-agent <subcommand>`.
+#[allow(clippy::too_many_lines)]
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("status", _)) => {
@@ -76,11 +79,22 @@ pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(
             })
         }
         Some(("env", _)) => {
-            let runtime_dir = resolve_runtime_dir(root)?;
-            let path = ssh_agent_socket_path(&runtime_dir);
-            let quoted = posix_single_quote(&path)?;
-            println!("export SSH_AUTH_SOCK={quoted}");
-            Ok(())
+            #[cfg(not(unix))]
+            {
+                Err(CliError::Client(
+                    vaelguard_client::ClientError::Unsupported(
+                        "ssh-agent env requires Unix sockets",
+                    ),
+                ))
+            }
+            #[cfg(unix)]
+            {
+                let runtime_dir = resolve_runtime_dir(root)?;
+                let path = ssh_agent_socket_path(&runtime_dir);
+                let quoted = posix_single_quote(&path)?;
+                println!("export SSH_AUTH_SOCK={quoted}");
+                Ok(())
+            }
         }
         Some(("list", _)) => handle_list(root, json).await,
         Some(("attach-remote", args)) => handle_attach_remote(root, args, json).await,
@@ -108,6 +122,11 @@ pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(
                 .get_one::<u64>("ttl")
                 .copied()
                 .ok_or_else(|| CliError::InvalidArgs("--ttl is required".to_owned()))?;
+            if ttl > 86_400 {
+                return Err(CliError::InvalidArgs(
+                    "--ttl must be within 0..=86400 seconds".to_owned(),
+                ));
+            }
             let db_path: Option<PathBuf> =
                 match args.get_one::<PathBuf>("db") {
                     Some(p) => Some(std::fs::canonicalize(p).map_err(|_| {
@@ -133,6 +152,7 @@ pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(
 }
 
 /// Quote `path` as a POSIX single-quoted shell token (`'...'` with `'\''` escapes).
+#[allow(dead_code)]
 fn posix_single_quote(path: &std::path::Path) -> Result<String, CliError> {
     let raw = path.to_str().ok_or_else(|| {
         CliError::InvalidArgs("ssh-agent socket path is not valid UTF-8".to_owned())
