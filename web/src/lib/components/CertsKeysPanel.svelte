@@ -11,7 +11,13 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { humanize } from '#lib/hierarchy';
-	import { copySecretToClipboard, SecretBuffer, wipeBuffers } from '#lib/secret-buffer';
+	import {
+		copySecretToClipboard,
+		createAutoWipeTimer,
+		DEFAULT_REVEAL_WIPE_MS,
+		SecretBuffer,
+		wipeBuffers
+	} from '#lib/secret-buffer';
 	import {
 		createCert,
 		createKey,
@@ -62,9 +68,9 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 	const textareaClass =
-		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	const KEY_USAGES: KeyUsage[] = ['ssh', 'tls', 'signing', 'symmetric', 'age', 'pgp'];
 	const KEY_KINDS: KeyKind[] = [
@@ -113,6 +119,8 @@
 	let privateBuffer = $state<SecretBuffer | null>(null);
 	let confirmRevokeKey = $state(false);
 	let confirmDeleteKey = $state(false);
+	let clearChain = $state(false);
+	let privateRemainingSecs = $state(0);
 
 	// Shared create/edit form state
 	let formOpen = $state(false);
@@ -191,6 +199,8 @@
 	}
 
 	function wipeBuffersLocal() {
+		wipeTimer.cancel();
+		privateRemainingSecs = 0;
 		wipeBuffers([certLeafBuffer, privateBuffer, privateInputBuffer]);
 		certLeafBuffer = null;
 		privateBuffer = null;
@@ -200,6 +210,21 @@
 	function wipeAllBuffers() {
 		wipeBuffersLocal();
 	}
+
+	const wipeTimer = createAutoWipeTimer(
+		DEFAULT_REVEAL_WIPE_MS,
+		(secs) => {
+			privateRemainingSecs = secs;
+		},
+		() => {
+			wipeBuffers([privateBuffer]);
+			privateBuffer = null;
+			privateRemainingSecs = 0;
+			const msg = 'Private key was hidden and wiped after 30 seconds.';
+			noticeMsg = msg;
+			onannounce(msg);
+		}
+	);
 
 	function resetSelection() {
 		wipeBuffersLocal();
@@ -212,6 +237,7 @@
 		formOpen = false;
 		editingId = null;
 		shareOpen = false;
+		clearChain = false;
 	}
 
 	async function loadList() {
@@ -282,6 +308,7 @@
 	function openCreate() {
 		wipeBuffersLocal();
 		editingId = null;
+		clearChain = false;
 		formOpen = true;
 		if (domain === 'cert') {
 			certForm = {
@@ -320,6 +347,7 @@
 	function openEditCert() {
 		if (!selectedCert) return;
 		wipeBuffersLocal();
+		clearChain = false;
 		certChain = [];
 		editingId = selectedCert.id;
 		formOpen = true;
@@ -346,6 +374,16 @@
 		wipeBuffersLocal();
 		editingId = selectedKey.id;
 		formOpen = true;
+		let editablePublicBlob = selectedKey.public_blob ?? '';
+		if (editablePublicBlob !== '') {
+			try {
+				const decoded = SecretBuffer.fromBase64(editablePublicBlob);
+				editablePublicBlob = decoded.toUtf8();
+				decoded.wipe();
+			} catch {
+				// Keep the stored representation when it is not base64 text.
+			}
+		}
 		keyForm = {
 			name: selectedKey.name,
 			description: selectedKey.description ?? '',
@@ -354,7 +392,7 @@
 			visibility: selectedKey.visibility,
 			algorithm: selectedKey.algorithm,
 			fingerprint: selectedKey.fingerprint,
-			publicBlob: selectedKey.public_blob ?? '',
+			publicBlob: editablePublicBlob,
 			comment: selectedKey.comment ?? '',
 			expiresAt: selectedKey.expires_at ?? '',
 			disabled: selectedKey.disabled
@@ -381,6 +419,7 @@
 				.split('\n')
 				.map((line) => line.trim())
 				.filter((line) => line !== '');
+			const chainForUpdate = certForm.chainText.trim() === '' && !clearChain ? undefined : chain;
 			if (editingId && selectedCert) {
 				const detail = await updateCert(vaultId, editingId, {
 					expected_row_version: selectedCert.row_version,
@@ -395,7 +434,7 @@
 					not_after: certForm.notAfter.trim(),
 					key_id: certForm.keyId === '' ? undefined : certForm.keyId,
 					leaf: certForm.leaf.trim() === '' ? undefined : certForm.leaf,
-					chain,
+					chain: chainForUpdate,
 					expires_at: certForm.expiresAt.trim() === '' ? undefined : certForm.expiresAt.trim(),
 					disabled: certForm.disabled
 				});
@@ -502,8 +541,17 @@
 			const detail = await getCert(vaultId, selectedCert.id);
 			selectedCert = detail.cert;
 			wipeBuffers([certLeafBuffer]);
-			certLeafBuffer = detail.leaf === undefined ? null : SecretBuffer.fromUtf8(detail.leaf);
-			certChain = [...detail.chain];
+			certLeafBuffer = detail.leaf === undefined ? null : SecretBuffer.fromBase64(detail.leaf);
+			certChain = detail.chain.map((entry) => {
+				try {
+					const decoded = SecretBuffer.fromBase64(entry);
+					const text = decoded.toUtf8();
+					decoded.wipe();
+					return text;
+				} catch {
+					return entry;
+				}
+			});
 			if (certLeafBuffer === null) {
 				noticeMsg = 'This certificate has no public leaf material to show.';
 			}
@@ -528,6 +576,7 @@
 			const revealed = await revealKey(vaultId, selectedKey.id);
 			wipeBuffers([privateBuffer]);
 			privateBuffer = revealed.private_key;
+			if (privateBuffer !== null) wipeTimer.start();
 			if (privateBuffer === null) {
 				noticeMsg = 'This key has no private material to show.';
 			}
@@ -539,6 +588,8 @@
 	}
 
 	function hidePrivateKey() {
+		wipeTimer.cancel();
+		privateRemainingSecs = 0;
 		wipeBuffers([privateBuffer]);
 		privateBuffer = null;
 	}
@@ -684,7 +735,7 @@
 								>
 									<span class="truncate text-sm font-medium">{key.name}</span>
 									<span class="truncate text-xs text-muted-foreground">
-										{humanize(key.key_usage)} · {key.visibility}
+										{humanize(key.key_usage)} · {humanize(key.visibility)}
 										{#if key.revoked_at}
 											· revoked
 										{/if}
@@ -805,7 +856,13 @@
 								rows={3}
 								spellcheck={false}
 								bind:value={certForm.chainText}
-								disabled={busy}></textarea>
+								disabled={busy || clearChain}></textarea>
+							{#if editingId}
+								<label class="flex items-center gap-2 text-sm">
+									<input type="checkbox" bind:checked={clearChain} disabled={busy} />
+									Clear chain
+								</label>
+							{/if}
 						</div>
 						<div class="flex flex-wrap gap-2">
 							<Button type="submit" disabled={busy}>
@@ -986,7 +1043,11 @@
 						</div>
 						<div>
 							<dt class="text-muted-foreground">Paired key</dt>
-							<dd class="font-mono break-all">{selectedCert.key_id ?? '—'}</dd>
+							<dd class="break-all">
+								{keysForPairing.find((key) => key.id === selectedCert?.key_id)?.name ??
+									selectedCert?.key_id ??
+									'—'}
+							</dd>
 						</div>
 						{#if selectedCert.description}
 							<div class="sm:col-span-2">
@@ -1144,6 +1205,15 @@
 							<div class="sm:col-span-2">
 								<dt class="text-muted-foreground">Public key</dt>
 								<dd class="font-mono break-all whitespace-pre-wrap">{selectedKey.public_blob}</dd>
+								<Button
+									type="button"
+									size="xs"
+									variant="outline"
+									class="mt-1"
+									onclick={() => void copyValue('public key', selectedKey!.public_blob!)}
+								>
+									Copy public key
+								</Button>
 							</div>
 						{/if}
 						{#if selectedKey.description}
@@ -1163,6 +1233,11 @@
 							<div class="flex flex-col gap-2">
 								<pre
 									class="max-h-64 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{privateBuffer.toBase64()}</pre>
+								{#if privateRemainingSecs > 0}
+									<p class="text-xs text-muted-foreground" role="status">
+										Hides in {privateRemainingSecs}s
+									</p>
+								{/if}
 								<div class="flex flex-wrap gap-2">
 									<Button
 										type="button"
@@ -1196,7 +1271,7 @@
 						<Button type="button" size="sm" variant="outline" disabled={busy} onclick={openEditKey}>
 							Edit
 						</Button>
-						{#if sharingAvailable && !selectedKey.revoked_at}
+						{#if sharingAvailable && !selectedKey.revoked_at && selectedKey.visibility === 'public' && selectedKey.public_blob !== null}
 							<Button
 								type="button"
 								size="sm"

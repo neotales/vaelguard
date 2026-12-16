@@ -5,6 +5,7 @@
 	 * `buildSearchQuery` (via `searchItems`).
 	 */
 	import { onMount } from 'svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import { humanize } from '#lib/hierarchy';
 	import {
 		describeVaultError,
@@ -22,9 +23,9 @@
 	} = $props();
 
 	const selectClass =
-		'h-9 rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-9 rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 	const inputClass =
-		'h-9 rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-9 rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	let query = $state('');
 	let kind = $state('');
@@ -116,15 +117,9 @@
 				aria-label="Search all vaults and remote stores"
 				bind:value={query}
 				placeholder="Search keys, names, and tags…"
-				class="h-10 min-w-48 flex-1 rounded-md border border-input px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+				class="h-10 min-w-48 flex-1 rounded-md border [border-width:var(--vael-border-width,1px)] border-input bg-[var(--vael-bg-input)] px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 			/>
-			<button
-				type="submit"
-				class="h-10 rounded-md border border-border px-4 text-sm font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
-				disabled={busy}
-			>
-				Search
-			</button>
+			<Button type="submit" size="lg" class="h-10 px-4" disabled={busy}>Search</Button>
 		</div>
 		<details>
 			<summary
@@ -152,7 +147,7 @@
 					Status
 					<select class={selectClass} bind:value={status}>
 						<option value="">All</option>
-						<option value="live">Live</option>
+						<option value="live">Active</option>
 						<option value="disabled">Disabled</option>
 						<option value="trashed">Trashed</option>
 						<option value="expired">Expired</option>

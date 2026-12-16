@@ -93,7 +93,7 @@
 				aria-label="Color theme"
 				value={theme}
 				onchange={(event) => ontheme(event.currentTarget.value as ThemeId)}
-				class="max-w-40 rounded-md border border-border bg-background px-2 py-1 text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+				class="max-w-40 rounded-md border [border-width:var(--vael-border-width,1px)] border-border bg-[var(--vael-bg-input)] px-2 py-1 text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 			>
 				{#each VAEL_THEMES as option (option.id)}<option value={option.id}>
 						{option.name}

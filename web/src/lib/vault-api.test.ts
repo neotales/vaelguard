@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeBytesToBase64, SecretBuffer } from './secret-buffer.ts';
+import { encodeBytesToBase64, encodeUtf8ToBase64, SecretBuffer } from './secret-buffer.ts';
 import {
 	ACCESS_CAPABILITIES,
 	API_KEY_SCOPES,
 	certKeyUiEnabled,
 	classifyRevealFieldValueKind,
+	createCert,
+	createKey,
 	createMemberShare,
 	createSecret,
 	deleteSecret,
@@ -18,6 +20,8 @@ import {
 	redeemMemberShare,
 	setSecretTags,
 	sshSignSecret,
+	updateCert,
+	updateKey,
 	updateSecret,
 	VAULT_CAPABILITIES,
 	wipeRevealedSecret,
@@ -412,4 +416,51 @@ void test('client: delete, tags, ssh-sign, share redeem and resolve keep secrets
 		assert.equal(field.counter, 9);
 		field.code.wipe();
 	}
+});
+
+void test('client: cert and key payloads base64-encode leaf, chain and public_blob', async () => {
+	reset(() => jsonResponse({ cert: { id: 'c1' }, chain: [], id: 'k1', name: 'key-1' }));
+	const leafPem = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+	const chainPem = '-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----';
+	const publicBlob = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 comment';
+
+	await createCert('vault-1', {
+		name: 'leaf-cert',
+		encoding: 'pem',
+		subject: 'CN=example.test',
+		issuer: 'CN=ca.test',
+		serial: '01',
+		not_before: '2026-01-01T00:00:00Z',
+		not_after: '2027-01-01T00:00:00Z',
+		leaf: leafPem,
+		chain: [chainPem]
+	});
+	assert.equal(calls[0].url, '/api/v1/vaults/vault-1/certs');
+	assert.equal(bodyJson(calls[0].init).leaf, encodeUtf8ToBase64(leafPem));
+	assert.deepEqual(bodyJson(calls[0].init).chain, [encodeUtf8ToBase64(chainPem)]);
+
+	await updateCert('vault-1', 'c1', {
+		expected_row_version: 2,
+		leaf: leafPem
+	});
+	assert.equal(calls[1].init.method, 'PATCH');
+	assert.equal(bodyJson(calls[1].init).leaf, encodeUtf8ToBase64(leafPem));
+	assert.equal('chain' in bodyJson(calls[1].init), false);
+
+	await createKey('vault-1', {
+		name: 'signing-key',
+		key_usage: 'ssh',
+		visibility: 'public',
+		algorithm: 'ssh-ed25519',
+		public_blob: publicBlob
+	});
+	assert.equal(calls[2].url, '/api/v1/vaults/vault-1/keys');
+	assert.equal(bodyJson(calls[2].init).public_blob, encodeUtf8ToBase64(publicBlob));
+
+	await updateKey('vault-1', 'k1', {
+		expected_row_version: 3,
+		public_blob: publicBlob
+	});
+	assert.equal(calls[3].init.method, 'PATCH');
+	assert.equal(bodyJson(calls[3].init).public_blob, encodeUtf8ToBase64(publicBlob));
 });

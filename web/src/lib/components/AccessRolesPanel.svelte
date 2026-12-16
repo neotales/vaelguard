@@ -65,7 +65,7 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 	const MEMBER_ROLES: MemberRole[] = ['owner', 'admin', 'member'];
 	const MEMBER_STATES: MemberState[] = ['active', 'suspended', 'revoked'];
 

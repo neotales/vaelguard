@@ -50,7 +50,7 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	let showCreate = $state(false);
 	let slug = $state('');
@@ -286,8 +286,7 @@
 						</span>
 					</button>
 					{#if selected}
-						<div class="flex items-center justify-between px-2 py-1">
-							<span class="text-[11px] text-muted-foreground">seq {vault.sync_seq}</span>
+						<div class="flex items-center justify-end px-2 py-1">
 							{#if confirmDeleteId === vault.id}
 								<div class="flex items-center gap-1">
 									<Button

@@ -14,6 +14,7 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		buildVgUri,
+		humanize,
 		isMandatorySealedTypeHint,
 		parseTagPair,
 		parseTags,
@@ -75,9 +76,9 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 	const textareaClass =
-		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 	const TYPE_HINTS: FieldTypeHint[] = [
 		'text',
 		'secret',
@@ -403,8 +404,15 @@
 			: row.plainValue !== '';
 	}
 
+	function assertMandatorySealed(row: FieldRow): void {
+		if (isMandatorySealedTypeHint(row.typeHint) && !row.encrypted) {
+			throw new Error(`${row.label} must be sealed.`);
+		}
+	}
+
 	function buildCreateFields(): SecretFieldInput[] {
 		const out: SecretFieldInput[] = [];
+		fieldRows.forEach((row) => assertMandatorySealed(row));
 		fieldRows.forEach((row, index) => {
 			if (!rowHasValue(row)) {
 				if (row.required) throw new Error(`${row.label} is required.`);
@@ -424,6 +432,7 @@
 
 	function buildUpdateFields(): SecretFieldUpdateInput[] {
 		const out: SecretFieldUpdateInput[] = [];
+		fieldRows.forEach((row) => assertMandatorySealed(row));
 		const currentKeys = new Set(fieldRows.map((row) => row.fieldKey));
 		fieldRows.forEach((row, index) => {
 			const base: SecretFieldInput = {
@@ -505,8 +514,13 @@
 					fields
 				};
 				if (viewMode === 'tree') {
-					payload.group_id = selectedGroupId ?? undefined;
-					payload.leaf_key = leafKey.trim();
+					if (selectedGroupId === null) {
+						payload.key = leafKey.trim();
+						payload.create_missing_groups = false;
+					} else {
+						payload.group_id = selectedGroupId;
+						payload.leaf_key = leafKey.trim();
+					}
 				} else {
 					payload.key = fullKey.trim();
 					payload.create_missing_groups = true;
@@ -703,7 +717,7 @@
 				rows={3}
 				spellcheck={false}
 				autocomplete="off"
-				disabled={busy}
+				disabled={busy || clearNotes}
 				oninput={(event) => setNotesBuffer(event.currentTarget.value)}></textarea>
 			{#if isEditing}
 				<label class="flex items-center gap-2 text-sm">
@@ -823,7 +837,7 @@
 							}}
 						>
 							{#each TYPE_HINTS as hint (hint)}
-								<option value={hint}>{hint}</option>
+								<option value={hint}>{humanize(hint)}</option>
 							{/each}
 						</select>
 					</div>

@@ -100,7 +100,7 @@
 				<select
 					id="audit-vault-filter"
 					bind:value={vaultFilter}
-					class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none sm:w-auto"
+					class="h-8 w-full max-w-full min-w-0 rounded-lg border [border-width:var(--vael-border-width,1px)] border-input bg-[var(--vael-bg-input)] px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none sm:w-auto"
 				>
 					{#if isAdmin}
 						<option value="">All vaults</option>

@@ -101,6 +101,7 @@
 	// Member-link redemption state. The token lives only in a SecretBuffer
 	// after the fragment is cleared from the URL; nothing redeems on its own.
 	let shareToken = $state<SecretBuffer | null>(null);
+	let shareRedeemSeq = 0;
 	let revealedShare = $state<RevealedMemberShare | null>(null);
 	let shareBusy = $state(false);
 	let shareError = $state<string | null>(null);
@@ -201,6 +202,7 @@
 	}
 
 	function wipeShare() {
+		shareRedeemSeq++;
 		shareToken?.wipe();
 		shareToken = null;
 		if (revealedShare) wipeRevealedMemberShare(revealedShare);
@@ -220,11 +222,19 @@
 
 	async function redeemShare() {
 		if (!shareToken || shareBusy) return;
+		const pendingShareToken = shareToken;
+		const submittedToken = pendingShareToken;
+		const seq = ++shareRedeemSeq;
 		shareBusy = true;
 		shareError = null;
 		try {
-			revealedShare = await redeemMemberShare(shareToken);
-			shareToken.wipe();
+			const result = await redeemMemberShare(submittedToken);
+			if (seq !== shareRedeemSeq || shareToken !== submittedToken || phase !== 'in') {
+				wipeRevealedMemberShare(result);
+				return;
+			}
+			revealedShare = result;
+			submittedToken.wipe();
 			shareToken = null;
 			announce('Shared item opened.');
 		} catch (error) {
@@ -508,7 +518,7 @@
 								<span class="text-xs font-medium">{field.label ?? field.name}</span>
 								{#if field.value}
 									<pre
-										class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs break-words whitespace-pre-wrap">{field.value.toUtf8()}</pre>
+										class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap">{field.value.toUtf8()}</pre>
 									<div>
 										<Button
 											type="button"
@@ -527,6 +537,16 @@
 								<span class="text-xs font-medium">Certificate</span>
 								<pre
 									class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.leaf}</pre>
+								<div>
+									<Button
+										type="button"
+										size="xs"
+										variant="outline"
+										onclick={() => void copyShareValue('certificate', revealedShare!.leaf!)}
+									>
+										Copy certificate
+									</Button>
+								</div>
 							</div>
 						{/if}
 						{#if revealedShare.public_blob}
@@ -534,6 +554,16 @@
 								<span class="text-xs font-medium">Public key</span>
 								<pre
 									class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.public_blob}</pre>
+								<div>
+									<Button
+										type="button"
+										size="xs"
+										variant="outline"
+										onclick={() => void copyShareValue('public key', revealedShare!.public_blob!)}
+									>
+										Copy public key
+									</Button>
+								</div>
 							</div>
 						{/if}
 					</div>
@@ -570,7 +600,7 @@
 			<p class="p-6 text-sm text-muted-foreground">Checking session…</p>
 		{:else if phase === 'out'}
 			{#if authFailure !== null}
-				<p class="mx-auto text-sm text-destructive" role="alert">{authFailure}</p>
+				<p class="mx-auto px-4 text-sm text-destructive" role="alert">{authFailure}</p>
 			{/if}
 			<SignedOut
 				onauthenticated={(signedInEmail: string) => {
@@ -610,7 +640,7 @@
 					<select
 						aria-label="Workspace section"
 						bind:value={activeTab}
-						class="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1"
+						class="min-w-0 flex-1 rounded border [border-width:var(--vael-border-width,1px)] border-border bg-[var(--vael-bg-input)] px-2 py-1"
 					>
 						{#each groups as group (group.label)}
 							{#each group.tabs as tab (tab.id)}<option value={tab.id}>{tab.label}</option>{/each}

@@ -40,6 +40,9 @@
 	let passkeyStatus = $state('');
 	let confirmingPasskey = $state('');
 	let deletingPasskey = $state(false);
+	let confirmingPolicyDelete = $state('');
+	let confirmingTokenRevoke = $state('');
+	let agentBusy = $state(false);
 	let alive = true;
 	let generation = 0;
 	async function refreshPasskeys() {
@@ -65,6 +68,40 @@
 			if (alive) error = describeVaultError(e);
 		} finally {
 			if (alive) deletingPasskey = false;
+		}
+	}
+	async function deleteAgentPolicy(id: string) {
+		if (agentBusy || !vault) return;
+		agentBusy = true;
+		error = '';
+		try {
+			await workflowRequest(
+				`vaults/${encodeURIComponent(vault)}/agent-policies/${encodeURIComponent(id)}`,
+				'DELETE'
+			);
+			confirmingPolicyDelete = '';
+			await refreshAgents();
+		} catch (e) {
+			if (alive) error = describeVaultError(e);
+		} finally {
+			if (alive) agentBusy = false;
+		}
+	}
+	async function revokeAgentToken(id: string) {
+		if (agentBusy || !vault) return;
+		agentBusy = true;
+		error = '';
+		try {
+			await workflowRequest(
+				`vaults/${encodeURIComponent(vault)}/agent-tokens/${encodeURIComponent(id)}`,
+				'DELETE'
+			);
+			confirmingTokenRevoke = '';
+			await refreshAgents();
+		} catch (e) {
+			if (alive) error = describeVaultError(e);
+		} finally {
+			if (alive) agentBusy = false;
 		}
 	}
 	async function refreshAgents() {
@@ -258,7 +295,7 @@
 	<h3>Vault agent access</h3>
 	<label>
 		Vault <select
-			class="max-w-md"
+			class="max-w-md [border-width:var(--vael-border-width,1px)] bg-[var(--vael-bg-input)]"
 			bind:value={vault}
 			onchange={() => {
 				wipeWorkflowSecrets();
@@ -276,17 +313,22 @@
 			<ul>
 				{#each policies as policy (text(policy.id))}<li>
 						{String(policy.name)} · {String(policy.id)}
-						<WorkflowForm
-							title="Delete agent policy"
-							confirm="Delete this agent policy?"
-							submit={async () => {
-								await workflowRequest(
-									`vaults/${encodeURIComponent(vault)}/agent-policies/${encodeURIComponent(String(policy.id))}`,
-									'DELETE'
-								);
-								await refreshAgents();
-							}}
-						/>
+						{#if confirmingPolicyDelete === text(policy.id)}
+							<span>Delete this agent policy?</span>
+							<button disabled={agentBusy} onclick={() => void deleteAgentPolicy(text(policy.id))}>
+								Confirm delete
+							</button>
+							<button disabled={agentBusy} onclick={() => (confirmingPolicyDelete = '')}>
+								Cancel
+							</button>
+						{:else}
+							<button
+								disabled={agentBusy}
+								onclick={() => (confirmingPolicyDelete = text(policy.id))}
+							>
+								Delete
+							</button>
+						{/if}
 					</li>{/each}
 			</ul>
 			<WorkflowForm
@@ -319,17 +361,24 @@
 				{#each tokens as token (text(token.id))}<li>
 						{String(token.label)} · {String(token.token_prefix)}{#if token.revoked_at}
 							· revoked{/if} · expires {text(token.expires_at ?? 'never')}
-						{#if !token.revoked_at}<WorkflowForm
-								title="Revoke agent token"
-								confirm="Revoke this agent token?"
-								submit={async () => {
-									await workflowRequest(
-										`vaults/${encodeURIComponent(vault)}/agent-tokens/${encodeURIComponent(String(token.id))}`,
-										'DELETE'
-									);
-									await refreshAgents();
-								}}
-							/>{/if}
+						{#if !token.revoked_at}
+							{#if confirmingTokenRevoke === text(token.id)}
+								<span>Revoke this agent token?</span>
+								<button disabled={agentBusy} onclick={() => void revokeAgentToken(text(token.id))}>
+									Confirm revoke
+								</button>
+								<button disabled={agentBusy} onclick={() => (confirmingTokenRevoke = '')}>
+									Cancel
+								</button>
+							{:else}
+								<button
+									disabled={agentBusy}
+									onclick={() => (confirmingTokenRevoke = text(token.id))}
+								>
+									Revoke
+								</button>
+							{/if}
+						{/if}
 					</li>{/each}
 			</ul>
 			<WorkflowForm

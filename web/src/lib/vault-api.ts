@@ -25,6 +25,7 @@ import {
 	SecretBuffer,
 	decodeBase64ToBytes,
 	encodeBytesToBase64,
+	encodeUtf8ToBase64,
 	wipeBuffers
 } from './secret-buffer.ts';
 import { remoteItemRoute } from './workflow.ts';
@@ -2041,7 +2042,8 @@ export async function revealSecretField(
 		const detail = await getSecret(vaultId, secretId);
 		const template = await getTemplate(detail.secret.secret_type, detail.secret.template_revision);
 		valueKind = classifyRevealFieldValueKind(fieldKey, template);
-	} catch {
+	} catch (error) {
+		if (isUnauthorizedError(error) || isLockedError(error)) throw error;
 		valueKind = fieldKey === 'value' ? 'bytes' : 'text';
 	}
 	return wrapRevealedSecretField(raw, valueKind);
@@ -2212,8 +2214,18 @@ export async function getCert(vaultId: string, certId: string): Promise<CertDeta
 	return requestJson<CertDetailDto>('GET', `${vaultPathOf(vaultId)}/certs/${seg(certId)}`);
 }
 
+/** Encode raw PEM/DER text for a `Base64Bytes` wire field. */
+function encodeBase64Text(value: string): string {
+	return encodeUtf8ToBase64(value);
+}
+
 export async function createCert(vaultId: string, req: CreateCertDto): Promise<CertDetailDto> {
-	return requestJson<CertDetailDto>('POST', `${vaultPathOf(vaultId)}/certs`, req);
+	const wire: CreateCertDto = {
+		...req,
+		leaf: req.leaf === undefined ? undefined : encodeBase64Text(req.leaf),
+		chain: req.chain?.map((entry) => encodeBase64Text(entry))
+	};
+	return requestJson<CertDetailDto>('POST', `${vaultPathOf(vaultId)}/certs`, wire);
 }
 
 export async function updateCert(
@@ -2221,7 +2233,12 @@ export async function updateCert(
 	certId: string,
 	req: UpdateCertDto
 ): Promise<CertDetailDto> {
-	return requestJson<CertDetailDto>('PATCH', `${vaultPathOf(vaultId)}/certs/${seg(certId)}`, req, {
+	const wire: UpdateCertDto = {
+		...req,
+		leaf: req.leaf === undefined ? undefined : encodeBase64Text(req.leaf),
+		chain: req.chain?.map((entry) => encodeBase64Text(entry))
+	};
+	return requestJson<CertDetailDto>('PATCH', `${vaultPathOf(vaultId)}/certs/${seg(certId)}`, wire, {
 		ifMatch: req.expected_row_version
 	});
 }
@@ -2259,6 +2276,7 @@ export async function getKey(vaultId: string, keyId: string): Promise<KeySummary
 export async function createKey(vaultId: string, req: CreateKeyInput): Promise<KeySummaryDto> {
 	const wire: CreateKeyDto = {
 		...req,
+		public_blob: req.public_blob === undefined ? undefined : encodeBase64Text(req.public_blob),
 		private_key: req.private_key === undefined ? undefined : encodeWireSecretBytes(req.private_key)
 	};
 	return requestJson<KeySummaryDto>('POST', `${vaultPathOf(vaultId)}/keys`, wire);
@@ -2271,6 +2289,7 @@ export async function updateKey(
 ): Promise<KeySummaryDto> {
 	const wire: UpdateKeyDto = {
 		...req,
+		public_blob: req.public_blob === undefined ? undefined : encodeBase64Text(req.public_blob),
 		private_key: req.private_key === undefined ? undefined : encodeWireSecretBytes(req.private_key)
 	};
 	return requestJson<KeySummaryDto>('PATCH', `${vaultPathOf(vaultId)}/keys/${seg(keyId)}`, wire, {
@@ -2894,7 +2913,7 @@ export const approveJitRequest = (id: string, body?: unknown) =>
 	jitRequest<unknown>(`jit/requests/${seg(id)}/approve`, 'POST', body);
 export const denyJitRequest = (id: string, body?: unknown) =>
 	jitRequest<unknown>(`jit/requests/${seg(id)}/deny`, 'POST', body);
-export const issueJitAccess = (targetId: string, body?: unknown) =>
+export const issueJitAccess = (targetId: string, body: unknown = {}) =>
 	jitRequest<unknown>(`jit/targets/${seg(targetId)}/issue`, 'POST', body);
 export const listJitLeases = () => jitRequest<unknown[]>('jit/leases');
 export const revokeJitLease = (id: string) => jitRequest<void>(`jit/leases/${seg(id)}`, 'DELETE');
@@ -2927,7 +2946,8 @@ export async function agentPolicyRequest<T>(
 ): Promise<T> {
 	const base = `/api/v1/vaults/${seg(vaultId)}/agent-policies`;
 	if (method === 'DELETE') {
-		await requestVoid(method, `${base}/${seg(policyId ?? '')}`);
+		if (!policyId?.trim()) throw new Error('Agent policy id is required to delete a policy.');
+		await requestVoid(method, `${base}/${seg(policyId)}`);
 		return undefined as T;
 	}
 	return requestJson<T>(method, base, body);
@@ -2940,7 +2960,8 @@ export async function agentTokenRequest<T>(
 ): Promise<T> {
 	const base = `/api/v1/vaults/${seg(vaultId)}/agent-tokens`;
 	if (method === 'DELETE') {
-		await requestVoid(method, `${base}/${seg(tokenId ?? '')}`);
+		if (!tokenId?.trim()) throw new Error('Agent token id is required to delete a token.');
+		await requestVoid(method, `${base}/${seg(tokenId)}`);
 		return undefined as T;
 	}
 	return requestJson<T>(method, base, body);

@@ -17,9 +17,11 @@
 		describeVaultError,
 		isLockedError,
 		isUnauthorizedError,
+		listMembers,
 		listVaultMembers,
 		type CreatedMemberShare,
 		type MemberDto,
+		type MembershipDto,
 		type ShareDomain
 	} from '#lib/vault-api';
 
@@ -53,9 +55,11 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	let members = $state<MemberDto[]>([]);
+	let emailByUserId = $state<Record<string, string>>({});
+	let triggerElement: HTMLElement | null = null;
 	let recipientId = $state('');
 	let selectedProjection = $state<string[]>([]);
 	let ttlInput = $state('24');
@@ -85,7 +89,9 @@
 
 	function close() {
 		wipeCreated();
+		const trigger = triggerElement;
 		onclose();
+		trigger?.focus();
 	}
 
 	function fail(error: unknown) {
@@ -104,6 +110,10 @@
 
 	async function loadMembers() {
 		try {
+			const authMembers = await listMembers().catch((): MembershipDto[] => []);
+			const emails: Record<string, string> = {};
+			for (const row of authMembers) emails[row.user_id] = row.email;
+			emailByUserId = emails;
 			const rows = await listVaultMembers();
 			members = rows.filter(
 				(member) => member.state === 'active' && member.principal_id !== mePrincipalId
@@ -174,10 +184,29 @@
 		if (event.key === 'Escape') {
 			event.preventDefault();
 			close();
+			return;
+		}
+		if (event.key === 'Tab' && dialogEl) {
+			const focusables = Array.from(
+				dialogEl.querySelectorAll<HTMLElement>(
+					'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+				)
+			).filter((element) => element.offsetParent !== null || element === document.activeElement);
+			if (focusables.length === 0) return;
+			const first = focusables[0];
+			const last = focusables[focusables.length - 1];
+			if (event.shiftKey && document.activeElement === first) {
+				event.preventDefault();
+				last.focus();
+			} else if (!event.shiftKey && document.activeElement === last) {
+				event.preventDefault();
+				first.focus();
+			}
 		}
 	}
 
 	onMount(() => {
+		triggerElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		void loadMembers();
 		window.addEventListener('keydown', onKeydown);
 		dialogEl?.querySelector<HTMLElement>('select, input, button')?.focus();
@@ -251,8 +280,11 @@
 							{members.length === 0 ? 'No other active members' : 'Choose a member'}
 						</option>
 						{#each members as member (member.principal_id)}
+							{@const email = emailByUserId[member.principal_id]}
 							<option value={member.principal_id}>
-								{member.principal_id.slice(0, 8)} · {member.role}
+								{email
+									? `${email} (${member.principal_id.slice(0, 8)}) · ${member.role}`
+									: `${member.principal_id.slice(0, 8)} · ${member.role}`}
 							</option>
 						{/each}
 					</select>

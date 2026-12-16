@@ -34,8 +34,8 @@ JIT targets/approvals/credentials/leases, KEK and quorum controls, TOTP, and
 vault-scoped agent policies and tokens. Policy and provider templates are
 editable before submission. Authorization is always enforced by the server.
 
-Passkeys can be listed, but cannot be deleted: the current server exposes no
-passkey deletion route. The client does not invent one.
+Passkeys can be listed and deleted: deletion uses
+`DELETE /passkeys/{credential_id}` (`deletePasskey`).
 
 Secret inputs and one-time results use mutable `SecretBuffer` storage.
 Submission, dismissal, context changes, locking, sign-out and unmount wipe

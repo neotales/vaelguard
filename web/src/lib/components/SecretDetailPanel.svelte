@@ -284,10 +284,15 @@
 		errorMsg = null;
 		try {
 			const entry = await revealSecretField(vaultId, secretSummary.id, field.name, {
-				consume: field.type_hint === 'hotp',
+				consume: field.type_hint === 'totp' || field.type_hint === 'hotp',
 				valueKind: 'text'
 			});
 			fieldReveals = { ...fieldReveals, [field.name]: entry };
+			wipeTimer.start();
+			if (field.type_hint === 'hotp') {
+				onmutated('HOTP code consumed.');
+				await loadDetail();
+			}
 		} catch (error) {
 			fail(error);
 		} finally {
@@ -335,6 +340,8 @@
 				fieldReveals = next;
 			}
 			noticeMsg = 'Recovery code marked used.';
+			onmutated('Recovery code marked used.');
+			await loadDetail();
 		} catch (error) {
 			fail(error);
 		} finally {
@@ -457,12 +464,28 @@
 			});
 			wipeAttachmentInput();
 			noticeMsg = `Added attachment ${name}.`;
-			attachments = await listSecretAttachments(vaultId, secretSummary.id);
+			onmutated(`Added attachment ${name}.`);
+			await loadDetail();
 		} catch (error) {
 			fail(error);
 		} finally {
 			uploading = false;
 		}
+	}
+
+	function sanitizeDownloadFilename(raw: string | null | undefined, fallback: string): string {
+		const cleanPart = (value: string): string =>
+			value.split(/[\\/]/).pop() ??
+			''
+				// eslint-disable-next-line no-control-regex
+				.replace(/[\u0000-\u001f\u007f-\u009f]/gu, '')
+				.trim()
+				.replace(/^\.+/, '')
+				.slice(0, 255);
+		const cleaned = cleanPart(raw ?? '');
+		if (cleaned !== '') return cleaned;
+		const fallbackCleaned = cleanPart(fallback ?? '');
+		return fallbackCleaned === '' ? 'attachment' : fallbackCleaned;
 	}
 
 	async function handleDownloadAttachment(attachment: AttachmentMetaDto) {
@@ -475,7 +498,10 @@
 				secretSummary.id,
 				attachment.attachment_id
 			);
-			downloadBlob(blob, attachment.filename ?? attachment.name);
+			downloadBlob(
+				blob,
+				sanitizeDownloadFilename(attachment.filename ?? attachment.name, attachment.name)
+			);
 		} catch (error) {
 			fail(error);
 		} finally {
@@ -496,7 +522,8 @@
 			);
 			confirmDeleteAttachmentId = null;
 			noticeMsg = `Deleted attachment ${attachment.name}.`;
-			attachments = await listSecretAttachments(vaultId, secretSummary.id);
+			onmutated(`Deleted attachment ${attachment.name}.`);
+			await loadDetail();
 		} catch (error) {
 			fail(error);
 		} finally {
@@ -634,7 +661,7 @@
 				</div>
 			{/if}
 			<div>
-				<dt class="text-muted-foreground">Row version</dt>
+				<dt class="text-muted-foreground">Version</dt>
 				<dd class="font-mono">{detail.secret.row_version}</dd>
 			</div>
 			<div>

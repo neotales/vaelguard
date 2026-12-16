@@ -6,10 +6,12 @@
 	 */
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
 	import { untrack } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		buildGroupTree,
+		flatKeyForSecret,
 		flattenVisibleGroups,
 		humanize,
 		projectFlatSecrets,
@@ -80,7 +82,7 @@
 	}: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	let domain = $state<Domain>('secrets');
 	let viewMode = $state<ViewMode>('tree');
@@ -111,13 +113,6 @@
 	let confirmDeleteGroupId = $state<string | null>(null);
 
 	const selectedVault = $derived(vaults.find((v) => v.id === selectedVaultId) ?? null);
-	const groupTree = $derived(buildGroupTree(groups, secretsAll));
-	const visibleGroupRows = $derived(flattenVisibleGroups(groupTree, expandedGroups));
-	const templateName = (secret: SecretSummaryDto): string =>
-		templates.find(
-			(t) => t.secret_type === secret.secret_type && t.revision === secret.template_revision
-		)?.display_name ?? humanize(secret.secret_type);
-
 	const filteredSecrets = $derived.by(() => {
 		const needle = filterText.trim().toLowerCase();
 		return secretsAll.filter((secret) => {
@@ -128,10 +123,18 @@
 			return haystack.includes(needle);
 		});
 	});
+	const groupTree = $derived(buildGroupTree(groups, filteredSecrets));
+	const visibleGroupRows = $derived(flattenVisibleGroups(groupTree, expandedGroups));
+	const templateName = (secret: SecretSummaryDto): string =>
+		templates.find(
+			(t) => t.secret_type === secret.secret_type && t.revision === secret.template_revision
+		)?.display_name ?? humanize(secret.secret_type);
+
 	const treeSecrets = $derived(
-		filteredSecrets
-			.filter((secret) => secret.group_id === selectedGroupId)
-			.sort((a, b) => a.sort_order - b.sort_order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+		(filterText.trim() !== ''
+			? [...filteredSecrets]
+			: filteredSecrets.filter((secret) => secret.group_id === selectedGroupId)
+		).sort((a, b) => a.sort_order - b.sort_order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 	);
 	const flatRows = $derived(
 		projectFlatSecrets(filteredSecrets, groups).sort((a, b) => a.key.localeCompare(b.key))
@@ -184,6 +187,21 @@
 			secretsAll = loadedSecrets;
 			if (!appliedInitial && initialSecretId) {
 				selectedSecretId = initialSecretId;
+				const target = loadedSecrets.find((secret) => secret.id === initialSecretId);
+				if (target) {
+					selectedGroupId = target.group_id;
+					const ancestors = new SvelteSet(expandedGroups);
+					let currentId = target.group_id;
+					while (currentId) {
+						const current: GroupDto | undefined = loadedGroups.find(
+							(group) => group.id === currentId
+						);
+						if (!current?.parent_id) break;
+						ancestors.add(current.parent_id);
+						currentId = current.parent_id;
+					}
+					expandedGroups = ancestors;
+				}
 				appliedInitial = true;
 			}
 			if (
@@ -638,7 +656,7 @@
 									class:font-semibold={selectedGroupId === null}
 									onclick={() => (selectedGroupId = null)}
 								>
-									Root ({secretsAll.filter((s) => s.group_id === null).length})
+									Root ({filteredSecrets.filter((s) => s.group_id === null).length})
 								</button>
 								{#each visibleGroupRows as row (row.node.group_id ?? row.node.full_prefix)}
 									{@const group = groupById(row.node.group_id)}
@@ -674,7 +692,7 @@
 											>
 												{row.node.name} ({row.node.count})
 											</button>
-											{#if group}
+											{#if group && selectedGroupId === group.id}
 												<Button
 													type="button"
 													size="xs"
@@ -689,7 +707,10 @@
 													size="xs"
 													variant="ghost"
 													aria-label={`Move ${group.name} up`}
-													disabled={groupBusy}
+													disabled={groupBusy ||
+														siblingsOf(group.parent_id).findIndex(
+															(sibling) => sibling.id === group.id
+														) <= 0}
 													onclick={() => void moveGroup(group, -1)}
 												>
 													Up
@@ -699,7 +720,11 @@
 													size="xs"
 													variant="ghost"
 													aria-label={`Move ${group.name} down`}
-													disabled={groupBusy}
+													disabled={groupBusy ||
+														siblingsOf(group.parent_id).findIndex(
+															(sibling) => sibling.id === group.id
+														) >=
+															siblingsOf(group.parent_id).length - 1}
 													onclick={() => void moveGroup(group, 1)}
 												>
 													Down
@@ -843,6 +868,29 @@
 															.join(' ')}
 													</span>
 												{/if}
+												{#if filterText.trim() !== ''}
+													<span class="truncate font-mono text-xs text-muted-foreground">
+														{flatKeyForSecret(secret, groups)}
+													</span>
+												{/if}
+												{#if secret.deleted_at || secret.disabled}
+													<span class="flex flex-wrap gap-1">
+														{#if secret.deleted_at}
+															<span
+																class="rounded border border-destructive/40 px-1 text-[10px] text-destructive"
+															>
+																Trashed
+															</span>
+														{/if}
+														{#if secret.disabled}
+															<span
+																class="rounded border border-border px-1 text-[10px] text-muted-foreground"
+															>
+																Disabled
+															</span>
+														{/if}
+													</span>
+												{/if}
 											</button>
 										</li>
 									{/each}
@@ -871,6 +919,24 @@
 														{[row.username ?? '', ...row.tags]
 															.filter((part) => part !== '')
 															.join(' ')}
+													</span>
+												{/if}
+												{#if row.deleted_at || row.disabled}
+													<span class="flex flex-wrap gap-1">
+														{#if row.deleted_at}
+															<span
+																class="rounded border border-destructive/40 px-1 text-[10px] text-destructive"
+															>
+																Trashed
+															</span>
+														{/if}
+														{#if row.disabled}
+															<span
+																class="rounded border border-border px-1 text-[10px] text-muted-foreground"
+															>
+																Disabled
+															</span>
+														{/if}
 													</span>
 												{/if}
 											</button>

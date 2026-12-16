@@ -8,7 +8,7 @@
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { isMandatorySealedTypeHint, type FieldTypeHint } from '#lib/hierarchy';
+	import { humanize, isMandatorySealedTypeHint, type FieldTypeHint } from '#lib/hierarchy';
 	import {
 		describeVaultError,
 		isLockedError,
@@ -30,7 +30,7 @@
 	let { onannounce = () => {}, onlocked = () => {}, onunauthorized = () => {} }: Props = $props();
 
 	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	const TYPE_HINTS: FieldTypeHint[] = [
 		'text',
@@ -171,7 +171,7 @@
 		errorMsg = null;
 		noticeMsg = null;
 		if (displayName.trim() === '' || leafLabel.trim() === '' || valueLabel.trim() === '') {
-			errorMsg = 'Display name, leaf label, and value label are required.';
+			errorMsg = 'Display name, name label, and value label are required.';
 			return;
 		}
 		const seen = new SvelteSet<string>();
@@ -281,7 +281,7 @@
 					<Input id="tpl-display-name" bind:value={displayName} disabled={busy} required />
 				</div>
 				<div class="flex flex-col gap-1.5">
-					<label for="tpl-leaf-label" class="text-xs font-medium">Leaf label</label>
+					<label for="tpl-leaf-label" class="text-xs font-medium">Name label</label>
 					<Input id="tpl-leaf-label" bind:value={leafLabel} disabled={busy} required />
 				</div>
 				<div class="flex flex-col gap-1.5">
@@ -325,7 +325,7 @@
 								disabled={busy}
 							>
 								{#each TARGETS as target (target)}
-									<option value={target}>{target}</option>
+									<option value={target}>{humanize(target)}</option>
 								{/each}
 							</select>
 						</div>
@@ -343,7 +343,7 @@
 								}}
 							>
 								{#each TYPE_HINTS as hint (hint)}
-									<option value={hint}>{hint}</option>
+									<option value={hint}>{humanize(hint)}</option>
 								{/each}
 							</select>
 						</div>
@@ -455,7 +455,7 @@
 			<p class="text-sm text-muted-foreground">No custom templates yet.</p>
 		{:else}
 			<ul class="divide-y divide-border">
-				{#each customs as template (template.secret_type)}
+				{#each customs as template (`${template.secret_type}:${template.revision}`)}
 					<li class="flex flex-wrap items-center justify-between gap-2 py-2.5">
 						<div class="min-w-0">
 							<span class="text-sm font-medium">{template.display_name}</span>
@@ -467,7 +467,7 @@
 							</p>
 						</div>
 						{#if template.state === 'published'}
-							{#if confirmRetireKey === template.secret_type}
+							{#if confirmRetireKey === `${template.secret_type}:${template.revision}`}
 								<div class="flex gap-2">
 									<Button
 										type="button"
@@ -494,7 +494,8 @@
 									size="sm"
 									variant="outline"
 									disabled={busy}
-									onclick={() => (confirmRetireKey = template.secret_type)}
+									onclick={() =>
+										(confirmRetireKey = `${template.secret_type}:${template.revision}`)}
 								>
 									Retire
 								</Button>
@@ -512,7 +513,7 @@
 			<p class="text-sm text-muted-foreground">No built-in templates returned.</p>
 		{:else}
 			<ul class="divide-y divide-border">
-				{#each builtins as template (template.secret_type)}
+				{#each builtins as template (`${template.secret_type}:${template.revision}`)}
 					<li class="py-2.5">
 						<span class="text-sm font-medium">{template.display_name}</span>
 						<p class="font-mono text-xs text-muted-foreground">
