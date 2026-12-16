@@ -19,11 +19,12 @@ use tokio::time::Instant;
 use vaelguard_client::{
     ClipboardBackend, ClipboardDigestMode, DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS,
     LocalVaultClient, MAX_CLIPBOARD_TTL_SECS, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
-    MIN_IDLE_LOCK_SECS, SystemClipboard, TimedClipboard, ensure_secure_dir_0700,
+    MIN_IDLE_LOCK_SECS, RemoteClient, SystemClipboard, TimedClipboard, ensure_secure_dir_0700,
     list_unlock_slot_hints_with_options, validate_config_path,
 };
 use vaelguard_core::api::{
-    AttachmentMetaDto, SecretDetailDto, SecretFieldDto, SecretSummaryDto, SecretTagDto, VaultDto,
+    AttachmentMetaDto, Base64Bytes, SecretDetailDto, SecretFieldDto, SecretSummaryDto,
+    SecretTagDto, SshSignRequestDto, VaultDto,
 };
 use vaelguard_core::{FieldStorage, Id, KeyBytes, Vault, VaultSecret, format_rfc3339_micros};
 use vaelguard_seal::LocalFactorInput;
@@ -35,13 +36,23 @@ use crate::exec::{
 };
 use crate::protocol::{
     AgentPolicyDto, DaemonRequest, DaemonResponse, DiscoverSlotDto, ErrorBody, FLAG_DAEMON_TOKEN,
-    FactorHintDto, Opcode, PingStatus, UnlockedDbDto, WireFactorInput, decode_request,
-    encode_frame, policy_from_upsert_input, read_frame, write_frame,
+    FactorHintDto, Opcode, PingStatus, SshAgentRemoteSessionDto, SshAgentStatus, UnlockedDbDto,
+    WireFactorInput, decode_request, encode_frame, policy_from_upsert_input, read_frame,
+    write_frame,
+};
+use crate::ssh_agent::{
+    MAX_SSH_AGENT_IDENTITIES, SshAgentIdentityEntry, SshAgentRequest, SshAgentResponse,
+    decode_ssh_agent_request, read_ssh_agent_frame, write_ssh_agent_frame,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const AGENT_EXEC_IO_TIMEOUT: Duration = Duration::from_secs(310);
+
+/// Default ssh-agent lease TTL in seconds (15 minutes).
+pub const DEFAULT_SSH_AGENT_LEASE_TTL_SECS: u64 = 900;
+/// Maximum ssh-agent lease TTL in seconds (24 hours).
+pub const MAX_SSH_AGENT_LEASE_TTL_SECS: u64 = 86_400;
 
 /// Runtime configuration for [`DaemonServer`].
 #[derive(Debug, Clone)]
@@ -54,6 +65,12 @@ pub struct DaemonConfig {
     pub default_clipboard_ttl_secs: u64,
     /// Enforce strict `FIPS_MODE` for every unlock, discovery, and clipboard lease.
     pub require_fips: bool,
+    /// Whether to serve the dedicated OpenSSH `ssh-agent` socket.
+    ///
+    /// Defaults to `true` on Unix; the listener is Unix-only.
+    pub ssh_agent_enabled: bool,
+    /// Default ssh-agent lease TTL granted on unlock (clamped to 24h at start).
+    pub ssh_agent_lease_ttl: Duration,
 }
 
 impl DaemonConfig {
@@ -67,6 +84,8 @@ impl DaemonConfig {
             default_idle_lock_secs: DEFAULT_IDLE_LOCK_SECS,
             default_clipboard_ttl_secs: DEFAULT_CLIPBOARD_TTL_SECS,
             require_fips: false,
+            ssh_agent_enabled: cfg!(unix),
+            ssh_agent_lease_ttl: Duration::from_secs(DEFAULT_SSH_AGENT_LEASE_TTL_SECS),
         })
     }
 }
@@ -162,6 +181,12 @@ pub fn agent_socket_path(runtime_dir: &Path) -> PathBuf {
     }
 }
 
+/// Canonical IPC endpoint path for the dedicated OpenSSH `ssh-agent` socket.
+#[must_use]
+pub fn ssh_agent_socket_path(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("ssh-agent.sock")
+}
+
 /// Canonical path to `daemon.token` inside `runtime_dir`.
 #[must_use]
 pub fn daemon_token_path(runtime_dir: &Path) -> PathBuf {
@@ -174,6 +199,12 @@ struct UnlockedDbEntry {
     idle_ttl: Duration,
 }
 
+struct RemoteSshSession {
+    client: RemoteClient,
+    base_url: String,
+    expires_at: Instant,
+}
+
 struct DaemonState {
     config: DaemonConfig,
     daemon_token: KeyBytes,
@@ -182,9 +213,49 @@ struct DaemonState {
     reaper_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     conn_tasks: Mutex<tokio::task::JoinSet<()>>,
+    /// Canonical `.vgdb` path -> ssh-agent lease expiry instant.
+    ssh_leases: Mutex<BTreeMap<PathBuf, Instant>>,
+    /// Remote vault id -> attached remote ssh-agent session (credentials inside client).
+    ssh_remote_sessions: Mutex<BTreeMap<Id, RemoteSshSession>>,
 }
 
 impl DaemonState {
+    /// Whether the dedicated ssh-agent listener is active (`ssh_agent_enabled` + Unix).
+    fn ssh_agent_enabled(&self) -> bool {
+        cfg!(unix) && self.config.ssh_agent_enabled
+    }
+
+    /// Drop every local ssh-agent lease and wipe every remote session's credentials.
+    async fn clear_ssh_agent_state(&self) {
+        {
+            let mut leases = self.ssh_leases.lock().await;
+            leases.clear();
+        }
+        {
+            let mut sessions = self.ssh_remote_sessions.lock().await;
+            sessions.clear();
+        }
+    }
+
+    /// Drop the ssh-agent lease for one `.vgdb` (no-op if absent).
+    async fn remove_ssh_lease(&self, db_path: &Path) {
+        let mut leases = self.ssh_leases.lock().await;
+        leases.remove(db_path);
+    }
+
+    /// Purge expired local leases and remote sessions (dropping their clients).
+    async fn purge_expired_ssh_state(&self) {
+        let now = Instant::now();
+        {
+            let mut leases = self.ssh_leases.lock().await;
+            leases.retain(|_path, expiry| *expiry > now);
+        }
+        {
+            let mut sessions = self.ssh_remote_sessions.lock().await;
+            sessions.retain(|_vault, session| session.expires_at > now);
+        }
+    }
+
     async fn lock_all_and_clear_clipboard(&self) {
         let entries = {
             let mut map = self.unlocked.lock().await;
@@ -193,6 +264,7 @@ impl DaemonState {
         for (_path, mut entry) in entries {
             entry.client.lock();
         }
+        self.clear_ssh_agent_state().await;
         let _ = self.clipboard.clear_now().await;
         self.clipboard
             .set_digest_mode(ClipboardDigestMode::HmacSha256)
@@ -247,6 +319,7 @@ impl DaemonServer {
     /// # Errors
     /// Returns [`DaemonError::AlreadyRunning`] if `daemon.lock` is already held, or [`DaemonError`]
     /// on socket/permission/I/O failure.
+    #[allow(clippy::too_many_lines)]
     pub fn start_with_clipboard(
         mut config: DaemonConfig,
         clipboard_backend: Arc<dyn ClipboardBackend>,
@@ -257,6 +330,9 @@ impl DaemonServer {
         config.default_clipboard_ttl_secs = config
             .default_clipboard_ttl_secs
             .clamp(MIN_CLIPBOARD_TTL_SECS, MAX_CLIPBOARD_TTL_SECS);
+        config.ssh_agent_lease_ttl = config
+            .ssh_agent_lease_ttl
+            .min(Duration::from_secs(MAX_SSH_AGENT_LEASE_TTL_SECS));
         validate_config_path(&config.runtime_dir)?;
         ensure_secure_dir_0700(&config.runtime_dir)?;
 
@@ -282,6 +358,14 @@ impl DaemonServer {
         let human_listener = bind_secure_windows_pipe(&human_sock)?;
         #[cfg(windows)]
         let agent_listener = bind_secure_windows_pipe(&agent_sock)?;
+        #[cfg(unix)]
+        let ssh_agent_listener = if config.ssh_agent_enabled {
+            Some(bind_secure_unix_socket(&ssh_agent_socket_path(
+                &config.runtime_dir,
+            ))?)
+        } else {
+            None
+        };
 
         let clipboard = TimedClipboard::new_fips(clipboard_backend)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -294,12 +378,14 @@ impl DaemonServer {
             reaper_wake: Notify::new(),
             shutdown_tx,
             conn_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            ssh_leases: Mutex::new(BTreeMap::new()),
+            ssh_remote_sessions: Mutex::new(BTreeMap::new()),
         });
 
         #[cfg(unix)]
         let tasks = {
             let expected_uid = current_unix_uid()?;
-            vec![
+            let mut tasks = vec![
                 spawn_accept_loop(
                     human_listener,
                     Arc::clone(&state),
@@ -314,8 +400,17 @@ impl DaemonServer {
                     expected_uid,
                     shutdown_rx.clone(),
                 ),
-                spawn_idle_reaper(Arc::clone(&state), shutdown_rx),
-            ]
+                spawn_idle_reaper(Arc::clone(&state), shutdown_rx.clone()),
+            ];
+            if let Some(ssh_listener) = ssh_agent_listener {
+                tasks.push(spawn_ssh_agent_accept_loop(
+                    ssh_listener,
+                    Arc::clone(&state),
+                    expected_uid,
+                    shutdown_rx.clone(),
+                ));
+            }
+            tasks
         };
         #[cfg(windows)]
         let tasks = vec![
@@ -431,6 +526,12 @@ impl Drop for DaemonServer {
                 entry.client.lock();
             }
         }
+        if let Ok(mut leases) = self.state.ssh_leases.try_lock() {
+            leases.clear();
+        }
+        if let Ok(mut sessions) = self.state.ssh_remote_sessions.try_lock() {
+            sessions.clear();
+        }
         self.state.clipboard.clear_now_blocking();
         cleanup_runtime_artifacts(&self.runtime_dir);
     }
@@ -441,6 +542,7 @@ fn cleanup_runtime_artifacts(runtime_dir: &Path) {
     {
         let _ = std::fs::remove_file(human_socket_path(runtime_dir));
         let _ = std::fs::remove_file(agent_socket_path(runtime_dir));
+        let _ = std::fs::remove_file(ssh_agent_socket_path(runtime_dir));
     }
     let _ = std::fs::remove_file(daemon_token_path(runtime_dir));
 }
@@ -497,6 +599,293 @@ fn spawn_accept_loop(
             }
         }
     })
+}
+
+/// One collected ssh-agent identity and where signing must be routed.
+enum CollectedSshSource {
+    Local { db_path: PathBuf, secret_id: Id },
+    Remote { vault_id: Id, secret_id: Id },
+}
+
+struct CollectedSshIdentity {
+    wire_public_blob: Vec<u8>,
+    comment: String,
+    source: CollectedSshSource,
+}
+
+#[cfg(unix)]
+fn spawn_ssh_agent_accept_loop(
+    listener: UnixListener,
+    state: Arc<DaemonState>,
+    expected_uid: u32,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let Ok((stream, _addr)) = accepted else {
+                        continue;
+                    };
+                    // Verify peer UID on every ssh-agent connection.
+                    let Ok(cred) = stream.peer_cred() else {
+                        drop(stream);
+                        continue;
+                    };
+                    if cred.uid() != expected_uid {
+                        drop(stream);
+                        continue;
+                    }
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let state_c = Arc::clone(&state);
+                    let conn_shutdown = shutdown_rx.clone();
+                    let mut conns = state.conn_tasks.lock().await;
+                    while conns.try_join_next().is_some() {}
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        handle_ssh_agent_connection(stream, state_c, conn_shutdown).await;
+                    });
+                }
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+async fn handle_ssh_agent_connection(
+    mut stream: UnixStream,
+    state: Arc<DaemonState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let payload = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = tokio::time::timeout(IPC_IO_TIMEOUT, read_ssh_agent_frame(&mut stream)) => {
+                let Ok(Ok(payload)) = res else {
+                    break;
+                };
+                payload
+            }
+        };
+        let response = match decode_ssh_agent_request(&payload) {
+            Ok(req) => handle_ssh_agent_request(&state, req).await,
+            Err(_) => SshAgentResponse::Failure,
+        };
+        let encoded = match response.encode_ssh_agent_response() {
+            Ok(frame) => frame,
+            Err(_) => match SshAgentResponse::Failure.encode_ssh_agent_response() {
+                Ok(frame) => frame,
+                Err(_) => break,
+            },
+        };
+        let write_ok =
+            tokio::time::timeout(IPC_IO_TIMEOUT, write_ssh_agent_frame(&mut stream, &encoded))
+                .await
+                .is_ok_and(|r| r.is_ok());
+        if !write_ok {
+            break;
+        }
+    }
+}
+
+/// Convert a tokio `Instant` expiry to Unix seconds (saturating at `now`).
+fn ssh_expiry_unix_secs(expires_at: Instant) -> u64 {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let remaining = expires_at.saturating_duration_since(Instant::now());
+    now_unix.saturating_add(remaining.as_secs())
+}
+
+/// Identities from unlocked local `.vgdb`s whose ssh-agent lease is active.
+/// Reads plaintext `public_key` fields only (never decrypts private keys).
+async fn collect_local_ssh_identities(state: &Arc<DaemonState>) -> Vec<CollectedSshIdentity> {
+    if !state.ssh_agent_enabled() {
+        return Vec::new();
+    }
+    state.purge_expired_ssh_state().await;
+    let leased_paths: Vec<PathBuf> = {
+        let leases = state.ssh_leases.lock().await;
+        leases.keys().cloned().collect()
+    };
+    if leased_paths.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let map = state.unlocked.lock().await;
+    let now = Instant::now();
+    for db_path in leased_paths {
+        let Some(entry) = map.get(&db_path) else {
+            continue;
+        };
+        if entry.client.is_locked() || now.duration_since(entry.last_activity) >= entry.idle_ttl {
+            continue;
+        }
+        let Ok(identities) = entry.client.list_ssh_secret_identities().await else {
+            continue;
+        };
+        for identity in identities {
+            out.push(CollectedSshIdentity {
+                wire_public_blob: identity.wire_public_blob,
+                comment: identity.comment,
+                source: CollectedSshSource::Local {
+                    db_path: db_path.clone(),
+                    secret_id: identity.secret_id,
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Identities from attached, non-expired remote sessions. Never reads
+/// `vault_key`, never falls back to `reveal` for whole secrets.
+async fn collect_remote_ssh_identities(state: &Arc<DaemonState>) -> Vec<CollectedSshIdentity> {
+    if !state.ssh_agent_enabled() {
+        return Vec::new();
+    }
+    state.purge_expired_ssh_state().await;
+    let sessions: Vec<(Id, RemoteClient, Instant)> = {
+        let map = state.ssh_remote_sessions.lock().await;
+        map.iter()
+            .map(|(vault_id, session)| (*vault_id, session.client.clone(), session.expires_at))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (vault_id, client, expires_at) in sessions {
+        if Instant::now() >= expires_at {
+            continue;
+        }
+        let Ok(identities) = client.list_ssh_secret_identities(vault_id).await else {
+            continue;
+        };
+        // Re-check the session was not detached/expired while listing.
+        let still_attached = {
+            let map = state.ssh_remote_sessions.lock().await;
+            map.get(&vault_id)
+                .is_some_and(|session| session.expires_at > Instant::now())
+        };
+        if !still_attached {
+            continue;
+        }
+        for identity in identities {
+            out.push(CollectedSshIdentity {
+                wire_public_blob: identity.wire_public_blob,
+                comment: identity.comment,
+                source: CollectedSshSource::Remote {
+                    vault_id,
+                    secret_id: identity.secret_id,
+                },
+            });
+        }
+    }
+    out
+}
+
+/// All currently servable ssh-agent identities (local leases + remote sessions).
+async fn collect_all_ssh_identities(state: &Arc<DaemonState>) -> Vec<CollectedSshIdentity> {
+    let mut out = collect_local_ssh_identities(state).await;
+    out.extend(collect_remote_ssh_identities(state).await);
+    out
+}
+
+async fn handle_ssh_agent_request(
+    state: &Arc<DaemonState>,
+    req: SshAgentRequest,
+) -> SshAgentResponse {
+    match req {
+        SshAgentRequest::RequestIdentities => {
+            let collected = collect_all_ssh_identities(state).await;
+            if collected.len() > MAX_SSH_AGENT_IDENTITIES {
+                return SshAgentResponse::Failure;
+            }
+            SshAgentResponse::IdentitiesAnswer(
+                collected
+                    .into_iter()
+                    .map(|identity| SshAgentIdentityEntry {
+                        key_blob: identity.wire_public_blob,
+                        comment: identity.comment,
+                    })
+                    .collect(),
+            )
+        }
+        SshAgentRequest::SignRequest {
+            key_blob,
+            data,
+            flags,
+        } => {
+            // Ed25519/ECDSA P-256 require flags == 0; RSA flags are unsupported.
+            if flags != 0 {
+                return SshAgentResponse::Failure;
+            }
+            let collected = collect_all_ssh_identities(state).await;
+            let mut matches = collected
+                .into_iter()
+                .filter(|identity| identity.wire_public_blob == key_blob);
+            let Some(identity) = matches.next() else {
+                return SshAgentResponse::Failure;
+            };
+            // Ambiguous duplicate public keys fail closed rather than guessing.
+            if matches.next().is_some() {
+                return SshAgentResponse::Failure;
+            }
+            match identity.source {
+                CollectedSshSource::Local { db_path, secret_id } => {
+                    let map = state.unlocked.lock().await;
+                    let Some(entry) = map.get(&db_path) else {
+                        return SshAgentResponse::Failure;
+                    };
+                    if entry.client.is_locked()
+                        || Instant::now().duration_since(entry.last_activity) >= entry.idle_ttl
+                    {
+                        return SshAgentResponse::Failure;
+                    }
+                    match entry.client.sign_ssh_secret(secret_id, &data).await {
+                        Ok(output) if output.public_key == key_blob => {
+                            SshAgentResponse::SignResponse {
+                                sig_blob: output.signature,
+                            }
+                        }
+                        _ => SshAgentResponse::Failure,
+                    }
+                }
+                CollectedSshSource::Remote {
+                    vault_id,
+                    secret_id,
+                } => {
+                    let client = {
+                        let map = state.ssh_remote_sessions.lock().await;
+                        match map.get(&vault_id) {
+                            Some(session) if session.expires_at > Instant::now() => {
+                                session.client.clone()
+                            }
+                            _ => return SshAgentResponse::Failure,
+                        }
+                    };
+                    let request = SshSignRequestDto {
+                        data: Base64Bytes(data),
+                    };
+                    match client.ssh_sign(vault_id, secret_id, &request).await {
+                        Ok(dto) if dto.public_key.0 == key_blob => SshAgentResponse::SignResponse {
+                            sig_blob: dto.signature.0,
+                        },
+                        _ => SshAgentResponse::Failure,
+                    }
+                }
+            }
+        }
+        SshAgentRequest::Unsupported { .. } => SshAgentResponse::Failure,
+    }
 }
 
 #[cfg(windows)]
@@ -827,7 +1216,7 @@ async fn dispatch_request(
             {
                 let mut map = state.unlocked.lock().await;
                 map.insert(
-                    key_path,
+                    key_path.clone(),
                     UnlockedDbEntry {
                         client,
                         last_activity: Instant::now(),
@@ -835,12 +1224,17 @@ async fn dispatch_request(
                     },
                 );
             }
+            if state.ssh_agent_enabled() {
+                let mut leases = state.ssh_leases.lock().await;
+                leases.insert(key_path, Instant::now() + state.config.ssh_agent_lease_ttl);
+            }
             state.sync_clipboard_digest_mode().await;
             state.reaper_wake.notify_one();
             Ok((DaemonResponse::Unlocked { db_id_hex }, false))
         }
         DaemonRequest::LockDb { db_path } => {
             let key_path = normalize_db_path(&db_path)?;
+            state.remove_ssh_lease(&key_path).await;
             let removed = {
                 let mut map = state.unlocked.lock().await;
                 map.remove(&key_path)
@@ -1253,6 +1647,115 @@ async fn dispatch_request(
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::AgentSecret(secret), false))
         }
+        DaemonRequest::SshAgentStatus => {
+            state.purge_expired_ssh_state().await;
+            let local_identities = collect_local_ssh_identities(state).await.len();
+            let remote_sessions = {
+                let map = state.ssh_remote_sessions.lock().await;
+                map.iter()
+                    .map(|(vault_id, session)| SshAgentRemoteSessionDto {
+                        vault_id: *vault_id,
+                        base_url: session.base_url.clone(),
+                        expires_at_unix_secs: ssh_expiry_unix_secs(session.expires_at),
+                    })
+                    .collect()
+            };
+            Ok((
+                DaemonResponse::SshAgentStatus(SshAgentStatus {
+                    socket_path: ssh_agent_socket_path(&state.config.runtime_dir),
+                    enabled: state.ssh_agent_enabled(),
+                    local_identities,
+                    remote_sessions,
+                }),
+                false,
+            ))
+        }
+        DaemonRequest::SshAgentAttachRemote {
+            base_url,
+            vault_id,
+            api_key,
+            lease_ttl_secs,
+        } => {
+            if !state.ssh_agent_enabled() {
+                return Err(DaemonError::InvalidInput("ssh-agent is disabled"));
+            }
+            if lease_ttl_secs == 0 {
+                return Err(DaemonError::InvalidInput(
+                    "ssh-agent lease_ttl_secs must be at least 1",
+                ));
+            }
+            let ttl_secs = lease_ttl_secs.min(MAX_SSH_AGENT_LEASE_TTL_SECS);
+            let client = match api_key {
+                Some(key) => RemoteClient::with_api_key(&base_url, key)?,
+                None => RemoteClient::new(&base_url)?,
+            };
+            let expires_at = Instant::now() + Duration::from_secs(ttl_secs);
+            {
+                let mut sessions = state.ssh_remote_sessions.lock().await;
+                sessions.insert(
+                    vault_id,
+                    RemoteSshSession {
+                        client,
+                        base_url,
+                        expires_at,
+                    },
+                );
+            }
+            Ok((DaemonResponse::Ack, false))
+        }
+        DaemonRequest::SshAgentDetachRemote { vault_id } => {
+            {
+                let mut sessions = state.ssh_remote_sessions.lock().await;
+                match vault_id {
+                    Some(vault_id) => {
+                        sessions.remove(&vault_id);
+                    }
+                    None => sessions.clear(),
+                }
+            }
+            Ok((DaemonResponse::Ack, false))
+        }
+        DaemonRequest::SshAgentSetLease {
+            db_path,
+            lease_ttl_secs,
+        } => {
+            if !state.ssh_agent_enabled() {
+                return Err(DaemonError::InvalidInput("ssh-agent is disabled"));
+            }
+            if lease_ttl_secs == 0 {
+                if let Some(path) = &db_path {
+                    let key_path = normalize_db_path(path)?;
+                    state.remove_ssh_lease(&key_path).await;
+                } else {
+                    let mut leases = state.ssh_leases.lock().await;
+                    leases.clear();
+                }
+                return Ok((DaemonResponse::Ack, false));
+            }
+            let expires_at = Instant::now()
+                + Duration::from_secs(lease_ttl_secs.min(MAX_SSH_AGENT_LEASE_TTL_SECS));
+            if let Some(path) = &db_path {
+                let key_path = normalize_db_path(path)?;
+                {
+                    let map = state.unlocked.lock().await;
+                    if !map.contains_key(&key_path) {
+                        return Err(DaemonError::NotFound("database is not unlocked in daemon"));
+                    }
+                }
+                let mut leases = state.ssh_leases.lock().await;
+                leases.insert(key_path, expires_at);
+            } else {
+                let paths: Vec<PathBuf> = {
+                    let map = state.unlocked.lock().await;
+                    map.keys().cloned().collect()
+                };
+                let mut leases = state.ssh_leases.lock().await;
+                for path in paths {
+                    leases.insert(path, expires_at);
+                }
+            }
+            Ok((DaemonResponse::Ack, false))
+        }
     }
 }
 
@@ -1415,6 +1918,7 @@ async fn get_active_client_checked<'a>(
                 entry.client.lock();
             }
         }
+        state.remove_ssh_lease(key_path).await;
         return Err(DaemonError::Client(vaelguard_client::ClientError::Locked));
     }
     Ok(map)
@@ -1485,6 +1989,7 @@ fn spawn_idle_reaper(
 
 async fn expire_idle_dbs(state: &Arc<DaemonState>) {
     let now = Instant::now();
+    let mut expired_paths: Vec<PathBuf> = Vec::new();
     let expired: Vec<UnlockedDbEntry> = {
         let mut map = state.unlocked.lock().await;
         let expired_keys: Vec<PathBuf> = map
@@ -1495,11 +2000,15 @@ async fn expire_idle_dbs(state: &Arc<DaemonState>) {
         let mut out = Vec::with_capacity(expired_keys.len());
         for k in expired_keys {
             if let Some(entry) = map.remove(&k) {
+                expired_paths.push(k);
                 out.push(entry);
             }
         }
         out
     };
+    for path in &expired_paths {
+        state.remove_ssh_lease(path).await;
+    }
     if !expired.is_empty() {
         let _ = state.clipboard.clear_now().await;
         for entry in expired {

@@ -379,6 +379,8 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             clipboard,
         )
@@ -640,6 +642,8 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             Arc::new(InMemoryClipboard::new()),
         )
@@ -1403,6 +1407,8 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: true,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             Arc::new(InMemoryClipboard::new()),
         )

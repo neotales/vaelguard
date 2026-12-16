@@ -3,7 +3,7 @@
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -11,17 +11,20 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-use vaelguard_core::KeyBytes;
+use vaelguard_core::{Id, KeyBytes, SecretText};
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
 use crate::protocol::{
-    DaemonRequest, DaemonResponse, ErrorBody, FLAG_DAEMON_TOKEN, Opcode, OwnedFrame, encode_frame,
-    read_frame, write_frame,
+    DaemonRequest, DaemonResponse, ErrorBody, FLAG_DAEMON_TOKEN, Opcode, OwnedFrame,
+    SshAgentStatus, encode_frame, read_frame, write_frame,
 };
 #[cfg(unix)]
 use crate::server::current_unix_uid;
-use crate::server::{agent_socket_path, daemon_token_path, default_runtime_dir, human_socket_path};
+use crate::server::{
+    agent_socket_path, daemon_token_path, default_runtime_dir, human_socket_path,
+    ssh_agent_socket_path,
+};
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(320);
 
@@ -214,6 +217,83 @@ impl DaemonClient {
         decode_response_frame(&resp_frame)
     }
 
+    /// Query dedicated `ssh-agent` status (`human.sock` only).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on framing/IO error, server-side error response, or wrong response type.
+    pub async fn ssh_agent_status(&mut self) -> Result<SshAgentStatus, DaemonError> {
+        match self.request(&DaemonRequest::SshAgentStatus).await? {
+            DaemonResponse::SshAgentStatus(status) => Ok(status),
+            _ => Err(DaemonError::Protocol(
+                "unexpected ssh-agent status response",
+            )),
+        }
+    }
+
+    /// Attach a remote server session to the dedicated `ssh-agent` (`human.sock` only).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on framing/IO error or server-side validation failure.
+    pub async fn ssh_agent_attach_remote(
+        &mut self,
+        base_url: &str,
+        vault_id: Id,
+        api_key: Option<SecretText>,
+        lease_ttl_secs: u64,
+    ) -> Result<(), DaemonError> {
+        match self
+            .request(&DaemonRequest::SshAgentAttachRemote {
+                base_url: base_url.to_owned(),
+                vault_id,
+                api_key,
+                lease_ttl_secs,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            _ => Err(DaemonError::Protocol("unexpected attach-remote response")),
+        }
+    }
+
+    /// Detach one (or, with `None`, all) remote ssh-agent sessions (`human.sock` only).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on framing/IO error or server-side failure.
+    pub async fn ssh_agent_detach_remote(
+        &mut self,
+        vault_id: Option<Id>,
+    ) -> Result<(), DaemonError> {
+        match self
+            .request(&DaemonRequest::SshAgentDetachRemote { vault_id })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            _ => Err(DaemonError::Protocol("unexpected detach-remote response")),
+        }
+    }
+
+    /// Set, refresh, or revoke (`0`) an ssh-agent lease on an unlocked local
+    /// `.vgdb` (or all unlocked `.vgdb`s with `None`) (`human.sock` only).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on framing/IO error or server-side failure.
+    pub async fn ssh_agent_set_lease(
+        &mut self,
+        db_path: Option<PathBuf>,
+        lease_ttl_secs: u64,
+    ) -> Result<(), DaemonError> {
+        match self
+            .request(&DaemonRequest::SshAgentSetLease {
+                db_path,
+                lease_ttl_secs,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            _ => Err(DaemonError::Protocol("unexpected set-lease response")),
+        }
+    }
+
     /// Send a raw opcode/flags/body frame (primarily for negative protocol/authorization tests)
     /// and return the raw [`OwnedFrame`] response.
     ///
@@ -307,6 +387,16 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         503 => DaemonError::Unavailable(static_msg),
         _ => DaemonError::Io(static_msg),
     }
+}
+
+/// Connect to the dedicated `ssh-agent.sock` inside `runtime_dir`, verifying
+/// the daemon peer UID matches the current user (Unix only).
+///
+/// # Errors
+/// Returns [`DaemonError`] on connection failure or peer UID mismatch.
+#[cfg(unix)]
+pub async fn connect_ssh_agent(runtime_dir: &Path) -> Result<UnixStream, DaemonError> {
+    connect_and_verify_peer(&ssh_agent_socket_path(runtime_dir)).await
 }
 
 #[cfg(unix)]

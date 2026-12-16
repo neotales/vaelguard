@@ -2223,6 +2223,8 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
             default_idle_lock_secs: 600,
             default_clipboard_ttl_secs: 30,
             require_fips: false,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         Arc::new(InMemoryClipboard::new()),
     )
@@ -2848,6 +2850,8 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             Arc::new(InMemoryClipboard::new()),
         )
@@ -3421,6 +3425,8 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             clipboard,
         )
@@ -4650,6 +4656,8 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: true,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             Arc::new(InMemoryClipboard::new()),
         )

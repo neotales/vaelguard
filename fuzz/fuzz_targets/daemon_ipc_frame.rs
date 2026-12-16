@@ -19,6 +19,7 @@ fuzz_target!(|data: &[u8]| {
                     | DaemonRequest::AgentExec { .. }
                     | DaemonRequest::AgentReadMeta { .. }
                     | DaemonRequest::AgentReveal { .. }
+                    | DaemonRequest::SshAgentAttachRemote { .. }
             ) {
                 assert!(format!("{req:?}").contains("[redacted]"));
             }

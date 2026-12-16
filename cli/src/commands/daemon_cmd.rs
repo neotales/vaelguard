@@ -143,6 +143,8 @@ pub async fn handle_daemon(
                 default_idle_lock_secs: idle_secs,
                 default_clipboard_ttl_secs: clip_ttl,
                 require_fips,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             };
             let server = DaemonServer::start(d_cfg)?;
             let mut shutdown_rx = server.subscribe_shutdown();

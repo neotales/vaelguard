@@ -166,6 +166,8 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
             require_fips: false,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         clipboard_backend.clone(),
     )
@@ -215,6 +217,8 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
             require_fips: false,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         clipboard_backend.clone(),
     )
@@ -604,6 +608,8 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
             require_fips: false,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         clipboard_backend.clone(),
     )
@@ -1218,6 +1224,8 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             default_idle_lock_secs: 600,
             default_clipboard_ttl_secs: 30,
             require_fips: true,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         Arc::new(InMemoryClipboard::new()),
     )
@@ -1324,6 +1332,8 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             default_idle_lock_secs: 600,
             default_clipboard_ttl_secs: 30,
             require_fips: false,
+            ssh_agent_enabled: true,
+            ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
         },
         Arc::new(InMemoryClipboard::new()),
     )

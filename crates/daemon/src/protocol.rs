@@ -91,6 +91,14 @@ pub enum Opcode {
     AgentReadMeta = 0x0041,
     /// Reveal a secret field via `vgc_*` token (`can_reveal`, `agent.sock`).
     AgentReveal = 0x0042,
+    /// Dedicated `ssh-agent` status (`human.sock` only).
+    SshAgentStatus = 0x0050,
+    /// Attach a remote server session to the `ssh-agent` (`human.sock` only).
+    SshAgentAttachRemote = 0x0051,
+    /// Detach a remote server session from the `ssh-agent` (`human.sock` only).
+    SshAgentDetachRemote = 0x0052,
+    /// Set/revoke a local `.vgdb` ssh-agent lease (`human.sock` only).
+    SshAgentSetLease = 0x0053,
     /// Success response frame.
     ResponseOk = 0x8000,
     /// Error response frame.
@@ -124,6 +132,10 @@ impl Opcode {
             0x0040 => Some(Self::AgentExec),
             0x0041 => Some(Self::AgentReadMeta),
             0x0042 => Some(Self::AgentReveal),
+            0x0050 => Some(Self::SshAgentStatus),
+            0x0051 => Some(Self::SshAgentAttachRemote),
+            0x0052 => Some(Self::SshAgentDetachRemote),
+            0x0053 => Some(Self::SshAgentSetLease),
             0x8000 => Some(Self::ResponseOk),
             0x8001 => Some(Self::ResponseErr),
             _ => None,
@@ -653,6 +665,31 @@ pub enum DaemonRequest {
         /// `vg://` URI specifying item and optional `#field`.
         vg_uri: String,
     },
+    /// `0x0050 SshAgentStatus` (`human.sock` only).
+    SshAgentStatus,
+    /// `0x0051 SshAgentAttachRemote` (`human.sock` only).
+    SshAgentAttachRemote {
+        /// Remote server base URL.
+        base_url: String,
+        /// Remote vault UUID whose `ssh` secrets are served.
+        vault_id: Id,
+        /// Optional Bearer API key (`SecretText`, redacted in `Debug`).
+        api_key: Option<SecretText>,
+        /// Lease TTL in seconds (`1..=86400`; `0` is rejected).
+        lease_ttl_secs: u64,
+    },
+    /// `0x0052 SshAgentDetachRemote` (`human.sock` only).
+    SshAgentDetachRemote {
+        /// Vault to detach (`None` detaches all remote sessions).
+        vault_id: Option<Id>,
+    },
+    /// `0x0053 SshAgentSetLease` (`human.sock` only).
+    SshAgentSetLease {
+        /// Target unlocked `.vgdb` (`None` applies to all unlocked `.vgdb`s).
+        db_path: Option<PathBuf>,
+        /// Lease TTL in seconds; `0` revokes the lease.
+        lease_ttl_secs: u64,
+    },
 }
 
 impl fmt::Debug for DaemonRequest {
@@ -858,6 +895,31 @@ impl fmt::Debug for DaemonRequest {
                 .field("token", &"[redacted]")
                 .field("vg_uri", vg_uri)
                 .finish(),
+            Self::SshAgentStatus => f.write_str("DaemonRequest::SshAgentStatus"),
+            Self::SshAgentAttachRemote {
+                base_url,
+                vault_id,
+                lease_ttl_secs,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::SshAgentAttachRemote")
+                .field("base_url", base_url)
+                .field("vault_id", vault_id)
+                .field("api_key", &"[redacted]")
+                .field("lease_ttl_secs", lease_ttl_secs)
+                .finish(),
+            Self::SshAgentDetachRemote { vault_id } => f
+                .debug_struct("DaemonRequest::SshAgentDetachRemote")
+                .field("vault_id", vault_id)
+                .finish(),
+            Self::SshAgentSetLease {
+                db_path,
+                lease_ttl_secs,
+            } => f
+                .debug_struct("DaemonRequest::SshAgentSetLease")
+                .field("db_path", db_path)
+                .field("lease_ttl_secs", lease_ttl_secs)
+                .finish(),
         }
     }
 }
@@ -886,6 +948,33 @@ pub struct PingStatus {
     /// Whether the daemon itself is running in strict `--fips` (`require_fips`) mode.
     #[serde(default)]
     pub fips_only: bool,
+}
+
+/// One attached remote server session advertised by [`SshAgentStatus`]
+/// (never carries credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAgentRemoteSessionDto {
+    /// Remote vault UUID.
+    pub vault_id: Id,
+    /// Remote server base URL.
+    pub base_url: String,
+    /// Lease expiry as Unix seconds.
+    pub expires_at_unix_secs: u64,
+}
+
+/// Status of the dedicated OpenSSH `ssh-agent` listener and its leases.
+///
+/// Returned by `DaemonRequest::SshAgentStatus` over `human.sock` only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshAgentStatus {
+    /// Canonical ssh-agent socket path (`ssh-agent.sock` in the runtime dir).
+    pub socket_path: PathBuf,
+    /// Whether the ssh-agent listener is enabled.
+    pub enabled: bool,
+    /// Number of identities from leased local `.vgdb` databases.
+    pub local_identities: usize,
+    /// Attached, non-expired remote sessions.
+    pub remote_sessions: Vec<SshAgentRemoteSessionDto>,
 }
 
 /// Non-secret hardware/keyring discovery metadata for a single factor in an unlock slot.
@@ -1114,6 +1203,8 @@ pub enum DaemonResponse {
     ExecOutput(AgentExecOutput),
     /// `AgentReveal` extracted secret field bytes (`SecretBytes`).
     AgentSecret(SecretBytes),
+    /// `SshAgentStatus` result.
+    SshAgentStatus(SshAgentStatus),
 }
 
 impl fmt::Debug for DaemonResponse {
@@ -1180,6 +1271,13 @@ impl fmt::Debug for DaemonResponse {
                 .debug_tuple("DaemonResponse::AgentSecret")
                 .field(&"[redacted]")
                 .finish(),
+            Self::SshAgentStatus(status) => f
+                .debug_struct("DaemonResponse::SshAgentStatus")
+                .field("socket_path", &status.socket_path)
+                .field("enabled", &status.enabled)
+                .field("local_identities", &status.local_identities)
+                .field("remote_sessions_len", &status.remote_sessions.len())
+                .finish(),
         }
     }
 }
@@ -1215,6 +1313,10 @@ impl DaemonRequest {
             Self::AgentExec { .. } => Opcode::AgentExec,
             Self::AgentReadMeta { .. } => Opcode::AgentReadMeta,
             Self::AgentReveal { .. } => Opcode::AgentReveal,
+            Self::SshAgentStatus => Opcode::SshAgentStatus,
+            Self::SshAgentAttachRemote { .. } => Opcode::SshAgentAttachRemote,
+            Self::SshAgentDetachRemote { .. } => Opcode::SshAgentDetachRemote,
+            Self::SshAgentSetLease { .. } => Opcode::SshAgentSetLease,
         }
     }
 
@@ -1243,9 +1345,11 @@ impl DaemonRequest {
         };
 
         match self {
-            Self::Ping | Self::LockAll | Self::Shutdown | Self::ClipboardClear => {
-                Ok(Zeroizing::new(Vec::new()))
-            }
+            Self::Ping
+            | Self::LockAll
+            | Self::Shutdown
+            | Self::ClipboardClear
+            | Self::SshAgentStatus => Ok(Zeroizing::new(Vec::new())),
             Self::DiscoverUnlockSlots {
                 db_path,
                 litestream,
@@ -1561,6 +1665,54 @@ impl DaemonRequest {
                 push_u32_bytes(&mut out, &json)?;
                 debug_assert_eq!(out.len(), total);
                 Ok(out)
+            }
+            Self::SshAgentAttachRemote {
+                base_url,
+                vault_id,
+                api_key,
+                lease_ttl_secs,
+            } => {
+                // Binary layout: api_key flag (+ u16 secret) || u32 json len || json meta.
+                // The API key never travels as a bare JSON string.
+                let json = serde_json::to_vec(&(base_url, vault_id, lease_ttl_secs))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let key_len = api_key
+                    .as_ref()
+                    .map(|k| check_u16(k.as_bytes().len()))
+                    .transpose()?;
+                let total = checked_total(
+                    1usize
+                        .checked_add(key_len.map_or(0, |n| 2 + n))
+                        .and_then(|n| n.checked_add(4))
+                        .and_then(|n| n.checked_add(json.len()))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
+                )?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
+                match api_key {
+                    Some(key) => {
+                        out.push(1);
+                        push_u16_bytes(&mut out, key.as_bytes())?;
+                    }
+                    None => out.push(0),
+                }
+                push_u32_bytes(&mut out, &json)?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
+            }
+            Self::SshAgentDetachRemote { vault_id } => {
+                let json = serde_json::to_vec(vault_id)
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
+            }
+            Self::SshAgentSetLease {
+                db_path,
+                lease_ttl_secs,
+            } => {
+                let json = serde_json::to_vec(&(db_path, lease_ttl_secs))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
         }
     }
@@ -1956,6 +2108,47 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 vg_uri,
             })
         }
+        Opcode::SshAgentStatus => {
+            if !body.is_empty() {
+                return Err(DaemonError::Protocol("trailing bytes in SshAgentStatus"));
+            }
+            Ok(DaemonRequest::SshAgentStatus)
+        }
+        Opcode::SshAgentAttachRemote => {
+            let mut r = BinReader::new(body);
+            let api_key = match r.read_u8()? {
+                0 => None,
+                1 => Some(r.read_u16_secret_text(1, 1024)?),
+                _ => return Err(DaemonError::Protocol("invalid api_key flag")),
+            };
+            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
+            r.finish()?;
+            let (base_url, vault_id, lease_ttl_secs): (String, Id, u64) =
+                serde_json::from_slice(meta_bytes)
+                    .map_err(|_| DaemonError::Protocol("invalid SshAgentAttachRemote JSON"))?;
+            if base_url.len() > 2048 {
+                return Err(DaemonError::Protocol("base_url exceeds bound"));
+            }
+            Ok(DaemonRequest::SshAgentAttachRemote {
+                base_url,
+                vault_id,
+                api_key,
+                lease_ttl_secs,
+            })
+        }
+        Opcode::SshAgentDetachRemote => {
+            let vault_id: Option<Id> =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::SshAgentDetachRemote { vault_id })
+        }
+        Opcode::SshAgentSetLease => {
+            let (db_path, lease_ttl_secs): (Option<PathBuf>, u64) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::SshAgentSetLease {
+                db_path,
+                lease_ttl_secs,
+            })
+        }
         Opcode::ResponseOk | Opcode::ResponseErr => Err(DaemonError::Protocol(
             "response opcode cannot be decoded as request",
         )),
@@ -1980,6 +2173,7 @@ const RESP_POLICIES: u8 = 0x0B;
 const RESP_ISSUED_TOKEN: u8 = 0x0C;
 const RESP_EXEC_OUTPUT: u8 = 0x0D;
 const RESP_AGENT_SECRET: u8 = 0x0E;
+const RESP_SSH_AGENT_STATUS: u8 = 0x0F;
 
 impl DaemonResponse {
     /// Encode response body into a single exact-sized zeroizing buffer (zero reallocations after
@@ -2196,6 +2390,10 @@ impl DaemonResponse {
                 debug_assert_eq!(out.len(), total);
                 Ok(out)
             }
+            Self::SshAgentStatus(status) => encode_tagged_json(
+                RESP_SSH_AGENT_STATUS,
+                serde_json::to_vec(status).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
             Self::AgentSecret(sec) => {
                 let sec_len = check_u32(sec.expose().len())?;
                 let total = 1usize
@@ -2373,6 +2571,10 @@ impl DaemonResponse {
                 r.finish()?;
                 Ok(Self::AgentSecret(sec))
             }
+            RESP_SSH_AGENT_STATUS => Ok(Self::SshAgentStatus(
+                serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad SshAgentStatus"))?,
+            )),
             _ => Err(DaemonError::Protocol("unknown response tag")),
         }
     }

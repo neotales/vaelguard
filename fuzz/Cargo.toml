@@ -293,3 +293,10 @@ path = "fuzz_targets/wrap_http_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ssh_agent_wire"
+path = "fuzz_targets/ssh_agent_wire.rs"
+test = false
+doc = false
+bench = false

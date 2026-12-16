@@ -1205,6 +1205,8 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
+                ssh_agent_enabled: true,
+                ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
             Arc::clone(&clipboard) as Arc<dyn vaelguard_client::ClipboardBackend>,
         )
