@@ -1,30 +1,33 @@
-//! End-to-end tests for Milestone 2B in `vaelguard-client`:
-//! - Key generation (standard + FIPS guards, `INV-KEY-01` symmetric fingerprint zeroing, auto `-secret`)
-//! - Atomic PFX / PKCS#8 PEM / OpenSSH / X.509 / age import & export (`ExplicitNew`, `LinkedSecretWithOverride`,
-//!   decrypt-before-mutate rollback, `0600` permissions, revoked-key export block)
-//! - Canonical folder rename/move path cascade & item rename/move with zero bogus version bump
-//! - Full version history parity (`list_secret_versions`, `reveal_secret_version`, `restore_secret_version`)
-//!   across `Secret`, `Login`, `Certificate`, and `Key`.
+//! End-to-end tests for Mark 2 in `vaelguard-client`:
+//! - Top-level key generation, PKCS#8 PEM / OpenSSH / X.509 / PFX import &
+//!   export with decrypt-before-mutate rollback and revoked-key blocks.
+//! - FIPS-mode guards on non-FIPS keygen, OpenSSH encrypted export, and import.
+//! - Canonical group rename/move prefix cascade and full secret version
+//!   history parity (`list_secret_versions`, `reveal_secret_version`,
+//!   `restore_secret_version`).
+
+#![forbid(unsafe_code)]
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 use vaelguard_client::{
-    ClientError, ImportPassphraseSource, InitVgdbOptions, KeyOrCertExportFormat, LocalVaultClient,
-    VgdbContainerMode,
+    ClientError, InitVgdbOptions, KeyOrCertExportFormat, LocalSecretMetadataPatch,
+    LocalVaultClient, VgdbContainerMode,
 };
 use vaelguard_core::{
-    CertEncoding, CertificateBody, KeyBody, KeyBodyFormat, KeyKind, KeyUsage, KeyVisibility,
-    LoginBody, Payload, SecretBody, SecretBytes, SecretField, SecretLinkKind, SecretText,
-    StoreError, VaultKind,
+    Base64Bytes, CertEncoding, CreateCertDto, CreateGroupDto, CreateSecretDto, FieldTypeHint,
+    KeyBody, KeyBodyFormat, KeyKind, KeyUsage, PathSegment, SecretAddressWrite, SecretBytes,
+    SecretFieldDto, SecretFieldUpdateDto, SecretKey, SecretText, UnifiedKeyMaterial,
+    UpdateGroupDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_seal::{
-    LocalFactorInput, LocalPasswordParams, create_pfx_with_iterations, decrypt_openssh_private_key,
-    decrypt_pkcs8_encrypted_pem, encrypt_openssh_private_key_with_rounds,
-    encrypt_pkcs8_pem_with_iterations, generate_key, open_pfx,
+    LocalFactorInput, LocalPasswordParams, decode_plain_private_key_pem,
+    decrypt_openssh_private_key, decrypt_pkcs8_encrypted_pem, encode_pkcs8_plain_pem, generate_key,
+    open_pfx,
 };
 
-fn into_unified(kb: KeyBody) -> vaelguard_core::UnifiedKeyMaterial {
+fn into_unified(kb: KeyBody) -> UnifiedKeyMaterial {
     match kb.format {
         KeyBodyFormat::Unified(u) => u,
         other => panic!("expected Unified KeyBodyFormat, got {other:?}"),
@@ -36,6 +39,62 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     time: 1,
     parallelism: 1,
 };
+
+async fn init_client(path: &std::path::Path) -> LocalVaultClient {
+    let pass = SecretBytes::from_slice(b"correct horse battery staple");
+    LocalVaultClient::init(
+        path,
+        "primary",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init client")
+}
+
+async fn group_prefix(client: &LocalVaultClient, group_id: vaelguard_core::Id) -> String {
+    client
+        .list_groups()
+        .await
+        .expect("list groups")
+        .into_iter()
+        .find(|g| g.id == group_id)
+        .expect("group present")
+        .full_prefix
+        .as_str()
+        .to_owned()
+}
+
+async fn rename_group_slug(client: &LocalVaultClient, group_id: vaelguard_core::Id, slug: &str) {
+    let cur = client
+        .get_group(group_id)
+        .await
+        .expect("get group for rename");
+    client
+        .update_group(
+            group_id,
+            UpdateGroupDto {
+                expected_row_version: cur.row_version,
+                slug: Some(slug.to_owned()),
+                ..UpdateGroupDto::default()
+            },
+        )
+        .await
+        .expect("rename slug");
+}
+
+async fn secret_key_string(client: &LocalVaultClient, secret_id: vaelguard_core::Id) -> String {
+    let secret = client.get_secret(secret_id).await.expect("get secret");
+    match secret.group_id {
+        Some(gid) => format!(
+            "{}/{}",
+            group_prefix(client, gid).await,
+            secret.leaf_key.as_str()
+        ),
+        None => secret.leaf_key.as_str().to_owned(),
+    }
+}
 
 // Minimal pure-Rust ASN.1 DER encoder to build valid X.509 v3 certificates wrapping any SPKI DER.
 fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -61,11 +120,9 @@ fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 fn build_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8> {
-    // AlgorithmIdentifier: ecdsa-with-SHA256 (1.2.840.10045.4.3.2)
     let sig_alg = [
         0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
     ];
-    // Name: SEQUENCE { SET { SEQUENCE { OID 2.5.4.3 (CN), UTF8String cn } } }
     let cn_oid = [0x06, 0x03, 0x55, 0x04, 0x03];
     let cn_val = der_tlv(0x0c, cn.as_bytes());
     let mut atv = Vec::new();
@@ -74,30 +131,21 @@ fn build_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8
     let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
     let name = der_tlv(0x30, &rdn);
 
-    // Validity: 2026-01-01 to 2036-01-01 (UTCTime)
     let mut validity_inner = Vec::new();
     validity_inner.extend_from_slice(&der_tlv(0x17, b"260101000000Z"));
     validity_inner.extend_from_slice(&der_tlv(0x17, b"360101000000Z"));
     let validity = der_tlv(0x30, &validity_inner);
 
     let mut tbs_inner = Vec::new();
-    // version [0] EXPLICIT INTEGER 2 (v3)
     tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
-    // serialNumber INTEGER
     tbs_inner.extend_from_slice(&der_tlv(0x02, serial_bytes));
-    // signature AlgorithmIdentifier
     tbs_inner.extend_from_slice(&sig_alg);
-    // issuer
     tbs_inner.extend_from_slice(&name);
-    // validity
     tbs_inner.extend_from_slice(&validity);
-    // subject
     tbs_inner.extend_from_slice(&name);
-    // subjectPublicKeyInfo (already DER SEQUENCE)
     tbs_inner.extend_from_slice(spki_der);
     let tbs = der_tlv(0x30, &tbs_inner);
 
-    // BIT STRING signatureValue: 0 unused bits + 64 zero bytes
     let mut sig_bits = vec![0x00u8];
     sig_bits.extend_from_slice(&[0x30u8; 64]);
     let sig_val = der_tlv(0x03, &sig_bits);
@@ -110,559 +158,332 @@ fn build_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
     let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("m2b-keys.vgdb");
-    let pass = SecretBytes::from_slice(b"correct horse battery staple");
+    let client = init_client(&db_path).await;
+    let vault = client.vault().await.expect("default vault");
+    assert_eq!(vault.id, client.vault_id());
 
-    let client = LocalVaultClient::init_vgdb(
-        &db_path,
-        "primary",
-        &[LocalFactorInput::Password(&pass)],
-        TEST_PASS_PARAMS,
-        false,
-    )
-    .await
-    .expect("init_vgdb");
-    let vault = client
-        .get_vault_by_slug("default")
+    // 1. Keygen: EcP256 (Tls) + Ed25519 (Ssh). Meta is not a tuple in Mark 2.
+    let ec_meta = client
+        .generate_and_store_key("Web EC", KeyKind::EcP256, KeyUsage::Tls, "web@example")
         .await
-        .expect("default vault");
-    let grp = client
-        .create_group(vault.id, None, "Infra", None, None)
-        .await
-        .expect("create Infra group");
+        .expect("generate EcP256");
+    assert_eq!(ec_meta.key_kind, Some(KeyKind::EcP256));
+    assert_eq!(ec_meta.key_usage, KeyUsage::Tls);
 
-    // 1. Keygen: Ed25519 with auto passphrase secret, X25519 (age), EcP256, Symmetric256.
-    let key_pp = SecretText::new("ssh-passphrase-one");
-    let (ssh_dto, ssh_pp_dto) = client
+    let ssh_meta = client
         .generate_and_store_key(
-            vault.id,
-            Some(grp.id),
             "Deploy SSH",
             KeyKind::Ed25519,
             KeyUsage::Ssh,
             "deploy@example",
-            Some(&key_pp),
-            vec!["prod".into()],
-            Some("Deploy SSH key"),
         )
         .await
         .expect("generate Ed25519");
-    let ssh_pp_dto = ssh_pp_dto.expect("auto-created SSH passphrase secret");
-    assert_eq!(ssh_dto.key_usage, Some(KeyUsage::Ssh));
-    assert_eq!(ssh_dto.key_kind, Some(KeyKind::Ed25519));
-    assert_eq!(ssh_pp_dto.title.as_deref(), Some("Deploy SSH-secret"));
-    let ssh_detail = client
-        .get_secret(vault.id, ssh_dto.id)
-        .await
-        .expect("ssh detail");
-    assert!(
-        ssh_detail.links.iter().any(|l| {
-            l.link_kind == SecretLinkKind::Passphrase
-                && l.source_id == ssh_dto.id
-                && l.target_id == ssh_pp_dto.id
-        }),
-        "expected Passphrase link on generated key: {:?}",
-        ssh_detail.links
-    );
+    assert_eq!(ssh_meta.key_kind, Some(KeyKind::Ed25519));
+    assert_eq!(ssh_meta.key_usage, KeyUsage::Ssh);
 
-    let (age_dto, age_pp) = client
-        .generate_and_store_key(
-            vault.id,
-            Some(grp.id),
-            "Backup Age",
-            KeyKind::X25519,
-            KeyUsage::Age,
-            "",
-            None,
-            vec![],
-            None,
-        )
-        .await
-        .expect("generate age key");
-    assert!(age_pp.is_none());
-    assert_eq!(age_dto.key_usage, Some(KeyUsage::Age));
-    assert_eq!(age_dto.key_kind, Some(KeyKind::X25519));
+    let keys = client.list_keys(false).await.expect("list keys");
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().any(|k| k.id == ec_meta.id));
+    assert!(keys.iter().any(|k| k.id == ssh_meta.id));
 
-    let (sym_dto, _) = client
-        .generate_and_store_key(
-            vault.id,
-            Some(grp.id),
-            "Session AES",
-            KeyKind::Symmetric256,
-            KeyUsage::Symmetric,
-            "",
-            None,
-            vec![],
-            None,
-        )
-        .await
-        .expect("generate symmetric-256");
-    let sym_detail = client
-        .get_secret(vault.id, sym_dto.id)
-        .await
-        .expect("sym detail");
-    let sym_km = sym_detail.key_meta.expect("symmetric key_meta");
-    assert_eq!(sym_detail.secret.key_kind, Some(KeyKind::Symmetric256));
-    assert_eq!(
-        sym_km.public_blob, None,
-        "INV-KEY-01: no public_blob for symmetric"
-    );
-    assert_eq!(
-        sym_km.fingerprint,
-        "0".repeat(64),
-        "INV-KEY-01: symmetric fingerprint must be all-zero"
-    );
+    let ec_meta2 = client.get_key_meta(ec_meta.id).await.expect("get ec meta");
+    assert_eq!(ec_meta2.fingerprint, ec_meta.fingerprint);
 
-    // 2. Prepare PFX test bundle from generated EcP256 keypair + matching minimal X.509 cert.
-    let gen_ec = into_unified(
-        generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).expect("seal ec keygen"),
-    );
-    let ec_spki = gen_ec.public_key.as_deref().expect("spki");
-    let ec_pkcs8 = gen_ec.private_key.as_ref().expect("pkcs8");
-    let cert_der = build_x509_cert_der(ec_spki, "web.example.com", &[0x01, 0x23, 0x45]);
-    let pfx_pw = b"pfx-secret-passphrase";
-    let pfx_bytes =
-        create_pfx_with_iterations(ec_pkcs8.expose(), &cert_der, &[], pfx_pw, 1_000, false)
-            .expect("create test PFX");
+    let ec_body = client.reveal_key(ec_meta.id).await.expect("reveal ec");
+    let ec_unified = into_unified(ec_body);
+    assert_eq!(ec_unified.key_kind, KeyKind::EcP256);
+    let ec_pkcs8 = ec_unified
+        .private_key
+        .as_ref()
+        .expect("ec private pkcs8")
+        .expose()
+        .to_vec();
+    let ec_spki = ec_unified.public_key.clone().expect("ec spki");
 
-    // 2a. Wrong password with ExplicitNew must fail and leave ZERO orphan `-secret`!
-    let count_before = client
-        .list_secrets(vault.id, None, true, None)
-        .await
-        .expect("list before")
-        .len();
-    let bad_pp = SecretText::new("wrong-password");
-    let err = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Web TLS Cert",
-            &pfx_bytes,
-            Some(KeyUsage::Tls),
-            ImportPassphraseSource::ExplicitNew { passphrase: bad_pp },
-            vec![],
-            None,
-        )
-        .await
-        .expect_err("wrong PFX password must fail");
-    assert!(
-        matches!(err, ClientError::Seal(_)),
-        "expected Seal error on bad PFX password, got {err:?}"
-    );
-    let count_after = client
-        .list_secrets(vault.id, None, true, None)
-        .await
-        .expect("list after")
-        .len();
-    assert_eq!(
-        count_before, count_after,
-        "failed PFX import must leave zero orphans"
-    );
+    let ssh_body = client.reveal_key(ssh_meta.id).await.expect("reveal ssh");
+    assert_eq!(into_unified(ssh_body).key_kind, KeyKind::Ed25519);
 
-    // 2b. Valid PFX import with ExplicitNew -> creates Cert + Key + `<title>-secret` + CertKey + Passphrase links.
-    let pfx_out = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Web TLS Cert",
-            &pfx_bytes,
-            Some(KeyUsage::Tls),
-            ImportPassphraseSource::ExplicitNew {
-                passphrase: SecretText::new("pfx-secret-passphrase"),
-            },
-            vec!["tls".into()],
-            Some("Prod web cert"),
-        )
-        .await
-        .expect("import PFX with ExplicitNew");
-    let tls_cert = pfx_out.certificate.expect("imported cert");
-    let tls_key = pfx_out.key.expect("imported key");
-    let tls_pp = pfx_out
-        .passphrase_secret
-        .expect("auto-created passphrase secret");
-    assert_eq!(tls_pp.title.as_deref(), Some("Web TLS Cert-secret"));
-    assert_eq!(tls_key.key_kind, Some(KeyKind::EcP256));
-    assert_eq!(tls_key.key_usage, Some(KeyUsage::Tls));
-
-    let cert_detail = client
-        .get_secret(vault.id, tls_cert.id)
-        .await
-        .expect("cert detail");
-    assert!(
-        cert_detail.links.iter().any(|l| {
-            l.link_kind == SecretLinkKind::CertKey
-                && l.source_id == tls_cert.id
-                && l.target_id == tls_key.id
-        }),
-        "expected CertKey link"
-    );
-    assert!(
-        cert_detail.links.iter().any(|l| {
-            l.link_kind == SecretLinkKind::Passphrase
-                && l.source_id == tls_cert.id
-                && l.target_id == tls_pp.id
-        }),
-        "expected Passphrase link on cert"
-    );
-    let key_detail = client
-        .get_secret(vault.id, tls_key.id)
-        .await
-        .expect("key detail");
-    assert!(
-        key_detail.links.iter().any(|l| {
-            l.link_kind == SecretLinkKind::Passphrase
-                && l.source_id == tls_key.id
-                && l.target_id == tls_pp.id
-        }),
-        "expected Passphrase link on key"
-    );
-
-    // Second PFX import with ExplicitNew and same entry title collision-suffixes `<title>-secret-2`.
-    let pfx_out_2 = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Web TLS Cert",
-            &pfx_bytes,
-            None,
-            ImportPassphraseSource::ExplicitNew {
-                passphrase: SecretText::new("pfx-secret-passphrase"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect("second import PFX");
-    let tls_pp_2 = pfx_out_2
-        .passphrase_secret
-        .expect("second passphrase secret");
-    assert_eq!(tls_pp_2.title.as_deref(), Some("Web TLS Cert-secret-2"));
-
-    // 2c. PFX import with LinkedSecretWithOverride: wrong override must NOT update linked secret version!
-    let existing_pp_secret = client
-        .create_secret_payload(
-            vault.id,
-            Some(grp.id),
-            "infra/shared-pfx-pass",
-            Some("Shared PFX Pass"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"stale-pass"))),
-            None,
-            None,
-        )
-        .await
-        .expect("create stale passphrase secret");
-    let bad_ovr = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Override PFX",
-            &pfx_bytes,
-            None,
-            ImportPassphraseSource::LinkedSecretWithOverride {
-                secret_id: existing_pp_secret.id,
-                override_passphrase: SecretText::new("nope-wrong"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect_err("bad override must fail");
-    assert!(matches!(bad_ovr, ClientError::Seal(_)));
-    let pp_vers_before = client
-        .list_secret_versions(vault.id, existing_pp_secret.id)
-        .await
-        .expect("list pp versions");
-    assert_eq!(
-        pp_vers_before.len(),
-        1,
-        "failed LinkedSecretWithOverride must NOT append a version to linked secret"
-    );
-
-    // Valid LinkedSecretWithOverride updates linked secret version to 2 and links new key/cert to it.
-    let ovr_out = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Override PFX",
-            &pfx_bytes,
-            None,
-            ImportPassphraseSource::LinkedSecretWithOverride {
-                secret_id: existing_pp_secret.id,
-                override_passphrase: SecretText::new("pfx-secret-passphrase"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect("valid LinkedSecretWithOverride");
-    assert_eq!(
-        ovr_out.linked_passphrase_secret_id,
-        Some(existing_pp_secret.id)
-    );
-    let pp_vers_after = client
-        .list_secret_versions(vault.id, existing_pp_secret.id)
-        .await
-        .expect("list pp versions after");
-    assert_eq!(pp_vers_after.len(), 2);
-
-    // 2d. Encrypted PKCS#8 PEM & OpenSSH private key import.
-    let pkcs8_pem = encrypt_pkcs8_pem_with_iterations(ec_pkcs8.expose(), b"pem-pass", 1_000, false)
-        .expect("encrypt pkcs8 pem");
-    let pem_imp = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Imported PKCS8",
-            pkcs8_pem.as_bytes(),
-            Some(KeyUsage::Tls),
-            ImportPassphraseSource::ExplicitNew {
-                passphrase: SecretText::new("pem-pass"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect("import encrypted PKCS#8 PEM");
-    assert_eq!(
-        pem_imp.key.expect("pkcs8 key").key_kind,
-        Some(KeyKind::EcP256)
-    );
-
-    let ed_key = into_unified(
-        generate_key(KeyKind::Ed25519, KeyUsage::Ssh, "ci@example", false).expect("gen ed"),
-    );
-    let openssh_enc =
-        encrypt_openssh_private_key_with_rounds(&ed_key, Some(b"openssh-pass"), 1, false)
-            .expect("encrypt openssh");
-    let ssh_imp = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            Some(grp.id),
-            "Imported OpenSSH",
-            openssh_enc.as_bytes(),
-            None,
-            ImportPassphraseSource::ExplicitNew {
-                passphrase: SecretText::new("openssh-pass"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect("import encrypted OpenSSH");
-    let ssh_imp_key = ssh_imp.key.expect("ssh imported key");
-    assert_eq!(ssh_imp_key.key_kind, Some(KeyKind::Ed25519));
-
-    // 3. Export tests: PFX (from linked CertKey + linked Passphrase), PKCS#8, OpenSSH, SPKI, Cert PEM/DER, age, 0600 perms.
-    let pfx_dest = dir.path().join("out.pfx");
+    // 2. PKCS#8 plain export -> seal decode equals revealed DER.
+    let plain_dest = dir.path().join("ec-plain.pem");
     client
         .export_key_or_cert(
-            vault.id,
-            tls_cert.id,
-            KeyOrCertExportFormat::Pkcs12Pfx,
+            ec_meta.id,
+            KeyOrCertExportFormat::Pkcs8PlainPem,
             None,
-            &pfx_dest,
+            &plain_dest,
         )
         .await
-        .expect("export PFX via linked CertKey & Passphrase");
+        .expect("export pkcs8 plain");
     #[cfg(unix)]
-    let mode = std::fs::metadata(&pfx_dest)
-        .expect("meta")
-        .permissions()
-        .mode()
-        & 0o777;
-    #[cfg(unix)]
-    assert_eq!(mode, 0o600, "exported key/bundle must be 0600");
-    let re_pfx = open_pfx(
-        &std::fs::read(&pfx_dest).expect("read pfx"),
-        b"pfx-secret-passphrase",
-        false,
-    )
-    .expect("re-parse exported PFX");
-    assert_eq!(re_pfx.leaf_cert_der.as_deref(), Some(cert_der.as_slice()));
+    assert_eq!(
+        std::fs::metadata(&plain_dest)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "exported key must be 0600"
+    );
+    let decoded =
+        decode_plain_private_key_pem(&std::fs::read(&plain_dest).expect("read plain"), false)
+            .expect("decode plain pkcs8 pem");
+    assert_eq!(decoded.as_slice(), ec_pkcs8.as_slice());
 
-    let pkcs8_dest = dir.path().join("key-enc.pem");
+    // 3. PKCS#8 encrypted export -> decrypt via seal, then import back.
+    let enc_dest = dir.path().join("ec-enc.pem");
+    let enc_pass = SecretText::new("enc-pass");
     client
         .export_key_or_cert(
-            vault.id,
-            tls_key.id,
+            ec_meta.id,
             KeyOrCertExportFormat::Pkcs8EncryptedPem,
-            Some(&SecretText::new("override-export-pass")),
-            &pkcs8_dest,
+            Some(&enc_pass),
+            &enc_dest,
         )
         .await
-        .expect("export encrypted PKCS#8 PEM");
-    let dec_pkcs8 = decrypt_pkcs8_encrypted_pem(
-        &std::fs::read(&pkcs8_dest).expect("read pkcs8"),
-        b"override-export-pass",
-        false,
-    )
-    .expect("decrypt exported PKCS#8 PEM");
-    assert_eq!(dec_pkcs8.as_slice(), ec_pkcs8.expose());
+        .expect("export pkcs8 encrypted");
+    let enc_bytes = std::fs::read(&enc_dest).expect("read enc");
+    let dec = decrypt_pkcs8_encrypted_pem(&enc_bytes, b"enc-pass", false)
+        .expect("decrypt exported pkcs8");
+    assert_eq!(dec.as_slice(), ec_pkcs8.as_slice());
 
-    let ssh_enc_dest = dir.path().join("id_ed25519");
+    let count_before = client.list_keys(false).await.expect("list").len();
+    let imported = client
+        .import_key_or_cert_bundle(
+            "Web EC Copy",
+            &enc_bytes,
+            Some(KeyUsage::Tls),
+            Some(SecretText::new("enc-pass")),
+        )
+        .await
+        .expect("import encrypted pkcs8 pem");
+    let imported_key = imported.key.expect("imported key");
+    assert_eq!(imported_key.key_kind, Some(KeyKind::EcP256));
+    assert_eq!(
+        client.list_keys(false).await.expect("list").len(),
+        count_before + 1
+    );
+
+    // Wrong passphrase: decrypt-before-mutate rollback leaves count unchanged.
+    let wrong = client
+        .import_key_or_cert_bundle(
+            "Web EC Wrong",
+            &enc_bytes,
+            Some(KeyUsage::Tls),
+            Some(SecretText::new("wrong-pass")),
+        )
+        .await;
+    assert!(
+        wrong.is_err(),
+        "wrong passphrase import must fail: {wrong:?}"
+    );
+    assert_eq!(
+        client.list_keys(false).await.expect("list").len(),
+        count_before + 1
+    );
+
+    // 4. OpenSSH plain + encrypted export/import roundtrips.
+    let ssh_plain_dest = dir.path().join("id_ed25519");
     client
         .export_key_or_cert(
-            vault.id,
-            ssh_dto.id,
-            KeyOrCertExportFormat::OpenSshEncryptedPem,
+            ssh_meta.id,
+            KeyOrCertExportFormat::OpenSshPlainPem,
             None,
+            &ssh_plain_dest,
+        )
+        .await
+        .expect("export openssh plain");
+    let ssh_plain_bytes = std::fs::read(&ssh_plain_dest).expect("read ssh plain");
+    let dec_plain =
+        decrypt_openssh_private_key(&ssh_plain_bytes, None, false).expect("decrypt openssh plain");
+    assert_eq!(dec_plain.key_kind, KeyKind::Ed25519);
+    let ssh_plain_imp = client
+        .import_key_or_cert_bundle("SSH Plain Copy", &ssh_plain_bytes, None, None)
+        .await
+        .expect("import openssh plain");
+    assert_eq!(
+        ssh_plain_imp.key.expect("ssh plain key").key_kind,
+        Some(KeyKind::Ed25519)
+    );
+
+    let ssh_enc_dest = dir.path().join("id_ed25519.enc");
+    let ssh_pass = SecretText::new("openssh-pass");
+    client
+        .export_key_or_cert(
+            ssh_meta.id,
+            KeyOrCertExportFormat::OpenSshEncryptedPem,
+            Some(&ssh_pass),
             &ssh_enc_dest,
         )
         .await
-        .expect("export encrypted OpenSSH using linked Passphrase");
-    let dec_ssh = decrypt_openssh_private_key(
-        &std::fs::read(&ssh_enc_dest).expect("read openssh"),
-        Some(b"ssh-passphrase-one"),
-        false,
-    )
-    .expect("decrypt exported OpenSSH");
-    assert_eq!(dec_ssh.key_kind, KeyKind::Ed25519);
-
-    let ssh_pub_dest = dir.path().join("id_ed25519.pub");
-    client
-        .export_key_or_cert(
-            vault.id,
-            ssh_dto.id,
-            KeyOrCertExportFormat::OpenSshPublicLine,
+        .expect("export openssh encrypted");
+    let ssh_enc_bytes = std::fs::read(&ssh_enc_dest).expect("read ssh enc");
+    let dec_enc = decrypt_openssh_private_key(&ssh_enc_bytes, Some(b"openssh-pass"), false)
+        .expect("decrypt openssh encrypted");
+    assert_eq!(dec_enc.key_kind, KeyKind::Ed25519);
+    let ssh_enc_imp = client
+        .import_key_or_cert_bundle(
+            "SSH Enc Copy",
+            &ssh_enc_bytes,
             None,
-            &ssh_pub_dest,
+            Some(SecretText::new("openssh-pass")),
         )
         .await
-        .expect("export OpenSSH pub line");
-    assert!(
-        std::fs::read_to_string(&ssh_pub_dest)
-            .expect("read pub")
-            .starts_with("ssh-ed25519 ")
+        .expect("import openssh encrypted");
+    assert_eq!(
+        ssh_enc_imp.key.expect("ssh enc key").key_kind,
+        Some(KeyKind::Ed25519)
     );
 
-    let age_rec_dest = dir.path().join("age.pub");
+    // SPKI public PEM is non-empty.
+    let spki_dest = dir.path().join("spki.pem");
     client
         .export_key_or_cert(
-            vault.id,
-            age_dto.id,
-            KeyOrCertExportFormat::AgeRecipient,
+            ec_meta.id,
+            KeyOrCertExportFormat::SpkiPublicPem,
             None,
-            &age_rec_dest,
+            &spki_dest,
         )
         .await
-        .expect("export age recipient");
-    assert!(
-        std::fs::read_to_string(&age_rec_dest)
-            .expect("read age rec")
-            .starts_with("age1")
-    );
+        .expect("export spki");
+    let spki_text = std::fs::read_to_string(&spki_dest).expect("read spki");
+    assert!(spki_text.contains("BEGIN PUBLIC KEY"));
+    assert_ne!(spki_text.trim(), "");
 
-    let age_id_dest = dir.path().join("age.key");
-    client
-        .export_key_or_cert(
-            vault.id,
-            age_dto.id,
-            KeyOrCertExportFormat::AgeIdentity,
-            None,
-            &age_id_dest,
-        )
+    // 5. Standalone cert paired to the EC key, then PFX export/import into a fresh client.
+    let cert_der = build_x509_cert_der(&ec_spki, "web.example.com", &[0x01, 0x23, 0x45]);
+    let cert_meta = client
+        .create_cert(CreateCertDto {
+            id: None,
+            name: "Web TLS Cert".to_owned(),
+            description: None,
+            encoding: CertEncoding::Der,
+            fingerprint: None,
+            subject: "CN=web.example.com".to_owned(),
+            issuer: "CN=web.example.com".to_owned(),
+            serial: "012345".to_owned(),
+            not_before: "2026-01-01T00:00:00Z".to_owned(),
+            not_after: "2036-01-01T00:00:00Z".to_owned(),
+            key_id: Some(ec_meta.id),
+            leaf: Some(Base64Bytes(cert_der.clone())),
+            chain: Vec::new(),
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        })
         .await
-        .expect("export age identity");
-    assert!(
-        std::fs::read_to_string(&age_id_dest)
-            .expect("read age id")
-            .starts_with("AGE-SECRET-KEY-1")
-    );
+        .expect("create cert");
+    assert_eq!(cert_meta.key_id, Some(ec_meta.id));
+    let cert_body = client.reveal_cert(cert_meta.id).await.expect("reveal cert");
+    assert_eq!(cert_body.leaf, cert_der);
+    assert_eq!(cert_body.encoding, CertEncoding::Der);
 
     let cert_pem_dest = dir.path().join("cert.pem");
     client
         .export_key_or_cert(
-            vault.id,
-            tls_cert.id,
+            cert_meta.id,
             KeyOrCertExportFormat::CertPem,
             None,
             &cert_pem_dest,
         )
         .await
-        .expect("export cert PEM");
+        .expect("export cert pem");
     assert!(
         std::fs::read_to_string(&cert_pem_dest)
             .expect("read cert pem")
             .contains("BEGIN CERTIFICATE")
     );
 
-    let cert_der_dest = dir.path().join("cert.der");
+    let pfx_dest = dir.path().join("out.pfx");
+    let pfx_pass = SecretText::new("pfx-secret-passphrase");
     client
         .export_key_or_cert(
-            vault.id,
-            tls_cert.id,
-            KeyOrCertExportFormat::CertDer,
-            None,
-            &cert_der_dest,
+            cert_meta.id,
+            KeyOrCertExportFormat::Pkcs12Pfx,
+            Some(&pfx_pass),
+            &pfx_dest,
         )
         .await
-        .expect("export cert DER");
-    assert_eq!(std::fs::read(&cert_der_dest).expect("read der"), cert_der);
+        .expect("export pfx via paired cert key");
+    let pfx_bytes = std::fs::read(&pfx_dest).expect("read pfx");
+    let reopened = open_pfx(&pfx_bytes, b"pfx-secret-passphrase", false).expect("open pfx");
+    assert_eq!(reopened.leaf_cert_der.as_deref(), Some(cert_der.as_slice()));
 
-    let spki_dest = dir.path().join("spki.pem");
-    client
-        .export_key_or_cert(
-            vault.id,
-            tls_key.id,
-            KeyOrCertExportFormat::SpkiPublicPem,
-            None,
-            &spki_dest,
+    let fresh_path = dir.path().join("fresh.vgdb");
+    let fresh = init_client(&fresh_path).await;
+    let fresh_outcome = fresh
+        .import_key_or_cert_bundle(
+            "Imported PFX",
+            &pfx_bytes,
+            Some(KeyUsage::Tls),
+            Some(SecretText::new("pfx-secret-passphrase")),
         )
         .await
-        .expect("export SPKI PEM");
+        .expect("import pfx into fresh client");
+    let fresh_key = fresh_outcome.key.expect("fresh imported key");
+    let fresh_cert = fresh_outcome.certificate.expect("fresh imported cert");
+    assert_eq!(fresh_cert.key_id, Some(fresh_key.id), "pairing preserved");
+
+    // 6. Revoked key: reveal/export fail with KeyRevoked, meta stays readable.
+    let revoke_meta = client
+        .generate_and_store_key("Revoke Me", KeyKind::Ed25519, KeyUsage::Ssh, "")
+        .await
+        .expect("generate revoke-me key");
+    client
+        .revoke_key(revoke_meta.id, revoke_meta.row_version)
+        .await
+        .expect("revoke key");
+    let reveal_err = client
+        .reveal_key(revoke_meta.id)
+        .await
+        .expect_err("revoked reveal must fail");
     assert!(
-        std::fs::read_to_string(&spki_dest)
-            .expect("read spki")
-            .contains("BEGIN PUBLIC KEY")
+        matches!(reveal_err, ClientError::KeyRevoked),
+        "expected KeyRevoked, got {reveal_err:?}"
     );
-
-    // 4. Revoked key export MUST return ClientError::Store(StoreError::Revoked).
-    let tls_key_meta = client
-        .get_secret(vault.id, tls_key.id)
-        .await
-        .expect("tls key detail")
-        .key_meta
-        .expect("tls key meta");
-    client
-        .revoke_key_secret(vault.id, tls_key.id, tls_key_meta.row_version)
-        .await
-        .expect("revoke tls key");
-    let rev_err = client
+    let export_err = client
         .export_key_or_cert(
-            vault.id,
-            tls_key.id,
+            revoke_meta.id,
             KeyOrCertExportFormat::Pkcs8PlainPem,
             None,
             &dir.path().join("revoked.pem"),
         )
         .await
-        .expect_err("revoked key export must fail");
+        .expect_err("revoked export must fail");
     assert!(
-        matches!(rev_err, ClientError::Store(StoreError::Revoked)),
-        "expected StoreError::Revoked, got {rev_err:?}"
+        matches!(export_err, ClientError::KeyRevoked),
+        "expected KeyRevoked, got {export_err:?}"
     );
-    // Revoked key also blocks reveal_secret_version & restore_secret_version.
-    let rev_ver_err = client
-        .reveal_secret_version(vault.id, tls_key.id, 1)
+    let meta_after = client
+        .get_key_meta(revoke_meta.id)
         .await
-        .expect_err("revoked key version reveal blocked");
-    assert!(matches!(rev_ver_err, ClientError::KeyRevoked));
+        .expect("meta after revoke");
+    assert!(meta_after.revoked_at.is_some());
 }
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
     let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("fips.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
-
     let client = LocalVaultClient::init_vgdb_with_options(
         &db_path,
         "fips-primary",
@@ -675,868 +496,430 @@ async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
     )
     .await
     .expect("init FIPS vgdb");
-    let vault = client
-        .get_vault_by_slug("default")
+    assert!(client.is_fips_mode());
+
+    let err = client
+        .generate_and_store_key("Disallowed Key", KeyKind::Ed25519, KeyUsage::Ssh, "")
         .await
-        .expect("default vault");
+        .expect_err("non-FIPS keygen must fail");
+    assert!(
+        matches!(err, ClientError::FipsDisallowed(_) | ClientError::Seal(_)),
+        "expected FIPS error, got {err:?}"
+    );
 
-    // Non-FIPS keygen disallowed.
-    for (kind, usage) in [
-        (KeyKind::Ed25519, KeyUsage::Ssh),
-        (KeyKind::X25519, KeyUsage::Age),
-    ] {
-        let err = client
-            .generate_and_store_key(
-                vault.id,
-                None,
-                "Disallowed Key",
-                kind,
-                usage,
-                "",
-                None,
-                vec![],
-                None,
-            )
-            .await
-            .expect_err("non-FIPS keygen must fail");
-        assert!(
-            matches!(err, ClientError::Seal(_) | ClientError::FipsDisallowed(_)),
-            "expected FIPS error for {kind:?}, got {err:?}"
-        );
-    }
-
-    // FIPS EC P-256 allowed, and OpenSshEncryptedPem export blocked by FIPS guard.
-    let (ec_dto, _) = client
-        .generate_and_store_key(
-            vault.id,
-            None,
-            "FIPS EC",
-            KeyKind::EcP256,
-            KeyUsage::Ssh,
-            "",
-            Some(&SecretText::new("fips-pass")),
-            vec![],
-            None,
-        )
+    let ec_meta = client
+        .generate_and_store_key("FIPS EC", KeyKind::EcP256, KeyUsage::Ssh, "")
         .await
         .expect("FIPS EcP256 allowed");
+    let fips_pass = SecretText::new("fips-pass");
     let err = client
         .export_key_or_cert(
-            vault.id,
-            ec_dto.id,
+            ec_meta.id,
             KeyOrCertExportFormat::OpenSshEncryptedPem,
-            None,
+            Some(&fips_pass),
             &dir.path().join("fips.key"),
         )
         .await
         .expect_err("OpenSshEncryptedPem must fail in FIPS mode");
-    assert!(matches!(
-        err,
-        ClientError::FipsDisallowed(_) | ClientError::Seal(_)
-    ));
+    assert!(
+        matches!(err, ClientError::FipsDisallowed(_) | ClientError::Seal(_)),
+        "expected FIPS error, got {err:?}"
+    );
+
+    // Importing a non-FIPS Ed25519 PKCS#8 PEM bundle on a FIPS client fails
+    // before mutating and adds no key row.
+    let ed = into_unified(
+        generate_key(KeyKind::Ed25519, KeyUsage::Ssh, "", false).expect("seal ed keygen"),
+    );
+    let ed_der = ed
+        .private_key
+        .as_ref()
+        .expect("ed private")
+        .expose()
+        .to_vec();
+    let ed_pem = encode_pkcs8_plain_pem(&ed_der, false).expect("encode ed pkcs8 pem");
+    let count_before = client.list_keys(false).await.expect("list before").len();
+    let imp = client
+        .import_key_or_cert_bundle("Imported Ed25519", ed_pem.as_bytes(), None, None)
+        .await;
+    assert!(imp.is_err(), "FIPS import of Ed25519 must fail: {imp:?}");
+    assert_eq!(
+        client.list_keys(false).await.expect("list after").len(),
+        count_before,
+        "failed FIPS import must add no key row"
+    );
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 async fn folder_path_cascade_and_full_version_history_parity() {
     let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("cascade-versions.vgdb");
-    let pass = SecretBytes::from_slice(b"correct horse battery staple");
+    let client = init_client(&db_path).await;
 
-    let client = LocalVaultClient::init_vgdb(
-        &db_path,
-        "primary",
-        &[LocalFactorInput::Password(&pass)],
-        TEST_PASS_PARAMS,
-        false,
-    )
-    .await
-    .expect("init_vgdb");
-    let vault = client
-        .create_vault("ops", "Ops Vault", None, VaultKind::Personal)
-        .await
-        .expect("create Ops vault");
-
-    // 1. Folder cascade: Infra -> Edge, holding active secret, trashed secret, and revoked key.
-    let infra = client
-        .create_group(vault.id, None, "Infra", None, None)
+    let group_a = client
+        .create_group(CreateGroupDto {
+            id: None,
+            parent_id: None,
+            name: "Infra".to_owned(),
+            slug: Some("infra".to_owned()),
+            icon_id: None,
+            sort_order: 0,
+        })
         .await
         .expect("create Infra");
-    let edge = client
-        .create_group(vault.id, Some(infra.id), "Edge", None, None)
+    let group_b = client
+        .create_group(CreateGroupDto {
+            id: None,
+            parent_id: Some(group_a.id),
+            name: "Edge".to_owned(),
+            slug: Some("edge".to_owned()),
+            icon_id: None,
+            sort_order: 0,
+        })
         .await
         .expect("create Edge");
-    let staging = client
-        .create_group(vault.id, None, "Staging", None, None)
-        .await
-        .expect("create Staging");
+    assert_eq!(group_b.full_prefix.as_str(), "infra/edge");
 
-    let active_sec = client
-        .create_secret_payload(
-            vault.id,
-            Some(edge.id),
-            "infra/edge/api-token",
-            Some("API Token"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"tok-1"))),
-            None,
-            None,
-        )
+    let secret = client
+        .create_secret(CreateSecretDto {
+            group_id: Some(group_b.id),
+            leaf_key: Some("api-token".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"tok-1"))),
+            ..CreateSecretDto::default()
+        })
         .await
-        .expect("active sec");
-    let trashed_sec = client
-        .create_secret_payload(
-            vault.id,
-            Some(edge.id),
-            "infra/edge/old-token",
-            Some("Old Token"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"old-1"))),
-            None,
-            None,
-        )
-        .await
-        .expect("trashed sec");
-    client
-        .trash_secret(vault.id, trashed_sec.id, trashed_sec.row_version)
-        .await
-        .expect("trash old token");
-    let (rev_key_dto, _) = client
-        .generate_and_store_key(
-            vault.id,
-            Some(edge.id),
-            "Revoked Edge Key",
-            KeyKind::Ed25519,
-            KeyUsage::Ssh,
-            "",
-            None,
-            vec![],
-            None,
-        )
-        .await
-        .expect("generate edge key");
-    let rev_key_meta = client
-        .get_secret(vault.id, rev_key_dto.id)
-        .await
-        .expect("rev key detail")
-        .key_meta
-        .expect("meta");
-    client
-        .revoke_key_secret(vault.id, rev_key_dto.id, rev_key_meta.row_version)
-        .await
-        .expect("revoke edge key");
+        .expect("create secret in B");
+    assert_eq!(
+        secret_key_string(&client, secret.id).await,
+        "infra/edge/api-token"
+    );
 
-    // Rename & move `Infra` under `Staging` -> canonical path prefix becomes `staging/platform/...`
-    client
-        .rename_or_move_folder(
-            vault.id,
-            infra.id,
-            Some(staging.id),
-            "Platform",
-            None,
-            Some("Renamed platform"),
-            infra.row_version,
+    // Rename A slug via update_group -> B prefix cascades.
+    let a_now = client.get_group(group_a.id).await.expect("get A");
+    let _renamed_a = client
+        .update_group(
+            group_a.id,
+            UpdateGroupDto {
+                expected_row_version: a_now.row_version,
+                slug: Some("platform".to_owned()),
+                name: Some("Platform".to_owned()),
+                ..UpdateGroupDto::default()
+            },
         )
         .await
-        .expect("rename_or_move_folder");
-
-    let active_after = client
-        .get_secret(vault.id, active_sec.id)
+        .expect("rename A");
+    assert_eq!(group_prefix(&client, group_b.id).await, "platform/edge");
+    assert_eq!(
+        secret_key_string(&client, secret.id).await,
+        "platform/edge/api-token"
+    );
+    let by_key = client
+        .get_secret_by_key(&SecretKey::parse("platform/edge/api-token").expect("parse key"))
         .await
-        .expect("active after");
-    assert_eq!(active_after.secret.path, "staging/platform/edge/api-token");
+        .expect("resolve by new key");
+    assert_eq!(by_key.id, secret.id);
+    let revealed = client
+        .reveal_secret(secret.id)
+        .await
+        .expect("reveal after cascade");
+    assert_eq!(revealed.value.expose(), b"tok-1");
     assert_eq!(
         client
-            .list_secret_versions(vault.id, active_sec.id)
+            .list_secret_versions(secret.id)
             .await
             .expect("versions")
             .len(),
         1,
-        "folder cascade must NOT create new version rows"
+        "group cascade must not create versions"
     );
 
-    let trashed_after = client
-        .get_secret(vault.id, trashed_sec.id)
-        .await
-        .expect("trashed after");
-    assert_eq!(trashed_after.secret.path, "staging/platform/edge/old-token");
-
-    let rev_after = client
-        .get_secret(vault.id, rev_key_dto.id)
-        .await
-        .expect("rev key after");
-    assert_eq!(
-        rev_after.secret.path,
-        "staging/platform/edge/revoked-edge-key"
-    );
-
-    // `move_or_rename_secret`: canonical path + collision suffix without version bump.
-    let collider = client
-        .create_secret_payload(
-            vault.id,
-            Some(staging.id),
-            "staging/api-token",
-            Some("API Token"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"tok-other"))),
-            None,
-            None,
-        )
-        .await
-        .expect("collider");
-    let _ = collider;
-    let moved = client
-        .move_or_rename_secret(
-            vault.id,
-            active_sec.id,
-            Some(staging.id),
-            "API Token",
-            active_after.secret.row_version,
-        )
-        .await
-        .expect("move_or_rename_secret");
-    assert_eq!(moved.path, "staging/api-token-2");
-    assert_eq!(moved.current_version_num, 1);
-
-    // 2. Full Version History parity across Secret, Login, Certificate, and Key.
-    // 2a. Secret (v3 extended with urls/notes)
-    let sec_v1 = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "secrets/db-cred",
-            Some("DB Cred"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Extended {
-                inner: Box::new(Payload::Secret(SecretBody::KvFields(vec![SecretField {
-                    name: "token".into(),
-                    value: SecretBytes::from_slice(b"v1-secret"),
-                }]))),
-                custom_fields: vec![],
-                hotp: None,
-                urls: vec![SecretText::new("https://v1.db.internal")],
-                notes: SecretBytes::from_slice(b"note-v1"),
+    // Version history: update twice, reveal v1, restore v1.
+    let cur = client.get_secret(secret.id).await.expect("get secret v1");
+    let v2 = client
+        .update_secret(
+            secret.id,
+            UpdateSecretDto {
+                expected_row_version: cur.row_version,
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"tok-2"))),
+                ..UpdateSecretDto::default()
             },
-            None,
-            None,
         )
         .await
-        .expect("create secret v1");
-    let sec_v2 = client
-        .update_secret_payload(
-            vault.id,
-            sec_v1.id,
-            None,
-            "secrets/db-cred",
-            Some("DB Cred"),
-            vec![],
-            None,
-            Payload::Extended {
-                inner: Box::new(Payload::Secret(SecretBody::KvFields(vec![SecretField {
-                    name: "token".into(),
-                    value: SecretBytes::from_slice(b"v2-secret"),
-                }]))),
-                custom_fields: vec![],
-                hotp: None,
-                urls: vec![SecretText::new("https://v2.db.internal")],
-                notes: SecretBytes::from_slice(b"note-v2"),
+        .expect("update to v2");
+    let v3 = client
+        .update_secret(
+            secret.id,
+            UpdateSecretDto {
+                expected_row_version: v2.row_version,
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"tok-3"))),
+                ..UpdateSecretDto::default()
             },
-            None,
-            None,
-            sec_v1.row_version,
         )
         .await
-        .expect("update secret v2");
-    let rev_sec_1 = client
-        .reveal_secret_version(vault.id, sec_v1.id, 1)
-        .await
-        .expect("reveal secret v1");
-    match rev_sec_1 {
-        Payload::Extended { inner, notes, .. } => {
-            assert_eq!(notes.expose(), b"note-v1");
-            match *inner {
-                Payload::Secret(SecretBody::KvFields(f)) => {
-                    assert_eq!(f[0].value.expose(), b"v1-secret");
-                }
-                other => panic!("unexpected inner: {other:?}"),
-            }
-        }
-        other => panic!("unexpected payload: {other:?}"),
-    }
-    let restored_sec = client
-        .restore_secret_version(vault.id, sec_v1.id, 1, sec_v2.row_version)
-        .await
-        .expect("restore secret v1");
-    assert_eq!(restored_sec.current_version_num, 3);
-    let latest_sec = client
-        .reveal_secret_payload(vault.id, sec_v1.id, None)
-        .await
-        .expect("latest");
-    match latest_sec {
-        Payload::Extended { notes, .. } => assert_eq!(notes.expose(), b"note-v1"),
-        other => panic!("unexpected latest: {other:?}"),
-    }
+        .expect("update to v3");
 
-    // 2b. Login (verifies `vault_login_index` updates when restoring older version)
-    let login_v1 = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "logins/portal",
-            Some("Portal"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Login(LoginBody {
-                username: SecretBytes::from_slice(b"alice-v1"),
-                password: SecretBytes::from_slice(b"pw-v1"),
-                totp: None,
-                urls: vec![SecretText::new("https://v1.portal.example")],
-                recovery_codes: vec![],
-                custom_fields: vec![],
-                notes: SecretBytes::from_slice(b""),
-            }),
-            None,
-            None,
-        )
+    let versions = client
+        .list_secret_versions(secret.id)
         .await
-        .expect("create login v1");
-    let login_v2 = client
-        .update_secret_payload(
-            vault.id,
-            login_v1.id,
-            None,
-            "logins/portal",
-            Some("Portal"),
-            vec![],
-            None,
-            Payload::Login(LoginBody {
-                username: SecretBytes::from_slice(b"alice-v2"),
-                password: SecretBytes::from_slice(b"pw-v2"),
-                totp: None,
-                urls: vec![SecretText::new("https://v2.portal.example")],
-                recovery_codes: vec![],
-                custom_fields: vec![],
-                notes: SecretBytes::from_slice(b""),
-            }),
-            None,
-            None,
-            login_v1.row_version,
-        )
-        .await
-        .expect("update login v2");
-    let rev_login_1 = client
-        .reveal_secret_version(vault.id, login_v1.id, 1)
-        .await
-        .expect("reveal login v1");
-    match rev_login_1 {
-        Payload::Login(lb) => {
-            assert_eq!(lb.username.expose(), b"alice-v1");
-            assert_eq!(lb.urls[0].as_str(), "https://v1.portal.example");
-        }
-        other => panic!("expected Login, got {other:?}"),
-    }
-    let restored_login = client
-        .restore_secret_version(vault.id, login_v1.id, 1, login_v2.row_version)
-        .await
-        .expect("restore login v1");
-    assert_eq!(restored_login.current_version_num, 3);
-    let latest_login = client
-        .reveal_secret_payload(vault.id, login_v1.id, None)
-        .await
-        .expect("latest login");
-    match latest_login {
-        Payload::Login(lb) => {
-            assert_eq!(lb.username.expose(), b"alice-v1");
-            assert_eq!(lb.password.expose(), b"pw-v1");
-            assert_eq!(lb.urls[0].as_str(), "https://v1.portal.example");
-        }
-        other => panic!("expected Login, got {other:?}"),
-    }
-
-    // 2c. Certificate (verifies `vault_cert_meta` updates when restoring older version)
-    let k1 = into_unified(generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).expect("k1"));
-    let k2 = into_unified(generate_key(KeyKind::EcP384, KeyUsage::Tls, "", false).expect("k2"));
-    let c1_der = build_x509_cert_der(k1.public_key.as_deref().unwrap(), "one.example", &[0x01]);
-    let c2_der = build_x509_cert_der(k2.public_key.as_deref().unwrap(), "two.example", &[0x02]);
-    let cert_v1 = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "certs/service",
-            Some("Service Cert"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Certificate(CertificateBody {
-                encoding: CertEncoding::Der,
-                leaf: c1_der,
-                chain: vec![],
-            }),
-            None,
-            None,
-        )
-        .await
-        .expect("cert v1");
-    let cert_v2 = client
-        .update_secret_payload(
-            vault.id,
-            cert_v1.id,
-            None,
-            "certs/service",
-            Some("Service Cert"),
-            vec![],
-            None,
-            Payload::Certificate(CertificateBody {
-                encoding: CertEncoding::Der,
-                leaf: c2_der,
-                chain: vec![],
-            }),
-            None,
-            None,
-            cert_v1.row_version,
-        )
-        .await
-        .expect("cert v2");
+        .expect("list versions");
+    let version_nums: Vec<u64> = versions.iter().map(|v| v.row_version).collect();
     assert!(
-        client
-            .get_secret(vault.id, cert_v1.id)
-            .await
-            .expect("cert detail v2")
-            .cert_meta
-            .expect("meta")
-            .subject
-            .contains("two.example")
+        version_nums.contains(&1),
+        "versions {version_nums:?} missing v1"
     );
+    assert!(
+        version_nums.contains(&2),
+        "versions {version_nums:?} missing v2"
+    );
+
+    let rev_v1 = client
+        .reveal_secret_version(secret.id, 1)
+        .await
+        .expect("reveal v1");
+    assert_eq!(rev_v1.value.expose(), b"tok-1");
+
+    let current = client.get_secret(secret.id).await.expect("current");
+    assert_eq!(current.row_version, v3.row_version);
     client
-        .restore_secret_version(vault.id, cert_v1.id, 1, cert_v2.row_version)
+        .restore_secret_version(secret.id, 1, current.row_version)
         .await
-        .expect("restore cert v1");
-    assert!(
+        .expect("restore v1");
+    let restored = client
+        .reveal_secret(secret.id)
+        .await
+        .expect("reveal restored");
+    assert_eq!(restored.value.expose(), b"tok-1");
+
+    // Metadata rename without a version bump (leaf rename via address patch).
+    let versions_before = client
+        .list_secret_versions(secret.id)
+        .await
+        .expect("versions before metadata rename")
+        .len();
+    let cur = client.get_secret(secret.id).await.expect("current 2");
+    let _seq = client
+        .update_secret_metadata(
+            secret.id,
+            LocalSecretMetadataPatch {
+                address: Some(SecretAddressWrite::ByGroup {
+                    group_id: Some(group_b.id),
+                    leaf_key: PathSegment::parse("api-token-renamed").expect("segment"),
+                }),
+                ..LocalSecretMetadataPatch::default()
+            },
+            cur.row_version,
+        )
+        .await
+        .expect("metadata rename");
+    assert_eq!(
         client
-            .get_secret(vault.id, cert_v1.id)
+            .list_secret_versions(secret.id)
             .await
-            .expect("cert detail v3")
-            .cert_meta
-            .expect("meta")
-            .subject
-            .contains("one.example")
+            .expect("versions after metadata rename")
+            .len(),
+        versions_before,
+        "metadata rename must not bump version history"
+    );
+    assert_eq!(
+        secret_key_string(&client, secret.id).await,
+        "platform/edge/api-token-renamed"
     );
 
-    // 2d. Key (verifies `vault_key_meta` `key_kind` and `fingerprint` update when restoring older version)
-    let key_v1 = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "keys/rotate-me",
-            Some("Rotate Me"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Key(KeyBody {
-                key_usage: KeyUsage::Tls,
-                visibility: KeyVisibility::Private,
-                algorithm: k1.key_kind.as_str().into(),
-                format: KeyBodyFormat::Unified(k1),
-            }),
-            None,
-            None,
-        )
+    // Move group B to root -> prefixes and secret key update.
+    let b_now = client.get_group(group_b.id).await.expect("get B");
+    client
+        .move_group(group_b.id, None, b_now.row_version)
         .await
-        .expect("key v1");
-    let key_v1_fp = client
-        .get_secret(vault.id, key_v1.id)
+        .expect("move B to root");
+    assert_eq!(group_prefix(&client, group_b.id).await, "edge");
+    assert_eq!(
+        secret_key_string(&client, secret.id).await,
+        "edge/api-token-renamed"
+    );
+    let by_key_root = client
+        .get_secret_by_key(&SecretKey::parse("edge/api-token-renamed").expect("parse key"))
         .await
-        .expect("k1 detail")
-        .key_meta
-        .expect("meta")
-        .fingerprint;
-    let key_v2 = client
-        .update_secret_payload(
-            vault.id,
-            key_v1.id,
-            None,
-            "keys/rotate-me",
-            Some("Rotate Me"),
-            vec![],
-            None,
-            Payload::Key(KeyBody {
-                key_usage: KeyUsage::Tls,
-                visibility: KeyVisibility::Private,
-                algorithm: k2.key_kind.as_str().into(),
-                format: KeyBodyFormat::Unified(k2),
-            }),
-            None,
-            None,
-            key_v1.row_version,
-        )
+        .expect("resolve after move");
+    assert_eq!(by_key_root.id, secret.id);
+    let revealed_after_move = client
+        .reveal_secret(secret.id)
         .await
-        .expect("key v2");
-    let key_v2_detail = client
-        .get_secret(vault.id, key_v1.id)
-        .await
-        .expect("k2 detail");
-    assert_eq!(key_v2_detail.secret.key_kind, Some(KeyKind::EcP384));
-
-    let restored_key = client
-        .restore_secret_version(vault.id, key_v1.id, 1, key_v2.row_version)
-        .await
-        .expect("restore key v1");
-    assert_eq!(restored_key.key_kind, Some(KeyKind::EcP256));
-    let key_v3_fp = client
-        .get_secret(vault.id, key_v1.id)
-        .await
-        .expect("k3 detail")
-        .key_meta
-        .expect("meta")
-        .fingerprint;
-    assert_eq!(key_v3_fp, key_v1_fp);
+        .expect("reveal after move");
+    assert_eq!(revealed_after_move.value.expose(), b"tok-1");
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey_restore() {
-    use ed25519_dalek::SigningKey;
-    use vaelguard_core::{KeyBytes, PasskeyAlg, PasskeyBody, Timestamp};
-    use vaelguard_seal::encode_pkcs8_plain_pem;
-
     let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("m2b-lows.vgdb");
-    let pass = SecretBytes::from_slice(b"correct horse battery staple");
+    let client = init_client(&db_path).await;
 
-    let client = LocalVaultClient::init_vgdb(
-        &db_path,
-        "primary",
-        &[LocalFactorInput::Password(&pass)],
-        TEST_PASS_PARAMS,
-        false,
-    )
-    .await
-    .expect("init_vgdb");
-    let vault = client
-        .get_vault_by_slug("default")
-        .await
-        .expect("default vault");
+    // X25519 PKCS#8 plain PEM import with an explicit Age hint.
+    // (Generated as Pgp so the private material is canonical PKCS#8 DER;
+    //  an Age-usage X25519 encodes its private key as an age identity string.)
+    let x_u = into_unified(
+        generate_key(KeyKind::X25519, KeyUsage::Pgp, "", false).expect("x25519 keygen"),
+    );
+    let x_der = x_u
+        .private_key
+        .as_ref()
+        .expect("x private")
+        .expose()
+        .to_vec();
+    let x_pem = encode_pkcs8_plain_pem(&x_der, false).expect("encode x25519 pkcs8 pem");
 
-    // LOW-03: X25519 PKCS#8 plain PEM import succeeds (both default Pgp and explicit Age).
-    let x25519_u =
-        into_unified(generate_key(KeyKind::X25519, KeyUsage::Pgp, "", false).expect("x25519"));
-    let x25519_pem = encode_pkcs8_plain_pem(x25519_u.private_key.as_ref().unwrap().expose(), false)
-        .expect("encode x25519 pkcs8 pem");
-    let out_x_pgp = client
+    let fresh_path = dir.path().join("x25519-fresh.vgdb");
+    let fresh = init_client(&fresh_path).await;
+    let outcome = fresh
         .import_key_or_cert_bundle(
-            vault.id,
-            None,
-            "Imported X25519 PGP",
-            x25519_pem.as_bytes(),
-            None,
-            ImportPassphraseSource::None,
-            vec![],
-            None,
-        )
-        .await
-        .expect("LOW-03: X25519 PKCS#8 import with default usage succeeds");
-    let x_pgp = out_x_pgp.key.expect("key imported");
-    assert_eq!(x_pgp.key_usage, Some(KeyUsage::Pgp));
-    assert_eq!(x_pgp.key_kind, Some(KeyKind::X25519));
-
-    let out_x_age = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            None,
-            "Imported X25519 Age",
-            x25519_pem.as_bytes(),
+            "Imported X25519",
+            x_pem.as_bytes(),
             Some(KeyUsage::Age),
-            ImportPassphraseSource::None,
-            vec![],
             None,
         )
         .await
-        .expect("LOW-03: X25519 PKCS#8 import as Age succeeds");
-    assert_eq!(out_x_age.key.expect("age").key_usage, Some(KeyUsage::Age));
+        .expect("import x25519 pkcs8 with Age hint");
+    let imported = outcome.key.expect("imported x25519 key");
+    assert_eq!(imported.key_kind, Some(KeyKind::X25519));
+    assert_eq!(imported.key_usage, KeyUsage::Age);
 
-    // LOW-05: LinkedSecretWithOverride rejects expired passphrase secrets.
-    let expired_pp = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "secrets/expired-pp",
-            Some("Expired Passphrase"),
-            vec![],
-            None,
-            None,
-            false,
-            Some(Timestamp::from_unix_timestamp(1_000_000_000).expect("past ts")),
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"old-pass"))),
-            None,
-            None,
-        )
+    // Also exercise the client-side export path: a Pgp-usage X25519 stored by
+    // the client exports as PKCS#8 plain PEM and re-imports as Age.
+    let stored_x = client
+        .generate_and_store_key("Stored X25519", KeyKind::X25519, KeyUsage::Pgp, "")
         .await
-        .expect("create expired pp");
-    let p256_u =
-        into_unified(generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).expect("p256"));
-    let enc_p256_pem = encrypt_pkcs8_pem_with_iterations(
-        p256_u.private_key.as_ref().unwrap().expose(),
-        b"override-pass",
-        10,
-        false,
-    )
-    .expect("enc p256");
-    let exp_err = client
-        .import_key_or_cert_bundle(
-            vault.id,
-            None,
-            "Should Fail Expired PP",
-            enc_p256_pem.as_bytes(),
-            Some(KeyUsage::Tls),
-            ImportPassphraseSource::LinkedSecretWithOverride {
-                secret_id: expired_pp.id,
-                override_passphrase: SecretText::new("override-pass"),
-            },
-            vec![],
-            None,
-        )
-        .await
-        .expect_err("LOW-05: expired passphrase secret must be rejected");
-    assert!(matches!(exp_err, ClientError::Conflict));
-
-    // LOW-06: Same-slug folder cascade with shifted `-2` path succeeds atomically.
-    let folder = client
-        .create_group(vault.id, None, "SwapFolder", None, None)
-        .await
-        .expect("create SwapFolder");
-    let item_first = client
-        .create_secret_payload(
-            vault.id,
-            Some(folder.id),
-            "swapfolder/doc",
-            Some("Doc"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"first"))),
-            None,
-            None,
-        )
-        .await
-        .expect("item first");
-    let item_second = client
-        .create_secret_payload(
-            vault.id,
-            Some(folder.id),
-            "swapfolder/doc-2",
-            Some("Doc"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"second"))),
-            None,
-            None,
-        )
-        .await
-        .expect("item second");
-    // Swap their paths via move_or_rename_secret so the older item holds `-2` and the newer holds `doc`,
-    // then rename the folder to trigger a same-slug cascade path swap!
-    let item_first_tmp = client
-        .move_or_rename_secret(
-            vault.id,
-            item_first.id,
-            Some(folder.id),
-            "Doc-Tmp",
-            item_first.row_version,
-        )
-        .await
-        .expect("move first to tmp");
-    let item_second_main = client
-        .move_or_rename_secret(
-            vault.id,
-            item_second.id,
-            Some(folder.id),
-            "Doc",
-            item_second.row_version,
-        )
-        .await
-        .expect("move second to Doc");
-    let _item_first_two = client
-        .move_or_rename_secret(
-            vault.id,
-            item_first.id,
-            Some(folder.id),
-            "Doc",
-            item_first_tmp.row_version,
-        )
-        .await
-        .expect("move first to Doc-2");
-    assert_eq!(item_second_main.path.as_str(), "swapfolder/doc");
-    let sync_seq = client
-        .rename_or_move_folder(
-            vault.id,
-            folder.id,
-            None,
-            "SwapFolder",
-            None,
-            None,
-            folder.row_version,
-        )
-        .await
-        .expect("LOW-06: same-slug cascade path swap must not hit UNIQUE conflict");
-    assert!(sync_seq > 0);
-
-    // LOW-01: Passkey create/update/restore atomically keeps vault_passkey_index synced.
-    let pk_seed_1 = [0x51u8; 32];
-    let pk_pub_1 = SigningKey::from_bytes(&pk_seed_1)
-        .verifying_key()
-        .to_bytes()
-        .to_vec();
-    let pk_v1 = client
-        .create_passkey(
-            vault.id,
-            None,
-            "auth/restore-pk",
-            Some("Restore Passkey"),
-            PasskeyBody {
-                rp_id: SecretText::new("v1.rp.example"),
-                rp_name: SecretText::new("V1 RP"),
-                user_name: SecretText::new("alice"),
-                user_handle: SecretBytes::from_slice(b"u1"),
-                credential_id: SecretBytes::from_slice(b"cred-v1"),
-                alg: PasskeyAlg::Ed25519,
-                private_key: KeyBytes::new(pk_seed_1),
-                public_key: pk_pub_1,
-                sign_count: 0,
-                backup_eligible: false,
-                backup_state: false,
-                custom_fields: vec![],
-            },
-        )
-        .await
-        .expect("create passkey v1");
-    let pk_seed_2 = [0x52u8; 32];
-    let pk_pub_2 = SigningKey::from_bytes(&pk_seed_2)
-        .verifying_key()
-        .to_bytes()
-        .to_vec();
-    let pk_v2 = client
-        .update_secret_payload(
-            vault.id,
-            pk_v1.id,
-            None,
-            "auth/restore-pk",
-            Some("Restore Passkey"),
-            vec![],
-            None,
-            Payload::Passkey(PasskeyBody {
-                rp_id: SecretText::new("v2.rp.example"),
-                rp_name: SecretText::new("V2 RP"),
-                user_name: SecretText::new("alice"),
-                user_handle: SecretBytes::from_slice(b"u1"),
-                credential_id: SecretBytes::from_slice(b"cred-v2"),
-                alg: PasskeyAlg::Ed25519,
-                private_key: KeyBytes::new(pk_seed_2),
-                public_key: pk_pub_2,
-                sign_count: 1,
-                backup_eligible: false,
-                backup_state: false,
-                custom_fields: vec![],
-            }),
-            None,
-            None,
-            pk_v1.row_version,
-        )
-        .await
-        .expect("update passkey v2");
-    assert_eq!(
-        client
-            .list_passkeys_by_rp(vault.id, "v2.rp.example")
-            .await
-            .expect("lookup v2")
-            .len(),
-        1
-    );
-    let pk_v3 = client
-        .restore_secret_version(vault.id, pk_v1.id, 1, pk_v2.row_version)
-        .await
-        .expect("restore passkey v1");
-    assert_eq!(pk_v3.current_version_num, 3);
-    assert_eq!(
-        client
-            .list_passkeys_by_rp(vault.id, "v1.rp.example")
-            .await
-            .expect("lookup restored v1")
-            .len(),
-        1
-    );
-
-    // LOW-02: Export into a newly created nested directory verifies 0700 parent + 0600 file.
-    let nested_export = dir.path().join("nested_exports/p256.pem");
-    let (p256_dto, _) = client
-        .generate_and_store_key(
-            vault.id,
-            None,
-            "Export P256",
-            KeyKind::EcP256,
-            KeyUsage::Tls,
-            "",
-            None,
-            vec![],
-            None,
-        )
-        .await
-        .expect("gen p256");
+        .expect("store x25519");
+    let x_export = dir.path().join("x25519-export.pem");
     client
         .export_key_or_cert(
-            vault.id,
-            p256_dto.id,
+            stored_x.id,
             KeyOrCertExportFormat::Pkcs8PlainPem,
             None,
-            &nested_export,
+            &x_export,
         )
         .await
-        .expect("LOW-02 export to nested dir");
-    #[cfg(unix)]
-    assert_eq!(
-        std::fs::symlink_metadata(&nested_export)
-            .expect("stat file")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    #[cfg(unix)]
-    assert_eq!(
-        std::fs::symlink_metadata(nested_export.parent().unwrap())
-            .expect("stat parent")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+        .expect("export stored x25519 pkcs8 plain");
+    let x_export_bytes = std::fs::read(&x_export).expect("read x export");
+    let outcome2 = fresh
+        .import_key_or_cert_bundle(
+            "Imported X25519 Export",
+            &x_export_bytes,
+            Some(KeyUsage::Age),
+            None,
+        )
+        .await
+        .expect("import exported x25519 pkcs8 with Age hint");
+    assert_eq!(outcome2.key.expect("key2").key_kind, Some(KeyKind::X25519));
+
+    // Passkey custom field on a login secret: update to v2, restore v1.
+    let pk_v1_json = r#"{"rp_id":"v1.example","alg":"ES256"}"#;
+    let pk_v2_json = r#"{"rp_id":"v2.example","alg":"ES256"}"#;
+    let passkey_field = |json: &str| SecretFieldDto {
+        name: "passkey".to_owned(),
+        label: Some("Passkey".to_owned()),
+        type_hint: FieldTypeHint::Passkey,
+        encrypted: true,
+        value: Some(WireSecretText::from_str_slice(json)),
+        ..SecretFieldDto::default()
+    };
+
+    let login = client
+        .create_secret(CreateSecretDto {
+            key: Some("auth/restore-pk".to_owned()),
+            create_missing_groups: true,
+            username: Some("alice".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"pw-v1"))),
+            fields: vec![passkey_field(pk_v1_json)],
+            ..CreateSecretDto::default()
+        })
+        .await
+        .expect("create login with passkey field");
+    let revealed1 = client.reveal_secret(login.id).await.expect("reveal v1");
+    let pk1 = revealed1
+        .fields
+        .iter()
+        .find(|f| f.field_key == "passkey")
+        .expect("passkey field v1");
+    assert_eq!(pk1.value.as_str(), pk_v1_json);
+
+    let updated = client
+        .update_secret(
+            login.id,
+            UpdateSecretDto {
+                expected_row_version: login.row_version,
+                fields: Some(vec![SecretFieldUpdateDto::Set(Box::new(passkey_field(
+                    pk_v2_json,
+                )))]),
+                ..UpdateSecretDto::default()
+            },
+        )
+        .await
+        .expect("update passkey field to v2");
+    let revealed2 = client.reveal_secret(login.id).await.expect("reveal v2");
+    let pk2 = revealed2
+        .fields
+        .iter()
+        .find(|f| f.field_key == "passkey")
+        .expect("passkey field v2");
+    assert_eq!(pk2.value.as_str(), pk_v2_json);
+
+    client
+        .restore_secret_version(login.id, 1, updated.row_version)
+        .await
+        .expect("restore passkey v1");
+    let revealed3 = client
+        .reveal_secret(login.id)
+        .await
+        .expect("reveal restored");
+    let pk3 = revealed3
+        .fields
+        .iter()
+        .find(|f| f.field_key == "passkey")
+        .expect("passkey field restored");
+    assert_eq!(pk3.value.as_str(), pk_v1_json);
+
+    // Group swap-rename via a temporary slug intermediate.
+    let alpha = client
+        .create_group(CreateGroupDto {
+            id: None,
+            parent_id: None,
+            name: "Alpha".to_owned(),
+            slug: Some("alpha".to_owned()),
+            icon_id: None,
+            sort_order: 0,
+        })
+        .await
+        .expect("create Alpha");
+    let beta = client
+        .create_group(CreateGroupDto {
+            id: None,
+            parent_id: None,
+            name: "Beta".to_owned(),
+            slug: Some("beta".to_owned()),
+            icon_id: None,
+            sort_order: 0,
+        })
+        .await
+        .expect("create Beta");
+
+    rename_group_slug(&client, alpha.id, "alpha-tmp").await;
+    rename_group_slug(&client, beta.id, "alpha").await;
+    rename_group_slug(&client, alpha.id, "beta").await;
+
+    assert_eq!(group_prefix(&client, alpha.id).await, "beta");
+    assert_eq!(group_prefix(&client, beta.id).await, "alpha");
 }
 
 // On macOS, /var is a system symlink; keep the TempDir alive while using its real root.

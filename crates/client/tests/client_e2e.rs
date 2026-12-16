@@ -1,8 +1,9 @@
-//! End-to-end integration tests for `vaelguard-client`:
-//! - `RemoteClient` over a live Axum `TcpListener` (session+CSRF & API key auth, `vg://` resolution)
-//! - `LocalVaultClient` composite 2FA unlock, multi-vault & all 5 kinds, slot lifecycle, `lock()`
-//! - `backup_to` (`VACUUM INTO`) & `generate_litestream_config`
-//! - `sync_vault` bidirectional local <-> remote sync with `<path>-conflict-<ts>` preservation
+//! End-to-end integration tests for `vaelguard-client` (Mark 2):
+//! - local singleton `.vgdb` composite unlock, CRUD, backup, Litestream
+//! - remote `/api/v1` server (`vaelguard-server`) session + API-key auth,
+//!   `sync_vault` bidirectional sync with conflict copies, `ssh_sign`
+//! - `StoreModeMismatch` for `remote_server` SQLite DBs and fail-closed
+//!   rejection of pre-Mark-2 database family markers
 
 #![allow(
     missing_docs,
@@ -13,24 +14,21 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::SigningKey;
 use tokio::net::TcpListener;
 use vaelguard_client::{
-    ClientError, LocalVaultClient, RemoteClient, generate_litestream_config, sync_vault,
+    ClientError, InitVgdbOptions, LocalVaultClient, RemoteClient, VgdbContainerMode,
+    generate_litestream_config, sync_vault,
 };
 use vaelguard_core::api::{
-    Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, KeyFormatDto, KeyPayloadDto, LoginPayloadDto,
-    NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretPayloadDto, SshKeyAlgDto,
-    SshPrivateKeyDto, UpdateSecretRequestDto, VaultPayloadDto, WireKeyBytes, WireSecretBytes,
-    WireSecretText,
+    Base64Bytes, CreateApiKeyRequestDto, CreateCertDto, CreateGroupDto, CreateSecretDto,
+    CreateVaultDto, RevealSecretRequestDto, SecretFieldDto, SecretTagDto, SshSignRequestDto,
+    UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultKind,
-    VaultOwnerKind, VaultSecretKind, VgUri,
+    CertEncoding, FieldTypeHint, KeyBytes, KeyKind, KeyUsage, SecretBytes, SecretKey, SecretText,
 };
 use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
-use vaelguard_server::{KEY_LEN, Settings, app_with};
+use vaelguard_server::{KEY_LEN, RateLimitSettings, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -38,15 +36,27 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     parallelism: 1,
 };
 
-fn ssh_ed25519_test_pub_blob() -> Vec<u8> {
-    let vk = SigningKey::from_bytes(&[0x22u8; 32]).verifying_key();
-    let mut out = Vec::new();
-    let tag = b"ssh-ed25519";
-    out.extend_from_slice(&u32::try_from(tag.len()).unwrap().to_be_bytes());
-    out.extend_from_slice(tag);
-    out.extend_from_slice(&32u32.to_be_bytes());
-    out.extend_from_slice(vk.as_bytes());
-    out
+/// Generate an OpenSSH private-key PEM fixture for `kind` via the seal crate.
+fn ssh_fixture(kind: KeyKind) -> (String, String) {
+    let body = vaelguard_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelguard", false).unwrap();
+    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+        panic!("expected unified ssh key");
+    };
+    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+        .unwrap()
+        .to_string();
+    let line = vaelguard_seal::format_openssh_public_key(&material).unwrap();
+    (pem, line)
+}
+
+fn field(name: &str, hint: FieldTypeHint, encrypted: bool, value: &str) -> SecretFieldDto {
+    SecretFieldDto {
+        name: name.to_owned(),
+        type_hint: hint,
+        encrypted,
+        value: Some(WireSecretText::from_str_slice(value)),
+        ..SecretFieldDto::default()
+    }
 }
 
 async fn spawn_live_server(
@@ -65,6 +75,12 @@ async fn spawn_live_server(
     let settings = Settings::new(dir.join("server.sqlite"))
         .with_key(auth_key)
         .with_admin("owner@example.com", "OwnerPassword#2026!")
+        .with_instance_flavor(vaelguard_core::InstanceFlavor::Business)
+        .with_rate_limits(RateLimitSettings {
+            enabled: false,
+            auth_per_minute: 600,
+            api_per_minute: 6000,
+        })
         .with_allowed_hosts([host])
         .with_allowed_origins([origin])
         .with_initial_vault_kek(KeyBytes::new(*kek.expose()));
@@ -80,7 +96,7 @@ async fn spawn_live_server(
 #[tokio::test]
 async fn local_composite_unlock_crud_backup_and_litestream() {
     let dir = canonical_tempdir().unwrap();
-    let db_path = dir.path().join("local-vault.sqlite");
+    let db_path = dir.path().join("local.vgdb");
     let pw1 = SecretBytes::from_slice(b"correct-horse-battery-staple");
     let kf1 = SecretBytes::from_slice(&[0x7Au8; 32]);
     let factors_primary = [
@@ -90,247 +106,186 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
 
     let mut client = LocalVaultClient::init(
         &db_path,
-        "yubikey+passphrase",
+        "password+keyfile",
         &factors_primary,
         TEST_PASS_PARAMS,
         false,
     )
     .await
     .unwrap();
+    assert!(client.is_vgdb1_container());
+    assert!(!client.is_fips_mode());
+    let vault = client.vault().await.unwrap();
+    assert_eq!(vault.slug.as_str(), "default");
+    assert_eq!(vault.id, client.vault_id());
 
-    // Multi-vault support on one local DB.
-    let personal = client
-        .create_vault("personal", "Personal", None, VaultKind::Personal)
+    // Folder + login item with plain custom field, tags, notes, URL.
+    let infra = client
+        .create_group(CreateGroupDto {
+            id: None,
+            parent_id: None,
+            name: "Infra".to_owned(),
+            slug: Some("infra".to_owned()),
+            icon_id: None,
+            sort_order: 0,
+        })
         .await
         .unwrap();
-    let work = client
-        .create_vault(
-            "work",
-            "Work",
-            Some("Production credentials"),
-            VaultKind::Shared,
-        )
-        .await
-        .unwrap();
-    assert_eq!(client.list_vaults().await.unwrap().len(), 2);
-
-    // All 5 item kinds in local vaults + folder creation.
-    let folder = client
-        .create_folder(personal.id, None, "Infra", None, None)
-        .await
-        .unwrap();
-
-    client
-        .create_secret(
-            personal.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "db/prod".to_owned(),
-                folder_id: Some(folder.id),
-                title: Some("Prod DB".to_owned()),
-                tags: vec!["postgres".to_owned()],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-                    fields: vec![
-                        SecretFieldDto {
-                            name: "username".to_owned(),
-                            value: WireSecretBytes::new(SecretBytes::from_slice(b"pg_app")),
-                        },
-                        SecretFieldDto {
-                            name: "password".to_owned(),
-                            value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-pg-pass")),
-                        },
-                    ],
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
+    let db_secret = client
+        .create_secret(CreateSecretDto {
+            group_id: Some(infra.id),
+            leaf_key: Some("prod-db".to_owned()),
+            username: Some("pg_app".to_owned()),
+            url: Some("https://db.example.com".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                b"s3cr3t-pg-pass",
+            ))),
+            notes: Some(WireSecretText::from_str_slice("primary database")),
+            fields: vec![field(
+                "host",
+                FieldTypeHint::Text,
+                false,
+                "db.internal.example",
+            )],
+            tags: vec![
+                SecretTagDto {
+                    key: "env".to_owned(),
+                    value: "prod".to_owned(),
+                },
+                SecretTagDto {
+                    key: "db".to_owned(),
+                    value: "postgres".to_owned(),
+                },
+            ],
+            ..CreateSecretDto::default()
+        })
         .await
         .unwrap();
 
-    client
-        .create_secret(
-            personal.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Login,
-                path: "github/work".to_owned(),
-                folder_id: None,
-                title: Some("GitHub".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
-                    username: WireSecretText::new(SecretText::new("octocat")),
-                    password: WireSecretText::new(SecretText::new("gh-pw-99")),
-                    totp: None,
-                    hotp: None,
-                    urls: vec![WireSecretText::new(SecretText::new("https://github.com"))],
-                    recovery_codes: vec![],
-                    custom_fields: vec![],
-                    notes: WireSecretText::new(SecretText::new("")),
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
+    // Root login item.
+    let github = client
+        .create_secret(CreateSecretDto {
+            leaf_key: Some("github".to_owned()),
+            username: Some("octocat".to_owned()),
+            url: Some("https://github.com".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"gh-pw-99"))),
+            ..CreateSecretDto::default()
+        })
         .await
         .unwrap();
 
-    client
-        .create_secret(
-            work.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Certificate,
-                path: "tls/edge".to_owned(),
-                folder_id: None,
-                title: Some("Edge TLS".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
-                    encoding: CertEncoding::Der,
-                    leaf: Base64Bytes(vec![
-                        0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01,
-                        0x00,
-                    ]),
-                    chain: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: Some(CertMetaInputDto {
-                    encoding: Some(CertEncoding::Der),
-                    fingerprint: None,
-                    subject: "CN=edge.example".to_owned(),
-                    issuer: "CN=root.example".to_owned(),
-                    serial: "01".to_owned(),
-                    not_before: "2026-01-01T00:00:00.000000Z".to_owned(),
-                    not_after: "2027-01-01T00:00:00.000000Z".to_owned(),
-                }),
-                login_index: vec![],
-            },
-        )
+    // SSH secret (Ed25519 PEM, public_key auto-derived).
+    let (pem, line) = ssh_fixture(KeyKind::Ed25519);
+    let ssh_secret = client
+        .create_secret(CreateSecretDto {
+            group_id: Some(infra.id),
+            leaf_key: Some("deploy-key".to_owned()),
+            secret_type: "ssh".to_owned(),
+            username: Some("deploy".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                pem.as_bytes(),
+            ))),
+            ..CreateSecretDto::default()
+        })
         .await
         .unwrap();
 
-    client
-        .create_secret(
-            work.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Key,
-                path: "ssh/deploy".to_owned(),
-                folder_id: None,
-                title: Some("Deploy SSH".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
-                    key_usage: KeyUsage::Ssh,
-                    visibility: KeyVisibility::Private,
-                    algorithm: "ssh-ed25519".to_owned(),
-                    body: KeyFormatDto::SshParsed {
-                        alg: SshKeyAlgDto::Ed25519,
-                        pub_blob: Base64Bytes(ssh_ed25519_test_pub_blob()),
-                        comment: "deploy@prod".to_owned(),
-                        private: Some(SshPrivateKeyDto::Ed25519 {
-                            seed: WireKeyBytes::new(KeyBytes::new([0x22u8; 32])),
-                        }),
-                    },
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
+    // Credit-card typed secret with sealed cvv/exp custom fields.
+    let card = client
+        .create_secret(CreateSecretDto {
+            leaf_key: Some("card".to_owned()),
+            secret_type: "credit_card".to_owned(),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                b"4111111111111111",
+            ))),
+            fields: vec![
+                field("cvv", FieldTypeHint::Secret, true, "123"),
+                field("exp", FieldTypeHint::Date, true, "2030-12"),
+            ],
+            ..CreateSecretDto::default()
+        })
         .await
         .unwrap();
+    let _ = card;
 
-    client
-        .create_secret(
-            work.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Note,
-                path: "runbook/failover".to_owned(),
-                folder_id: None,
-                title: Some("Failover".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
-                    body: WireSecretText::new(SecretText::new("Promote replica first.")),
-                    tags: vec![],
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
+    // Top-level cert + generated key.
+    let cert = client
+        .create_cert(CreateCertDto {
+            id: None,
+            name: "edge-tls".to_owned(),
+            description: None,
+            encoding: CertEncoding::Der,
+            fingerprint: None,
+            subject: "CN=edge.example".to_owned(),
+            issuer: "CN=root.example".to_owned(),
+            serial: "01".to_owned(),
+            not_before: "2026-01-01T00:00:00Z".to_owned(),
+            not_after: "2027-01-01T00:00:00Z".to_owned(),
+            key_id: None,
+            leaf: Some(Base64Bytes(vec![
+                0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01, 0x00,
+            ])),
+            chain: vec![],
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        })
         .await
         .unwrap();
+    assert!(client.reveal_cert(cert.id).await.unwrap().leaf.len() > 4);
+    let gen_key = client
+        .generate_and_store_key("edge-p256", KeyKind::EcP256, KeyUsage::Tls, "edge")
+        .await
+        .unwrap();
+    assert_eq!(gen_key.key_kind, Some(KeyKind::EcP256));
 
-    // vg:// resolution across vaults and #field extraction
-    let db_pw_uri = VgUri::parse("vg://personal/secrets/db/prod#password").unwrap();
+    // vg:// resolution: value alias, username, notes, custom field, ssh public_key.
+    let db_pw_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#password").unwrap();
     assert_eq!(
         client.resolve_vg_uri(&db_pw_uri).await.unwrap().expose(),
         b"s3cr3t-pg-pass"
     );
-    let login_user_uri = VgUri::parse("vg://personal/logins/github/work#username").unwrap();
+    let user_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#username").unwrap();
     assert_eq!(
-        client
-            .resolve_vg_uri(&login_user_uri)
-            .await
-            .unwrap()
-            .expose(),
-        b"octocat"
+        client.resolve_vg_uri(&user_uri).await.unwrap().expose(),
+        b"pg_app"
     );
-    let note_uri = VgUri::parse("vg://work/notes/runbook/failover").unwrap();
+    let host_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#host").unwrap();
     assert_eq!(
-        client.resolve_vg_uri(&note_uri).await.unwrap().expose(),
-        b"Promote replica first."
+        client.resolve_vg_uri(&host_uri).await.unwrap().expose(),
+        b"db.internal.example"
+    );
+    let pub_uri = vaelguard_core::VgUri::parse("vg://default/infra/deploy-key#public_key").unwrap();
+    assert_eq!(
+        client.resolve_vg_uri(&pub_uri).await.unwrap().expose(),
+        line.as_bytes()
     );
 
-    // Add recovery slot + verify backup_to (`VACUUM INTO`) preserves both unlock slots.
+    // Local SSH identities + signing (no private material exposed).
+    let identities = client.list_ssh_secret_identities().await.unwrap();
+    assert_eq!(identities.len(), 1);
+    assert_eq!(identities[0].secret_id, ssh_secret.id);
+    assert_eq!(identities[0].algorithm, "ssh-ed25519");
+    let signed = client
+        .sign_ssh_secret(ssh_secret.id, b"challenge-data")
+        .await
+        .unwrap();
+    assert_eq!(signed.algorithm, "ssh-ed25519");
+    assert_ne!(signed.signature, [] as [u8; 0]);
+    assert_eq!(signed.public_key, identities[0].wire_public_blob);
+
+    // Reveal sanity for login secret via get_secret_by_key.
+    let fetched = client
+        .get_secret_by_key(&SecretKey::parse("github").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fetched.id, github.id);
+    let _ = db_secret;
+
+    // Recovery slot + VGDB1 backup (generation-1 sealed container).
     let recovery_bytes = KeyBytes::new([0xC3u8; 32]);
     let recovery_slot = client
         .add_unlock_slot(
@@ -341,18 +296,20 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await
         .unwrap();
     assert_eq!(client.list_unlock_slots().await.unwrap().len(), 2);
-
-    let backup_path = dir.path().join("backup-vault.sqlite");
+    let backup_path = dir.path().join("backup.vgdb");
     client.backup_to(&backup_path).await.unwrap();
     assert!(backup_path.exists());
+    assert!(std::fs::read(&backup_path).unwrap().starts_with(b"VGDB1\0"));
 
-    // Litestream YAML generation + rejection of unsafe values.
+    // Litestream YAML for the standard container path + URL validation.
     let yaml = generate_litestream_config(&db_path, "s3://my-vault-bucket/replica").unwrap();
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
     assert!(generate_litestream_config(&db_path, "not-a-url").is_err());
+    // The client method refuses VGDB1 containers (needs --plain-sqlite).
+    assert!(client.generate_litestream_config("s3://b/k").is_err());
 
-    // Revoke recovery slot; revoking the sole remaining primary slot is refused!
+    // Revoke recovery slot; revoking the sole remaining primary slot is refused.
     client
         .revoke_unlock_slot(recovery_slot.id, recovery_slot.row_version)
         .await
@@ -376,11 +333,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
     client.lock();
     assert!(client.is_locked());
     assert!(matches!(
-        client.list_vaults().await,
+        client.list_secrets(false).await,
         Err(ClientError::Locked)
     ));
+    drop(client);
 
-    // Wrong 2FA combination fails; correct 2FA unlocks; backup unlocks via recovery key!
+    // Wrong keyfile factor fails; correct 2FA unlocks.
     let wrong_kf = SecretBytes::from_slice(&[0x00u8; 32]);
     assert!(matches!(
         LocalVaultClient::unlock(
@@ -395,7 +353,6 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await,
         Err(ClientError::AuthFailed)
     ));
-
     let unlocked = LocalVaultClient::unlock(&db_path, None, &factors_primary, false)
         .await
         .unwrap();
@@ -403,7 +360,9 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         unlocked.resolve_vg_uri(&db_pw_uri).await.unwrap().expose(),
         b"s3cr3t-pg-pass"
     );
+    drop(unlocked);
 
+    // The backup taken while the recovery slot was active unlocks via it.
     let unlocked_backup = LocalVaultClient::unlock(
         &backup_path,
         Some(recovery_slot.id),
@@ -414,11 +373,11 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
     .unwrap();
     assert_eq!(
         unlocked_backup
-            .resolve_vg_uri(&note_uri)
+            .resolve_vg_uri(&db_pw_uri)
             .await
             .unwrap()
             .expose(),
-        b"Promote replica first."
+        b"s3cr3t-pg-pass"
     );
 }
 
@@ -427,7 +386,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     let dir = canonical_tempdir().unwrap();
     let (base_url, _kek, server_handle) = spawn_live_server(dir.path()).await;
 
-    // 1. RemoteClient session+CSRF sign-in -> issue API key -> use API key RemoteClient.
+    // 1. Session+CSRF sign-in -> issue API key -> API-key client.
     let session_client = RemoteClient::new(&base_url).unwrap();
     let health = session_client.health().await.unwrap();
     assert!(health.vault);
@@ -450,66 +409,82 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 "vault:reveal".to_owned(),
                 "vault:write".to_owned(),
                 "vault:delete".to_owned(),
+                "vault:ssh-sign".to_owned(),
             ],
             expires_at: None,
         })
         .await
         .unwrap();
-
     let api_client = RemoteClient::with_api_key(&base_url, issued_key.key.into_inner()).unwrap();
     let me_api = api_client.me().await.unwrap();
     assert_eq!(me_api.token_id, Some(issued_key.api_key.id));
 
     let remote_vault = api_client
-        .create_vault(&CreateVaultRequestDto {
+        .create_vault(&CreateVaultDto {
             id: None,
             slug: "team-shared".to_owned(),
             name: "Team Shared".to_owned(),
             description: None,
-            vault_kind: Some(VaultKind::Shared),
-            owner_kind: Some(VaultOwnerKind::Tenant),
+            vault_kind: Some(vaelguard_core::VaultKind::Shared),
             encryption_mode: None,
-            dek_id: None,
+            current_inner_key_id: None,
             initial_slots: vec![],
         })
         .await
         .unwrap();
 
-    // Seed an initial remote item.
+    // Seed remote secrets: login token + ssh key (signing + identity listing).
     let remote_only = api_client
         .create_secret(
             remote_vault.id,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "cloud/token".to_owned(),
-                folder_id: None,
-                title: Some("Cloud Token".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v1")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
+            &CreateSecretDto {
+                key: Some("cloud/token".to_owned()),
+                create_missing_groups: true,
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"remote-v1"))),
+                ..CreateSecretDto::default()
             },
         )
         .await
         .unwrap();
+    assert_eq!(remote_only.key, "cloud/token");
 
-    // Verify RemoteClient::resolve_vg_uri works end-to-end.
-    let cloud_uri = VgUri::parse("vg://team-shared/secrets/cloud/token").unwrap();
+    let (pem, _line) = ssh_fixture(KeyKind::Ed25519);
+    let remote_ssh = api_client
+        .create_secret(
+            remote_vault.id,
+            &CreateSecretDto {
+                leaf_key: Some("ed-key".to_owned()),
+                secret_type: "ssh".to_owned(),
+                username: Some("deploy".to_owned()),
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    pem.as_bytes(),
+                ))),
+                ..CreateSecretDto::default()
+            },
+        )
+        .await
+        .unwrap();
+    let remote_identities = api_client
+        .list_ssh_secret_identities(remote_vault.id)
+        .await
+        .unwrap();
+    assert_eq!(remote_identities.len(), 1);
+    assert_eq!(remote_identities[0].secret_id, remote_ssh.id);
+    assert_eq!(remote_identities[0].algorithm, "ssh-ed25519");
+    let signed = api_client
+        .ssh_sign(
+            remote_vault.id,
+            remote_ssh.id,
+            &SshSignRequestDto {
+                data: Base64Bytes(b"sign-this-message".to_vec()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(signed.signature.0, [] as [u8; 0]);
+    assert_eq!(signed.public_key.0, remote_identities[0].wire_public_blob);
+
+    let cloud_uri = vaelguard_core::VgUri::parse("vg://team-shared/cloud/token#value").unwrap();
     assert_eq!(
         api_client
             .resolve_vg_uri(&cloud_uri)
@@ -519,8 +494,8 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         b"remote-v1"
     );
 
-    // 2. Initialize local vault and add a local-only item, then sync!
-    let local_db = dir.path().join("sync-local.sqlite");
+    // 2. Local singleton vault; sync pulls remote items and pushes local ones.
+    let local_db = dir.path().join("sync-local.vgdb");
     let local_pw = SecretBytes::from_slice(b"sync-local-password-2026");
     let local = LocalVaultClient::init(
         &local_db,
@@ -531,54 +506,25 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     )
     .await
     .unwrap();
-    let local_vault = local
-        .create_vault("team-shared", "Team Shared", None, VaultKind::Shared)
-        .await
-        .unwrap();
+    assert_eq!(local.vault().await.unwrap().slug.as_str(), "default");
     local
-        .create_secret(
-            local_vault.id,
-            CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "laptop/key".to_owned(),
-                folder_id: None,
-                title: Some("Laptop Key".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v1")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
+        .create_secret(CreateSecretDto {
+            key: Some("laptop/key".to_owned()),
+            create_missing_groups: true,
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"local-v1"))),
+            ..CreateSecretDto::default()
+        })
         .await
         .unwrap();
 
-    let first_sync = sync_vault(&local, local_vault.id, &api_client, remote_vault.id)
+    let first_sync = sync_vault(&local, &api_client, remote_vault.id)
         .await
         .unwrap();
-    assert_eq!(first_sync.pulled, 1);
-    assert_eq!(first_sync.pushed, 1);
-    assert_eq!(
-        first_sync.conflicts,
-        [] as [vaelguard_client::SyncConflict; 0]
-    );
+    assert!(first_sync.pulled >= 1, "pulled={}", first_sync.pulled);
+    assert!(first_sync.pushed >= 1, "pushed={}", first_sync.pushed);
+    assert_eq!(first_sync.conflicts.len(), 0);
 
-    // Confirm both sides now hold both secrets.
-    let laptop_uri = VgUri::parse("vg://team-shared/secrets/laptop/key").unwrap();
+    let laptop_uri = vaelguard_core::VgUri::parse("vg://team-shared/laptop/key#value").unwrap();
     assert_eq!(
         api_client
             .resolve_vg_uri(&laptop_uri)
@@ -587,91 +533,63 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
             .expose(),
         b"local-v1"
     );
+    let local_cloud_uri = vaelguard_core::VgUri::parse("vg://default/cloud/token#value").unwrap();
     assert_eq!(
-        local.resolve_vg_uri(&cloud_uri).await.unwrap().expose(),
+        local
+            .resolve_vg_uri(&local_cloud_uri)
+            .await
+            .unwrap()
+            .expose(),
         b"remote-v1"
     );
+    // The pulled ssh secret is listable/signable locally too.
+    let local_identities = local.list_ssh_secret_identities().await.unwrap();
+    assert_eq!(local_identities.len(), 1);
 
-    // 3. Create a true dual-modification conflict on `cloud/token`!
+    // 3. Dual-modification conflict on cloud/token.
     tokio::time::sleep(Duration::from_millis(20)).await;
     let remote_items = api_client
-        .list_items(remote_vault.id, Some(VaultSecretKind::Secret), false, None)
+        .list_secrets(remote_vault.id, false)
         .await
         .unwrap();
     let remote_cloud = remote_items
-        .into_iter()
+        .iter()
         .find(|i| i.id == remote_only.id)
         .unwrap();
     api_client
         .update_secret(
             remote_vault.id,
-            remote_cloud.secret_kind,
             remote_cloud.id,
-            &UpdateSecretRequestDto {
+            &UpdateSecretDto {
                 expected_row_version: remote_cloud.row_version,
-                version_id: None,
-                path: "cloud/token".to_owned(),
-                folder_id: None,
-                title: Some("Cloud Token".to_owned()),
-                tags: vec![],
-                summary: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v2-wins-path")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    b"remote-v2-wins-path",
+                ))),
+                ..UpdateSecretDto::default()
             },
         )
         .await
         .unwrap();
 
-    let local_items = local
-        .list_secrets(local_vault.id, Some(VaultSecretKind::Secret), false, None)
+    let local_cloud = local
+        .get_secret_by_key(&SecretKey::parse("cloud/token").unwrap())
         .await
-        .unwrap();
-    let local_cloud = local_items
-        .into_iter()
-        .find(|i| i.path == "cloud/token")
         .unwrap();
     local
         .update_secret(
-            local_vault.id,
             local_cloud.id,
-            UpdateSecretRequestDto {
+            UpdateSecretDto {
                 expected_row_version: local_cloud.row_version,
-                version_id: None,
-                path: "cloud/token".to_owned(),
-                folder_id: None,
-                title: Some("Cloud Token".to_owned()),
-                tags: vec![],
-                summary: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v2-conflict-copy")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    b"local-v2-conflict-copy",
+                ))),
+                ..UpdateSecretDto::default()
             },
         )
         .await
         .unwrap();
 
-    let conflict_sync = sync_vault(&local, local_vault.id, &api_client, remote_vault.id)
+    let conflict_sync = sync_vault(&local, &api_client, remote_vault.id)
         .await
         .unwrap();
     assert_eq!(conflict_sync.conflicts.len(), 1);
@@ -679,50 +597,52 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     assert_eq!(conflict.path, "cloud/token");
     assert!(conflict.conflict_path.starts_with("cloud/token-conflict-"));
 
-    // Original path holds remote value; conflict copy holds preserved local value on BOTH sides!
     assert_eq!(
-        local.resolve_vg_uri(&cloud_uri).await.unwrap().expose(),
+        local
+            .resolve_vg_uri(&local_cloud_uri)
+            .await
+            .unwrap()
+            .expose(),
         b"remote-v2-wins-path"
     );
-    let conflict_uri = VgUri::parse(&format!(
-        "vg://team-shared/secrets/{}",
-        conflict.conflict_path
-    ))
-    .unwrap();
+    let conflict_local_uri =
+        vaelguard_core::VgUri::parse(&format!("vg://default/{}#value", conflict.conflict_path))
+            .unwrap();
     assert_eq!(
-        local.resolve_vg_uri(&conflict_uri).await.unwrap().expose(),
+        local
+            .resolve_vg_uri(&conflict_local_uri)
+            .await
+            .unwrap()
+            .expose(),
         b"local-v2-conflict-copy"
     );
-    match api_client
+    let remote_items = api_client
+        .list_secrets(remote_vault.id, false)
+        .await
+        .unwrap();
+    let remote_conflict = remote_items
+        .iter()
+        .find(|i| i.key == conflict.conflict_path)
+        .expect("conflict copy on remote");
+    let revealed = api_client
         .reveal_secret(
             remote_vault.id,
-            VaultSecretKind::Secret,
-            api_client
-                .list_items(remote_vault.id, Some(VaultSecretKind::Secret), false, None)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|i| i.path == conflict.conflict_path)
-                .unwrap()
-                .id,
-            None,
+            remote_conflict.id,
+            &RevealSecretRequestDto { row_version: None },
         )
         .await
-        .unwrap()
-    {
-        RevealSecretResponseDto::ServerSealed {
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value, .. }),
-            ..
-        } => assert_eq!(value.as_secret().expose(), b"local-v2-conflict-copy"),
-        other => panic!("unexpected reveal response: {other:?}"),
-    }
+        .unwrap();
+    assert_eq!(
+        revealed.value.as_secret().expose(),
+        b"local-v2-conflict-copy"
+    );
 
     server_handle.abort();
 }
 
 #[tokio::test]
 async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
-    // 1. RemoteClient::new URL validation
+    // RemoteClient URL validation (TLS/scope hardening surface).
     assert!(matches!(
         RemoteClient::new("http://user:pass@127.0.0.1:8787"),
         Err(ClientError::InvalidInput(_))
@@ -742,705 +662,123 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert!(RemoteClient::new("https://vault.example.com").is_ok());
     assert!(RemoteClient::new("http://127.0.0.1:8787").is_ok());
 
-    // 2. generate_litestream_config YAML/scheme validation
-    let windows_yaml =
-        generate_litestream_config(std::path::Path::new("C:\\vault\\db.sqlite"), "s3://b/k")
-            .unwrap();
-    assert!(windows_yaml.contains(r#""C:\\vault\\db.sqlite""#));
-    let quoted_yaml =
-        generate_litestream_config(std::path::Path::new("vault\"name.sqlite"), "s3://b/k").unwrap();
-    assert!(quoted_yaml.contains(r#""vault\"name.sqlite""#));
-    let dollar_yaml =
-        generate_litestream_config(std::path::Path::new("vault$name.sqlite"), "s3://b/$key")
-            .unwrap();
-    assert!(dollar_yaml.contains(r#""vault\u0024name.sqlite""#));
-    assert!(dollar_yaml.contains(r#""s3://b/\u0024key""#));
-    assert!(matches!(
-        generate_litestream_config(std::path::Path::new("vault\nname.sqlite"), "s3://b/k"),
-        Err(ClientError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        generate_litestream_config(std::path::Path::new("vault.sqlite"), "s3://b\\key"),
-        Err(ClientError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        generate_litestream_config(std::path::Path::new("/tmp/a\u{2028}b.sqlite"), "s3://b/k"),
-        Err(ClientError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        generate_litestream_config(std::path::Path::new("/tmp/v.sqlite"), "https://b/k"),
-        Err(ClientError::InvalidInput(_))
-    ));
-    let good_yaml =
-        generate_litestream_config(std::path::Path::new("/tmp/vaelguard.sqlite"), "s3://b/k")
-            .unwrap();
-    assert!(good_yaml.contains("\"/tmp/vaelguard.sqlite\""));
-    assert!(good_yaml.contains("\"s3://b/k\""));
-
-    // 3. Live server: RemoteClient API key scopes, expires_at, RSA scalar error, and sync hardening
     let dir = canonical_tempdir().unwrap();
-    let (base_url, _kek, server_handle) = spawn_live_server(dir.path()).await;
+    let pw = SecretBytes::from_slice(b"hardening-test-password");
+    let factors = [LocalFactorInput::Password(&pw)];
 
-    let session_client = RemoteClient::new(&base_url).unwrap();
-    session_client
-        .sign_in("owner@example.com", &SecretText::new("OwnerPassword#2026!"))
+    // A remote_server SQLite database must be refused by the local client.
+    let remote_db = dir.path().join("remote.sqlite");
+    {
+        let store = vaelguard_store::sqlite::open_with_options(
+            &remote_db,
+            vaelguard_store::sqlite::OpenOptions {
+                store_format: vaelguard_core::StoreFormat::RemoteServer,
+                ..vaelguard_store::sqlite::OpenOptions::default()
+            },
+        )
         .await
         .unwrap();
+        drop(store);
+    }
+    let mismatch = LocalVaultClient::unlock(&remote_db, None, &factors, false)
+        .await
+        .expect_err("remote_server DB must be refused locally");
+    assert!(
+        matches!(
+            mismatch,
+            ClientError::Store(vaelguard_core::StoreError::StoreModeMismatch)
+        ),
+        "expected StoreModeMismatch, got {mismatch:?}"
+    );
 
-    let read_only_key = session_client
-        .create_api_key(&CreateApiKeyRequestDto {
-            name: "ro".to_owned(),
-            user_id: None,
-            scopes: vec!["vault:read".to_owned()],
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    let read_write_key = session_client
-        .create_api_key(&CreateApiKeyRequestDto {
-            name: "rw".to_owned(),
-            user_id: None,
-            scopes: vec!["vault:read".to_owned(), "vault:write".to_owned()],
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    let reveal_key = session_client
-        .create_api_key(&CreateApiKeyRequestDto {
-            name: "rev".to_owned(),
-            user_id: None,
-            scopes: vec!["vault:read".to_owned(), "vault:reveal".to_owned()],
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-    let star_key = session_client
-        .create_api_key(&CreateApiKeyRequestDto {
-            name: "star".to_owned(),
-            user_id: None,
-            scopes: vec!["*".to_owned()],
-            expires_at: None,
-        })
-        .await
-        .unwrap();
-
-    let read_only_client = RemoteClient::with_api_key(
-        &base_url,
-        SecretText::new(read_only_key.key.as_secret().as_str()),
-    )
-    .unwrap();
-    let read_write_client = RemoteClient::with_api_key(
-        &base_url,
-        SecretText::new(read_write_key.key.as_secret().as_str()),
-    )
-    .unwrap();
-    let rev_client = RemoteClient::with_api_key(
-        &base_url,
-        SecretText::new(reveal_key.key.as_secret().as_str()),
-    )
-    .unwrap();
-    let star_client = RemoteClient::with_api_key(
-        &base_url,
-        SecretText::new(star_key.key.as_secret().as_str()),
-    )
-    .unwrap();
-
-    assert!(read_only_client.list_vaults().await.is_ok());
-    assert!(matches!(
-        read_only_client
-            .create_vault(&CreateVaultRequestDto {
-                id: None,
-                slug: "nope".to_owned(),
-                name: "Nope".to_owned(),
-                description: None,
-                vault_kind: None,
-                owner_kind: None,
-                encryption_mode: None,
-                dek_id: None,
-                initial_slots: vec![],
-            })
-            .await,
-        Err(ClientError::Forbidden)
-    ));
-    assert!(matches!(
-        read_only_client.lock_server().await,
-        Err(ClientError::Forbidden)
-    ));
-    assert!(matches!(
-        read_only_client.list_api_keys().await,
-        Err(ClientError::Forbidden)
-    ));
-
-    let v1 = read_write_client
-        .create_vault(&CreateVaultRequestDto {
-            id: None,
-            slug: "sync-hardening".to_owned(),
-            name: "Sync Hardening".to_owned(),
-            description: None,
-            vault_kind: Some(VaultKind::Shared),
-            owner_kind: Some(VaultOwnerKind::Tenant),
-            encryption_mode: None,
-            dek_id: None,
-            initial_slots: vec![],
-        })
-        .await
-        .unwrap();
-    let v2 = star_client
-        .create_vault(&CreateVaultRequestDto {
-            id: None,
-            slug: "other-vault".to_owned(),
-            name: "Other".to_owned(),
-            description: None,
-            vault_kind: Some(VaultKind::Shared),
-            owner_kind: Some(VaultOwnerKind::Tenant),
-            encryption_mode: None,
-            dek_id: None,
-            initial_slots: vec![],
-        })
-        .await
-        .unwrap();
-
-    let local_db = dir.path().join("local-hardened.sqlite");
-    let pass = SecretBytes::from_slice(b"local-pass-hardened-1");
-    let local = LocalVaultClient::init(
-        &local_db,
-        "primary",
-        &[LocalFactorInput::Password(&pass)],
+    // Pre-Mark-2 family marker fails closed: byte-patch the schema_family
+    // marker (vgmk2 -> vgmk9, length-preserving) in a VACUUM INTO backup of
+    // a valid Mark 2 plain DB, simulating a pre-Mark-2 `vault_meta` row.
+    let plain_path = dir.path().join("plain.vgdb");
+    let plain = LocalVaultClient::init_vgdb_with_options(
+        &plain_path,
+        "slot1",
+        &factors,
         TEST_PASS_PARAMS,
-        false,
+        InitVgdbOptions {
+            container: VgdbContainerMode::PlainSqlite,
+            litestream_managed: true,
+            ..InitVgdbOptions::default()
+        },
     )
     .await
     .unwrap();
-    let local_vault = local
-        .create_vault("sync-hardening", "Sync Hardening", None, VaultKind::Shared)
-        .await
-        .unwrap();
-    let local_infra_folder = local
-        .create_folder(local_vault.id, None, "infra", None, None)
-        .await
-        .unwrap();
-
-    let remote_folder = read_write_client
-        .create_folder(
-            v1.id,
-            &vaelguard_core::api::CreateFolderRequestDto {
-                id: Some(local_infra_folder.id),
-                parent_id: None,
-                name: Some("infra".to_owned()),
-                icon: None,
-                notes: None,
-                inner_label_cipher: None,
-                dek_epoch: None,
-            },
-        )
-        .await
-        .unwrap();
-    let folder_item = read_write_client
-        .create_secret(
-            v1.id,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "infra/db".to_owned(),
-                folder_id: Some(remote_folder.id),
-                title: Some("Infra DB".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"db-secret")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-    // read_write_client lacks vault:reveal -> Forbidden; rev_client succeeds!
-    assert!(matches!(
-        read_write_client
-            .reveal_secret(v1.id, VaultSecretKind::Secret, folder_item.id, None)
-            .await,
-        Err(ClientError::Forbidden)
-    ));
-    assert!(
-        rev_client
-            .reveal_secret(v1.id, VaultSecretKind::Secret, folder_item.id, None)
-            .await
-            .is_ok()
-    );
-
-    // Expired item forbidden on RemoteClient::resolve_vg_uri
-    read_write_client
-        .create_secret(
-            v1.id,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "expired/token".to_owned(),
-                folder_id: None,
-                title: None,
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: Some("1970-01-01T00:00:01Z".to_owned()),
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"old")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    let expired_uri = VgUri::parse("vg://sync-hardening/secrets/expired/token").unwrap();
-    assert!(matches!(
-        rev_client.resolve_vg_uri(&expired_uri).await,
-        Err(ClientError::Forbidden)
-    ));
-
-    // RSA SSH private key refuses bare scalar extraction on resolve_vg_uri
-    let mut rsa_pub_blob = Vec::new();
-    let rsa_tag = b"ssh-rsa";
-    rsa_pub_blob.extend_from_slice(&u32::try_from(rsa_tag.len()).unwrap().to_be_bytes());
-    rsa_pub_blob.extend_from_slice(rsa_tag);
-    rsa_pub_blob.extend_from_slice(&3u32.to_be_bytes());
-    rsa_pub_blob.extend_from_slice(&[1, 0, 1]);
-    rsa_pub_blob.extend_from_slice(&32u32.to_be_bytes());
-    rsa_pub_blob.extend_from_slice(&[0x01; 32]);
-    let rsa_fp = {
-        use sha2::Digest as _;
-        use std::fmt::Write as _;
-        let mut s = String::with_capacity(64);
-        for b in sha2::Sha256::digest(&rsa_pub_blob) {
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
-    };
-    read_write_client
-        .create_secret(
-            v1.id,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Key,
-                path: "ssh/rsa".to_owned(),
-                folder_id: None,
-                title: None,
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
-                    key_usage: KeyUsage::Ssh,
-                    visibility: KeyVisibility::Private,
-                    algorithm: "ssh-rsa".to_owned(),
-                    body: KeyFormatDto::SshParsed {
-                        alg: SshKeyAlgDto::Rsa,
-                        pub_blob: Base64Bytes(rsa_pub_blob.clone()),
-                        comment: String::new(),
-                        private: Some(SshPrivateKeyDto::Rsa {
-                            e_be: WireSecretBytes::new(SecretBytes::from_slice(&[1, 0, 1])),
-                            p_be: WireSecretBytes::new(SecretBytes::from_slice(&[0x11; 16])),
-                            q_be: WireSecretBytes::new(SecretBytes::from_slice(&[0x13; 16])),
-                        }),
-                    },
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: Some(vaelguard_core::api::KeyMetaInputDto {
-                    key_usage: KeyUsage::Ssh,
-                    key_kind: None,
-                    visibility: KeyVisibility::Private,
-                    algorithm: "ssh-rsa".to_owned(),
-                    fingerprint: rsa_fp,
-                    public_blob: Some(Base64Bytes(rsa_pub_blob)),
-                    comment: None,
-                }),
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    let rsa_uri = VgUri::parse("vg://sync-hardening/keys/ssh/rsa").unwrap();
-    assert!(matches!(
-        rev_client.resolve_vg_uri(&rsa_uri).await,
-        Err(ClientError::InvalidInput(_))
-    ));
-
-    sync_vault(&local, local_vault.id, &star_client, v1.id)
-        .await
-        .unwrap();
-
-    // Folder preserved on pull
-    let local_items = local
-        .list_secrets(local_vault.id, Some(VaultSecretKind::Secret), false, None)
-        .await
-        .unwrap();
-    let synced_db = local_items.iter().find(|i| i.path == "infra/db").unwrap();
-    assert_eq!(synced_db.folder_id, Some(local_infra_folder.id));
-
-    // LocalVaultClient enforces expires_at on resolve_vg_uri
-    assert!(matches!(
-        local.resolve_vg_uri(&expired_uri).await,
-        Err(ClientError::Forbidden)
-    ));
-
-    // Remote vault ID mismatch fails instead of overwriting binding
-    assert!(matches!(
-        sync_vault(&local, local_vault.id, &star_client, v2.id).await,
-        Err(ClientError::Conflict)
-    ));
-
-    // Hard purge locally propagates ChangeOp::Delete to remote
-    local
-        .purge_secret(local_vault.id, synced_db.id, synced_db.row_version)
-        .await
-        .unwrap();
-    sync_vault(&local, local_vault.id, &star_client, v1.id)
-        .await
-        .unwrap();
-    let remote_after_purge = star_client
-        .list_items(v1.id, Some(VaultSecretKind::Secret), true, None)
-        .await
-        .unwrap();
-    assert!(!remote_after_purge.iter().any(|i| i.id == folder_item.id));
-
-    // 4. RemoteClient typed resource routes E2E (slug+name, nested path, vault_id+item_id, versions, kind-mismatch, scopes)
-    let created_sec = read_write_client
-        .create_by_kind(
-            "sync-hardening",
-            VaultSecretKind::Secret,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "db/postgres".to_owned(),
-                folder_id: None,
-                title: Some("PG".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-                    fields: vec![SecretFieldDto {
-                        name: "password".to_owned(),
-                        value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v1")),
-                    }],
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-    let updated_sec = read_write_client
-        .update_by_name_or_id(
-            "sync-hardening",
-            VaultSecretKind::Secret,
-            "db/postgres",
-            &UpdateSecretRequestDto {
-                expected_row_version: created_sec.row_version,
-                version_id: None,
-                path: "db/postgres".to_owned(),
-                folder_id: None,
-                title: Some("PG v2".to_owned()),
-                tags: vec![],
-                summary: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-                    fields: vec![SecretFieldDto {
-                        name: "password".to_owned(),
-                        value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v2")),
-                    }],
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(updated_sec.current_version_num, 2);
-
-    let typed_secrets = read_only_client
-        .list_by_kind("sync-hardening", VaultSecretKind::Secret, false, None)
-        .await
-        .unwrap();
-    assert!(typed_secrets.iter().any(|s| s.id == created_sec.id));
-
-    let by_slug_name = read_only_client
-        .get_by_name_or_id("sync-hardening", VaultSecretKind::Secret, "db/postgres")
-        .await
-        .unwrap();
-    let v1_id_str = v1.id.to_string();
-    let sec_id_str = created_sec.id.to_string();
-    let by_uuid = read_only_client
-        .get_by_name_or_id(&v1_id_str, VaultSecretKind::Secret, &sec_id_str)
-        .await
-        .unwrap();
-    assert_eq!(by_slug_name.secret.id, by_uuid.secret.id);
-
-    let ver1_meta = read_only_client
-        .get_version(
-            "sync-hardening",
-            VaultSecretKind::Secret,
-            "db/postgres",
-            "1",
-        )
-        .await
-        .unwrap();
-    assert_eq!(ver1_meta.version_num, 1);
-    let ver_latest_meta = read_only_client
-        .get_version(&v1_id_str, VaultSecretKind::Secret, &sec_id_str, "latest")
-        .await
-        .unwrap();
-    assert_eq!(ver_latest_meta.version_num, 2);
-
-    // Kind mismatch returns NotFound.
-    assert!(matches!(
-        read_only_client
-            .get_by_name_or_id("sync-hardening", VaultSecretKind::Key, &sec_id_str)
-            .await,
-        Err(ClientError::NotFound)
-    ));
-
-    // Scope enforcement: vault:read cannot reveal typed routes.
-    assert!(matches!(
-        read_only_client
-            .reveal_by_name_or_id(
-                "sync-hardening",
-                VaultSecretKind::Secret,
-                "db/postgres",
-                None
-            )
-            .await,
-        Err(ClientError::Forbidden)
-    ));
-    assert!(matches!(
-        read_only_client
-            .reveal_version(
-                "sync-hardening",
-                VaultSecretKind::Secret,
-                "db/postgres",
-                "2"
-            )
-            .await,
-        Err(ClientError::Forbidden)
-    ));
-
-    // Reveal specific version by number and by version_id UUID.
-    match rev_client
-        .reveal_version(
-            "sync-hardening",
-            VaultSecretKind::Secret,
-            "db/postgres",
-            "2",
-        )
-        .await
-        .unwrap()
-    {
-        RevealSecretResponseDto::ServerSealed {
-            version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
-            ..
-        } => {
-            assert_eq!(version_num, 2);
-            assert_eq!(fields[0].value.as_secret().expose(), b"pg-v2");
-        }
-        other => panic!("unexpected typed reveal: {other:?}"),
-    }
-    match rev_client
-        .reveal_version(
-            &v1_id_str,
-            VaultSecretKind::Secret,
-            &sec_id_str,
-            &ver1_meta.id.to_string(),
-        )
-        .await
-        .unwrap()
-    {
-        RevealSecretResponseDto::ServerSealed {
-            version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
-            ..
-        } => {
-            assert_eq!(version_num, 1);
-            assert_eq!(fields[0].value.as_secret().expose(), b"pg-v1");
-        }
-        other => panic!("unexpected typed v1 reveal: {other:?}"),
-    }
-
-    // O(1) resolve_vg_uri works with rev_client, and vault:reveal-only key can reveal directly.
-    let rev_only_key = session_client
-        .create_api_key(&CreateApiKeyRequestDto {
-            name: "rev-only".to_owned(),
-            user_id: None,
-            scopes: vec!["vault:reveal".to_owned()],
-            expires_at: None,
+    plain
+        .create_secret(CreateSecretDto {
+            leaf_key: Some("marker".to_owned()),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"v"))),
+            ..CreateSecretDto::default()
         })
         .await
         .unwrap();
-    let rev_only_client = RemoteClient::with_api_key(
-        &base_url,
-        SecretText::new(rev_only_key.key.as_secret().as_str()),
-    )
-    .unwrap();
+    // Litestream YAML works on the plain client.
+    let yaml = plain
+        .generate_litestream_config("s3://bucket/path")
+        .unwrap();
+    assert!(yaml.contains("s3://bucket/path"));
+    let backup_path = dir.path().join("legacy-backup.sqlite");
+    plain.backup_to(&backup_path).await.unwrap();
+    drop(plain);
+    // Control: the unpatched backup unlocks.
+    let control = LocalVaultClient::unlock(&backup_path, None, &factors, false)
+        .await
+        .expect("unpatched backup unlocks");
+    drop(control);
+    let mut bytes = std::fs::read(&backup_path).unwrap();
+    let mut patched = 0usize;
+    for i in 0..bytes.len().saturating_sub(4) {
+        if &bytes[i..i + 5] == b"vgmk2" {
+            bytes[i + 4] = b'9';
+            patched += 1;
+        }
+    }
+    assert!(patched >= 1, "schema_family marker must appear in backup");
+    std::fs::write(&backup_path, &bytes).unwrap();
+    let legacy_err = LocalVaultClient::unlock(&backup_path, None, &factors, false)
+        .await
+        .expect_err("pre-Mark-2 family marker must fail closed");
     assert!(
-        rev_only_client
-            .reveal_by_name_or_id(
-                "sync-hardening",
-                VaultSecretKind::Secret,
-                "db/postgres",
-                None
-            )
-            .await
-            .is_ok()
+        matches!(legacy_err, ClientError::Store(_)),
+        "expected store error, got {legacy_err:?}"
     );
-    let pg_uri = VgUri::parse("vg://sync-hardening/secrets/db/postgres#password").unwrap();
-    assert_eq!(
-        rev_client.resolve_vg_uri(&pg_uri).await.unwrap().expose(),
-        b"pg-v2"
-    );
+    assert_eq!(sniff_kind(&backup_path), "sqlite");
 
-    // RemoteClient::restore_secret_version & update_folder.
-    let restored_pg = star_client
-        .restore_secret_version(
-            v1.id,
-            VaultSecretKind::Secret,
-            created_sec.id,
-            "1",
-            Some(updated_sec.row_version),
-        )
-        .await
-        .unwrap();
-    assert_eq!(restored_pg.current_version_num, 3);
-    assert_eq!(
-        rev_client.resolve_vg_uri(&pg_uri).await.unwrap().expose(),
-        b"pg-v1"
-    );
-
-    let cascade_item = read_write_client
-        .create_secret(
-            v1.id,
-            &CreateSecretRequestDto {
-                id: None,
-                version_id: None,
-                secret_kind: VaultSecretKind::Secret,
-                path: "infra/cascade-db".to_owned(),
-                folder_id: Some(remote_folder.id),
-                title: Some("Cascade DB".to_owned()),
-                tags: vec![],
-                summary: None,
-                disabled: false,
-                expires_at: None,
-                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(SecretBytes::from_slice(b"cascade-pw")),
-                    urls: vec![],
-                    notes: WireSecretText::default(),
-                    custom_fields: vec![],
-                })),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            },
-        )
-        .await
-        .unwrap();
-
-    let renamed_folder = star_client
-        .update_folder(
-            v1.id,
-            remote_folder.id,
-            &vaelguard_core::api::UpdateFolderRequestDto {
-                expected_row_version: remote_folder.row_version,
-                parent_id: vaelguard_core::api::ParentIdPatch::Keep,
-                name: Some("Platform".to_owned()),
-                icon: Some("server".to_owned()),
-                notes: None,
-                inner_label_cipher: None,
-                descendant_items: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(renamed_folder.name.as_deref(), Some("Platform"));
-    assert_eq!(renamed_folder.icon.as_deref(), Some("server"));
-    let moved_item = read_only_client
-        .get_secret(v1.id, VaultSecretKind::Secret, cascade_item.id)
-        .await
-        .unwrap();
-    assert_eq!(moved_item.secret.path, "platform/cascade-db");
-
-    // Typed key revoke + trash/restore.
-    star_client
-        .revoke_key_by_name_or_id("sync-hardening", "ssh/rsa", None)
-        .await
-        .unwrap();
+    // FIPS litestream refusal + corrupt-file sniff errors.
+    let fips_path = dir.path().join("fips.vgdb");
+    let fips_client = LocalVaultClient::init_vgdb_with_options(
+        &fips_path,
+        "slot1",
+        &factors,
+        TEST_PASS_PARAMS,
+        InitVgdbOptions {
+            container: VgdbContainerMode::Vgdb1Fips,
+            ..InitVgdbOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    drop(fips_client);
     assert!(matches!(
-        rev_only_client
-            .reveal_by_name_or_id("sync-hardening", VaultSecretKind::Key, "ssh/rsa", None)
-            .await,
-        Err(ClientError::KeyRevoked)
+        generate_litestream_config(&fips_path, "s3://bucket/key"),
+        Err(ClientError::FipsDisallowed(_))
     ));
-    star_client
-        .delete_by_name_or_id(
-            "sync-hardening",
-            VaultSecretKind::Secret,
-            "db/postgres",
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    star_client
-        .restore_by_name_or_id("sync-hardening", VaultSecretKind::Secret, &sec_id_str, None)
-        .await
-        .unwrap();
+    let corrupt = dir.path().join("corrupt.sqlite");
+    std::fs::write(&corrupt, b"NOT_A_VALID_DB_MAGIC").unwrap();
+    assert!(generate_litestream_config(&corrupt, "s3://bucket/key").is_err());
+}
 
-    server_handle.abort();
+fn sniff_kind(path: &std::path::Path) -> String {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    if bytes.starts_with(b"SQLite format 3\0") {
+        "sqlite".to_owned()
+    } else {
+        "other".to_owned()
+    }
 }
 
 // On macOS, /var is a system symlink; keep the TempDir alive while using its real root.

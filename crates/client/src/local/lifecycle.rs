@@ -10,24 +10,29 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use std::collections::{HashMap, HashSet};
+
 use vaelguard_core::{
-    ActorKind, AuditOutcome, EncryptionMode, Id, InstanceFlavor, KeyBytes, KeyEpochLayer,
-    KeyStatus, LocalFactorKind, PrincipalKind, ScopeStatus, SlotLayer, StoreError, StoreFormat,
-    Vault, VaultAuditInput, VaultKeyEpoch, VaultKeySlot, VaultKind, VaultLocalUnlockSlot,
+    ActorKind, AuditOutcome, EncryptionMode, FieldStorage, FieldTypeHint, Id, InstanceFlavor,
+    KeyBody, KeyBodyFormat, KeyBytes, KeyEpochLayer, KeyStatus, KeyUsage, LocalFactorKind,
+    PrincipalKind, ScopeStatus, SlotLayer, SshKeyAlg, StoreError, StoreFormat, TotpAlg, Vault,
+    VaultAuditInput, VaultKeyEpoch, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot,
     VaultScope, VaultSlug, VaultStore, WrappedDekBody,
 };
 use vaelguard_seal::{
-    CipherId, ContextAad, FactorManifest, HeaderExt, KeyMaterial, LocalFactorInput,
-    LocalPasswordParams, OpenLimits, VGDB1_FLAG_FIPS_MODE, VgEnvelope, Vgdb1CipherSuite,
+    CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, FactorManifest, HeaderExt, KeyKind,
+    KeyMaterial, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams, OpenLimits,
+    OtpAuthUri, OtpKind, SealConfig, SealError, VGDB1_FLAG_FIPS_MODE, VgEnvelope, Vgdb1CipherSuite,
     Vgdb1KdfPolicy, Vgdb1SealParams, combine_factors_and_seal_local_mk,
-    combine_factors_and_seal_local_mk_fips, open_vgdb1_container, unlock_local_mk,
-    validate_slot_label,
+    combine_factors_and_seal_local_mk_fips, open_vgdb1_container, seal_local_mk_with_manifest_fips,
+    unlock_local_mk, validate_slot_label, validate_totp_alg_fips,
 };
 use vaelguard_store::sqlite::{
     BatchPersistGuard, LocalSqliteBootstrap, OpenOptions, RamSqlitePool, SqliteVaultStore,
     VaultSqlitePool, Vgdb1Persister, bootstrap_local_singleton, open_with_options, open_with_pool,
     verify_store_integrity_and_audit,
 };
+use vaelguard_store::{DekEpochReseal, MAX_DEK_RESEAL_BATCH};
 use zeroize::Zeroizing;
 
 use super::{
@@ -156,6 +161,848 @@ fn wrap_dek_blocking(
         &aad,
         body.expose(),
     )?)
+}
+
+fn fips_disallowed(msg: &'static str) -> ClientError {
+    ClientError::FipsDisallowed(msg)
+}
+
+fn validate_otp_field_fips(text: &str, hotp: bool) -> Result<(), ClientError> {
+    if text.starts_with("otpauth://") {
+        let uri = OtpAuthUri::parse_with_fips(text, true).map_err(|err| match err {
+            SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
+            _ => ClientError::InvalidInput("invalid otp field"),
+        })?;
+        if hotp && uri.kind != OtpKind::Hotp {
+            return Err(ClientError::InvalidInput("otp field kind mismatch"));
+        }
+        if !hotp && uri.kind != OtpKind::Totp {
+            return Err(ClientError::InvalidInput("otp field kind mismatch"));
+        }
+        validate_totp_alg_fips(TotpAlg::from(uri.alg), true).map_err(ClientError::from)
+    } else if hotp {
+        Err(ClientError::InvalidInput(
+            "hotp field is not an otpauth uri",
+        ))
+    } else {
+        // Bare TOTP secrets default to SHA-1 in `compute_secret_totp`.
+        validate_totp_alg_fips(TotpAlg::Sha1, true).map_err(ClientError::from)
+    }
+}
+
+fn passkey_text_is_non_fips(text: &str) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => map.iter().any(|(key, val)| {
+                if key.to_ascii_lowercase().contains("alg") {
+                    match val {
+                        serde_json::Value::String(s) => {
+                            let lower = s.to_ascii_lowercase();
+                            lower.contains("ed25519")
+                                || lower.contains("eddsa")
+                                || lower.contains("ed448")
+                        }
+                        serde_json::Value::Number(n) => n.as_i64() == Some(-8),
+                        _ => walk(val),
+                    }
+                } else {
+                    walk(val)
+                }
+            }),
+            serde_json::Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
+        && walk(&parsed)
+    {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("ed25519") || lower.contains("eddsa")
+}
+
+pub(crate) fn validate_field_text_fips(hint: FieldTypeHint, text: &str) -> Result<(), ClientError> {
+    match hint {
+        FieldTypeHint::Totp => validate_otp_field_fips(text, false),
+        FieldTypeHint::Hotp => validate_otp_field_fips(text, true),
+        FieldTypeHint::Passkey => {
+            if passkey_text_is_non_fips(text) {
+                Err(fips_disallowed(
+                    "non-FIPS passkey algorithm is disallowed in FIPS mode",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        FieldTypeHint::SshPublicKey => {
+            let algorithm = text.split_whitespace().next().unwrap_or_default();
+            if algorithm.contains("ed25519") || algorithm.contains("sk-") {
+                return Err(fips_disallowed(
+                    "non-FIPS SSH public key algorithm is disallowed in FIPS mode",
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_ssh_secret_value_fips(
+    value: &[u8],
+    passphrase: Option<&str>,
+) -> Result<(), ClientError> {
+    vaelguard_seal::derive_openssh_public_key_line(value, passphrase.map(str::as_bytes), None, true)
+        .map(|_| ())
+        .map_err(|err| match err {
+            SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
+            _ => ClientError::InvalidInput("invalid ssh key material"),
+        })
+}
+
+fn validate_key_meta_fips(meta: &VaultKeyMeta) -> Result<(), ClientError> {
+    if meta.key_usage == KeyUsage::Age {
+        return Err(fips_disallowed("age keys are disallowed in FIPS mode"));
+    }
+    if let Some(kind) = meta.key_kind
+        && !kind.is_fips_allowed()
+    {
+        return Err(fips_disallowed(
+            "non-FIPS key kind is disallowed in FIPS mode",
+        ));
+    }
+    let algorithm = meta.algorithm.to_ascii_lowercase();
+    if algorithm.contains("25519") || algorithm.contains("eddsa") || algorithm.contains("1024") {
+        return Err(fips_disallowed(
+            "non-FIPS key algorithm is disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_key_body_fips(body: &KeyBody, meta: &VaultKeyMeta) -> Result<(), ClientError> {
+    if body.key_usage == KeyUsage::Age {
+        return Err(fips_disallowed("age keys are disallowed in FIPS mode"));
+    }
+    match &body.format {
+        KeyBodyFormat::Unified(material) => {
+            if !material.key_kind.is_fips_allowed() {
+                return Err(fips_disallowed(
+                    "non-FIPS key kind is disallowed in FIPS mode",
+                ));
+            }
+        }
+        KeyBodyFormat::SshParsed { alg, .. } => {
+            if matches!(alg, SshKeyAlg::Ed25519) {
+                return Err(fips_disallowed("Ed25519 keys are disallowed in FIPS mode"));
+            }
+        }
+        KeyBodyFormat::GenericRaw(_) => {}
+    }
+    let _ = meta;
+    Ok(())
+}
+
+async fn cached_dek(
+    client: &LocalVaultClient,
+    cache: &mut HashMap<Id, (u32, KeyBytes)>,
+    key_id: Id,
+) -> Result<(u32, KeyBytes), ClientError> {
+    if let Some((epoch, dek)) = cache.get(&key_id) {
+        return Ok((*epoch, KeyBytes::new(*dek.expose())));
+    }
+    let found = client.dek_for_key(key_id).await?;
+    cache.insert(key_id, (found.0, KeyBytes::new(*found.1.expose())));
+    Ok(found)
+}
+
+fn push_replacement(
+    seen: &mut HashSet<Id>,
+    replacements: &mut Vec<DekEpochReseal>,
+    seal_id: Id,
+    cipher: Vec<u8>,
+    key_id: Id,
+) {
+    if seen.insert(seal_id) {
+        replacements.push(DekEpochReseal {
+            seal_id,
+            cipher,
+            key_id,
+            outer_key_id: None,
+        });
+    }
+}
+
+async fn reseal_unlock_slot_blocking(
+    db_id: [u8; 16],
+    slot_id: Id,
+    local_mk: KeyBytes,
+    manifest: FactorManifest,
+    factors: Vec<super::OwnedLocalFactor>,
+) -> Result<(Vec<u8>, Vec<u8>), ClientError> {
+    tokio::task::spawn_blocking(move || {
+        let borrowed: Vec<LocalFactorInput<'_>> = factors
+            .iter()
+            .map(super::OwnedLocalFactor::as_input)
+            .collect();
+        seal_local_mk_with_manifest_fips(&db_id, slot_id, 1, &local_mk, &manifest, &borrowed)
+    })
+    .await
+    .map_err(|_| ClientError::Io("local mk reseal task failed"))?
+    .map_err(ClientError::from)
+}
+
+async fn verify_unlock_slot_factors_blocking(
+    db_id: [u8; 16],
+    slot_id: Id,
+    manifest: Vec<u8>,
+    wrapped: Vec<u8>,
+    factors: Vec<super::OwnedLocalFactor>,
+) -> Result<KeyBytes, ClientError> {
+    tokio::task::spawn_blocking(move || {
+        let borrowed: Vec<LocalFactorInput<'_>> = factors
+            .iter()
+            .map(super::OwnedLocalFactor::as_input)
+            .collect();
+        unlock_local_mk(
+            &db_id,
+            slot_id,
+            1,
+            &manifest,
+            &wrapped,
+            &borrowed,
+            &OpenLimits::standard(),
+        )
+    })
+    .await
+    .map_err(|_| ClientError::Io("local mk verify task failed"))?
+    .map_err(|_| ClientError::AuthFailed)
+}
+
+fn read_plain_sqlite_bytes_blocking(path: &Path) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    let mut f = crate::config::open_regular_nofollow_readonly(path)?;
+    let meta = f
+        .metadata()
+        .map_err(|_| ClientError::Io("failed stating plaintext .vgdb"))?;
+    if meta.len() < 100 || meta.len() > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+        return Err(ClientError::InvalidInput(
+            "plaintext .vgdb size out of bounds",
+        ));
+    }
+    let len_usize = usize::try_from(meta.len())
+        .map_err(|_| ClientError::InvalidInput("plaintext .vgdb size overflow"))?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(len_usize + 1));
+    std::io::Read::by_ref(&mut f)
+        .take(vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| ClientError::Io("failed reading plaintext .vgdb"))?;
+    if buf.len() as u64 > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+        return Err(ClientError::InvalidInput(
+            "plaintext .vgdb exceeds 256 MiB limit",
+        ));
+    }
+    if buf.len() >= 100 && (buf[18] == 2 || buf[19] == 2) {
+        buf[18] = 1;
+        buf[19] = 1;
+    }
+    Ok(buf)
+}
+
+/// Sibling SQLite `-wal` sidecar path for `path`.
+fn wal_sibling_path(path: &Path) -> PathBuf {
+    let os_bytes = path.as_os_str().as_encoded_bytes();
+    match std::str::from_utf8(os_bytes) {
+        Ok(base) => PathBuf::from(format!("{base}-wal")),
+        Err(_) => PathBuf::from(format!("{}-wal", path.display())),
+    }
+}
+
+fn fips_temp_copy_path(path_ref: &Path) -> Result<PathBuf, ClientError> {
+    let parent = path_ref
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name =
+        path_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ClientError::InvalidInput(
+                "invalid vault database file name",
+            ))?;
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|_| ClientError::Io("rng failure"))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    Ok(parent.join(format!(".{file_name}.fips-tmp-{suffix}")))
+}
+
+/// Pre-validate every sealed cell for FIPS legality and reseal all inner
+/// envelopes (secrets, fields, attachments, versions, certs, keys), the
+/// `LocalMk` DEK slots, and the active unlock slots under FIPS configs.
+///
+/// All computation happens in memory first; store mutations are applied
+/// only after every cell has been validated and resealed, and the caller
+/// writes the on-disk container only after this returns `Ok`. A failure
+/// therefore leaves the plaintext file byte-identical (fail closed, no
+/// partial conversion).
+#[allow(clippy::too_many_lines)]
+async fn reseal_ram_client_to_fips(
+    client: &mut LocalVaultClient,
+    factors: &[LocalFactorInput<'_>],
+) -> Result<(), ClientError> {
+    let scope_id = client.scope_id;
+    let vault_id = client.vault_id;
+    let db_id = client.db_id;
+    let local_mk = KeyBytes::new(*client.require_mk()?.expose());
+    let now = now_micros()?;
+    client.fips_mode = true;
+
+    let mut replacements: Vec<DekEpochReseal> = Vec::new();
+    let mut seen: HashSet<Id> = HashSet::new();
+    let mut dek_cache: HashMap<Id, (u32, KeyBytes)> = HashMap::new();
+
+    // -- Secrets (live, trashed, and every historical version) -------------
+    let secrets = client.list_secrets(true).await?;
+    for secret in &secrets {
+        if secret.value_outer_key_id.is_some() || secret.notes_outer_key_id.is_some() {
+            return Err(fips_disallowed(
+                "outer-sealed secret cells cannot be resealed locally",
+            ));
+        }
+        let fields = client.list_secret_fields(secret.id).await?;
+        let passphrase = match fields.iter().find(|f| f.field_key.as_str() == "passphrase") {
+            Some(field) => Some(client.field_text(secret.id, field).await?),
+            None => None,
+        };
+        let value_plain = client
+            .decrypt_value(
+                secret.id,
+                &secret.value_cipher,
+                secret.value_seal_id,
+                secret.value_key_id,
+            )
+            .await?;
+        if secret.secret_type == "ssh" {
+            validate_ssh_secret_value_fips(
+                value_plain.expose(),
+                passphrase.as_ref().map(vaelguard_core::SecretText::as_str),
+            )?;
+        }
+        {
+            let (epoch, dek) = cached_dek(client, &mut dek_cache, secret.value_key_id).await?;
+            client.fips_mode = true;
+            let cipher = client.seal_value(
+                &dek,
+                secret.value_key_id,
+                epoch,
+                secret.id,
+                secret.value_seal_id,
+                value_plain.expose(),
+            )?;
+            push_replacement(
+                &mut seen,
+                &mut replacements,
+                secret.value_seal_id,
+                cipher,
+                secret.value_key_id,
+            );
+        }
+        if let (Some(notes_cipher), Some(notes_seal_id), Some(notes_key_id)) = (
+            &secret.notes_cipher,
+            secret.notes_seal_id,
+            secret.notes_key_id,
+        ) {
+            let notes = client
+                .decrypt_notes(secret.id, notes_cipher, notes_seal_id, notes_key_id)
+                .await?;
+            let (epoch, dek) = cached_dek(client, &mut dek_cache, notes_key_id).await?;
+            client.fips_mode = true;
+            let cipher = client.seal_notes(
+                &dek,
+                notes_key_id,
+                epoch,
+                secret.id,
+                notes_seal_id,
+                notes.as_str(),
+            )?;
+            push_replacement(
+                &mut seen,
+                &mut replacements,
+                notes_seal_id,
+                cipher,
+                notes_key_id,
+            );
+        }
+        for field in &fields {
+            match field.storage {
+                FieldStorage::Sealed => {
+                    let cipher_in = field.sealed_value.as_deref().ok_or(ClientError::NotFound)?;
+                    let seal_id = field.seal_id.ok_or(ClientError::NotFound)?;
+                    let key_id = field.key_id.ok_or(ClientError::NotFound)?;
+                    if field.outer_key_id.is_some() {
+                        return Err(fips_disallowed(
+                            "outer-sealed field cells cannot be resealed locally",
+                        ));
+                    }
+                    let text = client
+                        .decrypt_field_text(secret.id, field.field_id, cipher_in, seal_id, key_id)
+                        .await?;
+                    validate_field_text_fips(field.type_hint, text.as_str())?;
+                    let (epoch, dek) = cached_dek(client, &mut dek_cache, key_id).await?;
+                    client.fips_mode = true;
+                    let cipher = client.seal_field(
+                        &dek,
+                        key_id,
+                        epoch,
+                        secret.id,
+                        field.field_id,
+                        seal_id,
+                        text.as_str(),
+                    )?;
+                    push_replacement(&mut seen, &mut replacements, seal_id, cipher, key_id);
+                }
+                FieldStorage::Plain => {
+                    if let Some(plain) = &field.plain_value {
+                        validate_field_text_fips(field.type_hint, plain)?;
+                    }
+                }
+            }
+        }
+        // Historical versions of this secret.
+        let version_metas = client.list_secret_versions(secret.id).await?;
+        for meta in &version_metas {
+            let version = client
+                .get_secret_version(secret.id, meta.row_version)
+                .await?;
+            if version.value_outer_key_id.is_some() || version.notes_outer_key_id.is_some() {
+                return Err(fips_disallowed(
+                    "outer-sealed secret cells cannot be resealed locally",
+                ));
+            }
+            let v_fields = client
+                .store
+                .list_secret_version_fields(scope_id, vault_id, secret.id, meta.row_version)
+                .await?;
+            let v_passphrase = match v_fields
+                .iter()
+                .find(|f| f.field_key.as_str() == "passphrase")
+            {
+                Some(field) if field.storage == FieldStorage::Sealed => {
+                    let c = field.sealed_value.as_deref().ok_or(ClientError::NotFound)?;
+                    let s = field.seal_id.ok_or(ClientError::NotFound)?;
+                    let k = field.key_id.ok_or(ClientError::NotFound)?;
+                    Some(
+                        client
+                            .decrypt_field_text(secret.id, field.field_id, c, s, k)
+                            .await?,
+                    )
+                }
+                Some(field) => field
+                    .plain_value
+                    .clone()
+                    .map(vaelguard_core::SecretText::new),
+                None => passphrase.clone(),
+            };
+            let v_value = client
+                .decrypt_value(
+                    secret.id,
+                    &version.value_cipher,
+                    version.value_seal_id,
+                    version.value_key_id,
+                )
+                .await?;
+            if version.secret_type == "ssh" {
+                validate_ssh_secret_value_fips(
+                    v_value.expose(),
+                    v_passphrase
+                        .as_ref()
+                        .map(vaelguard_core::SecretText::as_str),
+                )?;
+            }
+            if !seen.contains(&version.value_seal_id) {
+                let (epoch, dek) = cached_dek(client, &mut dek_cache, version.value_key_id).await?;
+                client.fips_mode = true;
+                let cipher = client.seal_value(
+                    &dek,
+                    version.value_key_id,
+                    epoch,
+                    secret.id,
+                    version.value_seal_id,
+                    v_value.expose(),
+                )?;
+                push_replacement(
+                    &mut seen,
+                    &mut replacements,
+                    version.value_seal_id,
+                    cipher,
+                    version.value_key_id,
+                );
+            }
+            if let (Some(nc), Some(ns), Some(nk)) = (
+                &version.notes_cipher,
+                version.notes_seal_id,
+                version.notes_key_id,
+            ) && !seen.contains(&ns)
+            {
+                let notes = client.decrypt_notes(secret.id, nc, ns, nk).await?;
+                let (epoch, dek) = cached_dek(client, &mut dek_cache, nk).await?;
+                client.fips_mode = true;
+                let cipher = client.seal_notes(&dek, nk, epoch, secret.id, ns, notes.as_str())?;
+                push_replacement(&mut seen, &mut replacements, ns, cipher, nk);
+            }
+            for field in &v_fields {
+                match field.storage {
+                    FieldStorage::Sealed => {
+                        let Some(seal_id) = field.seal_id else {
+                            continue;
+                        };
+                        let Some(key_id) = field.key_id else { continue };
+                        if field.outer_key_id.is_some() {
+                            return Err(fips_disallowed(
+                                "outer-sealed field cells cannot be resealed locally",
+                            ));
+                        }
+                        if seen.contains(&seal_id) {
+                            continue;
+                        }
+                        let cipher_in =
+                            field.sealed_value.as_deref().ok_or(ClientError::NotFound)?;
+                        let text = client
+                            .decrypt_field_text(
+                                secret.id,
+                                field.field_id,
+                                cipher_in,
+                                seal_id,
+                                key_id,
+                            )
+                            .await?;
+                        validate_field_text_fips(field.type_hint, text.as_str())?;
+                        let (epoch, dek) = cached_dek(client, &mut dek_cache, key_id).await?;
+                        client.fips_mode = true;
+                        let cipher = client.seal_field(
+                            &dek,
+                            key_id,
+                            epoch,
+                            secret.id,
+                            field.field_id,
+                            seal_id,
+                            text.as_str(),
+                        )?;
+                        push_replacement(&mut seen, &mut replacements, seal_id, cipher, key_id);
+                    }
+                    FieldStorage::Plain => {
+                        if let Some(plain) = &field.plain_value {
+                            validate_field_text_fips(field.type_hint, plain)?;
+                        }
+                    }
+                }
+            }
+        }
+        // Live attachments (historical-only blobs are covered below).
+        let attachments = client.list_secret_attachments(secret.id).await?;
+        for meta in &attachments {
+            if seen.contains(&meta.seal_id) {
+                continue;
+            }
+            let att = client
+                .get_secret_attachment(secret.id, meta.attachment_id)
+                .await?;
+            let (epoch, dek) = cached_dek(client, &mut dek_cache, att.blob.key_id).await?;
+            client.fips_mode = false;
+            let plain = client
+                .decrypt_attachment(
+                    secret.id,
+                    att.meta.attachment_id,
+                    &att.blob.ciphertext,
+                    att.meta.seal_id,
+                    att.blob.key_id,
+                )
+                .await?;
+            client.fips_mode = true;
+            let cipher = client.seal_attachment(
+                &dek,
+                att.blob.key_id,
+                epoch,
+                secret.id,
+                att.meta.attachment_id,
+                att.meta.seal_id,
+                plain.expose(),
+            )?;
+            push_replacement(
+                &mut seen,
+                &mut replacements,
+                att.meta.seal_id,
+                cipher,
+                att.blob.key_id,
+            );
+        }
+    }
+    // Every attachment blob row, including historical-only references.
+    let blobs = client
+        .store
+        .list_all_attachment_blobs(scope_id, vault_id)
+        .await?;
+    for blob in &blobs {
+        if blob.outer_key_id.is_some() {
+            return Err(fips_disallowed(
+                "outer-sealed attachment cells cannot be resealed locally",
+            ));
+        }
+        if seen.contains(&blob.seal_id) {
+            continue;
+        }
+        let (epoch, dek) = cached_dek(client, &mut dek_cache, blob.key_id).await?;
+        client.fips_mode = false;
+        let plain = client
+            .decrypt_attachment(
+                blob.secret_id,
+                blob.attachment_id,
+                &blob.ciphertext,
+                blob.seal_id,
+                blob.key_id,
+            )
+            .await?;
+        client.fips_mode = true;
+        let cipher = client.seal_attachment(
+            &dek,
+            blob.key_id,
+            epoch,
+            blob.secret_id,
+            blob.attachment_id,
+            blob.seal_id,
+            plain.expose(),
+        )?;
+        push_replacement(
+            &mut seen,
+            &mut replacements,
+            blob.seal_id,
+            cipher,
+            blob.key_id,
+        );
+    }
+
+    // -- Standalone certs ----------------------------------------------------
+    let cert_metas = client.list_certs(true).await?;
+    for meta in &cert_metas {
+        let cert = client.get_cert(meta.id).await?;
+        if cert.outer_key_id.is_some() {
+            return Err(fips_disallowed(
+                "outer-sealed cert cells cannot be resealed locally",
+            ));
+        }
+        if seen.contains(&cert.seal_id) {
+            continue;
+        }
+        let body = client
+            .decrypt_cert(cert.id, &cert.cert_cipher, cert.seal_id, cert.key_id_dek)
+            .await?;
+        let (epoch, dek) = cached_dek(client, &mut dek_cache, cert.key_id_dek).await?;
+        client.fips_mode = true;
+        let cipher = client.seal_cert(&dek, cert.key_id_dek, epoch, cert.id, cert.seal_id, body)?;
+        push_replacement(
+            &mut seen,
+            &mut replacements,
+            cert.seal_id,
+            cipher,
+            cert.key_id_dek,
+        );
+    }
+
+    // -- Standalone keys (including revoked keys via the raw loader) -------
+    let key_metas = client.list_keys(true).await?;
+    for meta in &key_metas {
+        validate_key_meta_fips(meta)?;
+        let row = client
+            .store
+            .load_key_raw_for_reseal(scope_id, vault_id, meta.id)
+            .await?;
+        if row.outer_key_id.is_some() {
+            return Err(fips_disallowed(
+                "outer-sealed key cells cannot be resealed locally",
+            ));
+        }
+        if let (Some(cipher_in), Some(seal_id), Some(key_dek)) =
+            (&row.private_cipher, row.seal_id, row.key_id_dek)
+        {
+            if seen.contains(&seal_id) {
+                continue;
+            }
+            let body = client
+                .decrypt_key(row.id, cipher_in, seal_id, key_dek)
+                .await?;
+            validate_key_body_fips(&body, meta)?;
+            let (epoch, dek) = cached_dek(client, &mut dek_cache, key_dek).await?;
+            client.fips_mode = true;
+            let cipher = client.seal_key(&dek, key_dek, epoch, row.id, seal_id, body)?;
+            push_replacement(&mut seen, &mut replacements, seal_id, cipher, key_dek);
+        }
+    }
+
+    // -- DEK key slots (LocalMk-wrapped inner DEKs) -------------------------
+    let key_slots = client.store.list_key_slots(scope_id, vault_id).await?;
+    let mut dek_slot_updates: Vec<(Id, u64, Vec<u8>)> = Vec::new();
+    for slot in &key_slots {
+        if slot.principal_kind != PrincipalKind::LocalMk || slot.layer != KeyEpochLayer::Inner {
+            return Err(fips_disallowed(
+                "non-LocalMk key slots cannot be resealed locally",
+            ));
+        }
+        let epoch = u32::try_from(slot.epoch)
+            .map_err(|_| ClientError::InvalidInput("key epoch overflow"))?;
+        let aad = ContextAad::key_slot(
+            scope_id,
+            vault_id,
+            SlotLayer::VaultDek,
+            slot.id,
+            slot.key_id,
+            epoch,
+            slot.principal_kind,
+            slot.principal_id,
+            slot.recipient_key_id,
+        )?;
+        let (_hdr, dek_body) = VgEnvelope::open(
+            KeyMaterial::Symmetric(&local_mk),
+            KeyKind::SymmetricKey,
+            &OpenLimits::standard(),
+            &aad,
+            &slot.wrapped_key,
+        )?;
+        let ext = HeaderExt {
+            dek_id: Some(slot.key_id),
+            dek_epoch: Some(epoch),
+            slot_id: Some(slot.id),
+            ..HeaderExt::default()
+        };
+        let cipher = VgEnvelope::seal(
+            &SealConfig::symmetric_fips(),
+            KeyMaterial::Symmetric(&local_mk),
+            &ext,
+            &aad,
+            dek_body.expose(),
+        )?;
+        dek_slot_updates.push((slot.id, slot.row_version, cipher));
+    }
+
+    // -- Unlock slots ---------------------------------------------------------
+    let unlock_slots = client.store.list_local_unlock_slots().await?;
+    let mut unlock_updates: Vec<(Id, u64, Vec<u8>, Vec<u8>)> = Vec::new();
+    for slot in &unlock_slots {
+        if slot.status != KeyStatus::Active {
+            continue;
+        }
+        let wrapped = slot
+            .wrapped_local_mk
+            .clone()
+            .ok_or(ClientError::Store(StoreError::Corrupt))?;
+        let old_manifest = FactorManifest::decode(&slot.factor_manifest, &OpenLimits::standard())
+            .map_err(|err| match err {
+            SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
+            _ => ClientError::InvalidInput("invalid unlock slot manifest"),
+        })?;
+        if old_manifest.descriptors.len() != factors.len()
+            || old_manifest
+                .descriptors
+                .iter()
+                .zip(factors.iter())
+                .any(|(desc, factor)| desc.kind() != factor.kind())
+        {
+            return Err(fips_disallowed(
+                "unlock slot factors were not supplied for FIPS reseal",
+            ));
+        }
+        // The supplied factors must actually unlock this slot to the known
+        // `local_mk`; otherwise resealing would silently corrupt the slot.
+        let verified = verify_unlock_slot_factors_blocking(
+            db_id,
+            slot.id,
+            slot.factor_manifest.clone(),
+            wrapped.clone(),
+            to_owned_factors(factors),
+        )
+        .await?;
+        if verified.expose() != local_mk.expose() {
+            return Err(fips_disallowed(
+                "unlock slot factors were not supplied for FIPS reseal",
+            ));
+        }
+        let mut new_descriptors = Vec::with_capacity(old_manifest.descriptors.len());
+        for desc in &old_manifest.descriptors {
+            new_descriptors.push(match desc {
+                LocalFactorDescriptor::Password { salt, .. } => {
+                    LocalFactorDescriptor::PasswordPbkdf2 {
+                        iterations: DEFAULT_FIPS_PBKDF2_ITERATIONS,
+                        salt: *salt,
+                    }
+                }
+                LocalFactorDescriptor::KeyFile { salt } => {
+                    LocalFactorDescriptor::KeyFileSha256 { salt: *salt }
+                }
+                LocalFactorDescriptor::YubiKeyChallenge { .. } => {
+                    return Err(fips_disallowed(
+                        "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+                    ));
+                }
+                other => other.clone(),
+            });
+        }
+        let new_manifest = FactorManifest {
+            descriptors: new_descriptors,
+        };
+        new_manifest
+            .validate_for_limits(&OpenLimits::fips())
+            .map_err(ClientError::from)?;
+        let (manifest_bytes, wrapped_new) = reseal_unlock_slot_blocking(
+            db_id,
+            slot.id,
+            KeyBytes::new(*local_mk.expose()),
+            new_manifest,
+            to_owned_factors(factors),
+        )
+        .await?;
+        FactorManifest::decode(&manifest_bytes, &OpenLimits::fips()).map_err(ClientError::from)?;
+        unlock_updates.push((slot.id, slot.row_version, manifest_bytes, wrapped_new));
+    }
+
+    // -- Apply (RAM store only; the on-disk file is untouched until the
+    // caller atomically writes the sealed container) -------------------------
+    let mut grouped: HashMap<Id, Vec<DekEpochReseal>> = HashMap::new();
+    for replacement in replacements {
+        grouped
+            .entry(replacement.key_id)
+            .or_default()
+            .push(replacement);
+    }
+    for (old_key_id, group) in &grouped {
+        for chunk in group.chunks(MAX_DEK_RESEAL_BATCH) {
+            client
+                .store
+                .apply_dek_epoch_reseal_batch(scope_id, vault_id, *old_key_id, chunk, now, None)
+                .await?;
+        }
+    }
+    for (slot_id, expected_row_version, cipher) in &dek_slot_updates {
+        client
+            .store
+            .reseal_key_slot_wrapped(vault_id, *slot_id, *expected_row_version, cipher, now)
+            .await?;
+    }
+    for (slot_id, expected_row_version, manifest_bytes, wrapped_new) in &unlock_updates {
+        client
+            .store
+            .reseal_local_unlock_slot(
+                *slot_id,
+                *expected_row_version,
+                manifest_bytes,
+                wrapped_new,
+                now,
+            )
+            .await?;
+    }
+    client.fips_mode = true;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,77 +1811,211 @@ impl LocalVaultClient {
             cipher_suite.unwrap_or(Vgdb1CipherSuite::XChaCha20Poly1305)
         };
 
-        let mut plain_client = Self::unlock_plain_sqlite(path_ref, slot_id, factors, false).await?;
-        verify_store_integrity_and_audit(plain_client.store.provider(), true, false).await?;
-        plain_client.store.checkpoint_truncate().await?;
-
-        let db_id = plain_client.db_id;
-        let scope_id = plain_client.scope_id;
-        let vault_id = plain_client.vault_id;
-        let unlocked_slot_id = plain_client.slot_id;
-        let local_mk = KeyBytes::new(*plain_client.require_mk()?.expose());
-        plain_client.lock();
-        drop(plain_client);
-
-        let owned_path = path_ref.to_path_buf();
-        let sqlite_bytes =
-            tokio::task::spawn_blocking(move || -> Result<Zeroizing<Vec<u8>>, ClientError> {
-                let mut f = crate::config::open_regular_nofollow_readonly(&owned_path)?;
-                let meta = f
-                    .metadata()
-                    .map_err(|_| ClientError::Io("failed stating plaintext .vgdb"))?;
-                if meta.len() < 100 || meta.len() > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
-                    return Err(ClientError::InvalidInput(
-                        "plaintext .vgdb size out of bounds",
-                    ));
-                }
-                let len_usize = usize::try_from(meta.len())
-                    .map_err(|_| ClientError::InvalidInput("plaintext .vgdb size overflow"))?;
-                let mut buf = Zeroizing::new(Vec::with_capacity(len_usize + 1));
-                std::io::Read::by_ref(&mut f)
-                    .take(vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES + 1)
-                    .read_to_end(&mut buf)
-                    .map_err(|_| ClientError::Io("failed reading plaintext .vgdb"))?;
-                if buf.len() as u64 > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
-                    return Err(ClientError::InvalidInput(
-                        "plaintext .vgdb exceeds 256 MiB limit",
-                    ));
-                }
-                if buf.len() >= 100 && (buf[18] == 2 || buf[19] == 2) {
-                    buf[18] = 1;
-                    buf[19] = 1;
-                }
-                Ok(buf)
-            })
-            .await
-            .map_err(|_| ClientError::Io("plaintext read task failed"))??;
-
-        let ram_pool = RamSqlitePool::open_ram_from_bytes(sqlite_bytes).await?;
-        let store = open_with_pool(
-            VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
-            local_open_options(false),
-            false,
-        )
-        .await?;
-
-        let mut ram_client = Self::from_parts(
-            store,
-            scope_id,
-            vault_id,
-            db_id,
-            unlocked_slot_id.unwrap_or(Id::nil()),
-            KeyBytes::new(*local_mk.expose()),
-            fips_mode,
-            if fips_mode {
-                VgdbContainerMode::Vgdb1Fips
+        let (mut ram_client, ram_pool, unlocked_slot_id, db_id, vault_id) = if fips_mode {
+            // Copy-first path: copy the main file plus any pending WAL
+            // sidecar to a temp file and open only the copy with
+            // SQLite. The original file is only read, so a FIPS
+            // pre-validation refusal leaves it byte-identical.
+            let temp_path = fips_temp_copy_path(path_ref)?;
+            let copy_result: Result<Zeroizing<Vec<u8>>, ClientError> = async {
+                let src_main = path_ref.to_path_buf();
+                let dst_main = temp_path.clone();
+                let src_wal = wal_sibling_path(path_ref);
+                let dst_wal = wal_sibling_path(&temp_path);
+                tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
+                    std::fs::copy(&src_main, &dst_main)
+                        .map_err(|_| ClientError::Io("failed copying plaintext .vgdb"))?;
+                    if std::fs::metadata(&src_wal).is_ok() {
+                        std::fs::copy(&src_wal, &dst_wal)
+                            .map_err(|_| ClientError::Io("failed copying plaintext .vgdb wal"))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| ClientError::Io("plaintext copy task failed"))??;
+                let mut copy_client =
+                    Self::unlock_plain_sqlite(&temp_path, slot_id, factors, false).await?;
+                verify_store_integrity_and_audit(copy_client.store.provider(), true, false).await?;
+                copy_client.store.checkpoint_truncate().await?;
+                copy_client.lock();
+                drop(copy_client);
+                let owned = temp_path.clone();
+                let bytes =
+                    tokio::task::spawn_blocking(move || read_plain_sqlite_bytes_blocking(&owned))
+                        .await
+                        .map_err(|_| ClientError::Io("plaintext read task failed"))??;
+                Ok(bytes)
+            }
+            .await;
+            let _ = std::fs::remove_file(&temp_path);
+            remove_sqlite_wal_shm_sidecars(&temp_path);
+            let sqlite_bytes = copy_result?;
+            let ram_pool = RamSqlitePool::open_ram_from_bytes(sqlite_bytes).await?;
+            let store = open_with_pool(
+                VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
+                local_open_options(false),
+                false,
+            )
+            .await?;
+            verify_store_integrity_and_audit(store.provider(), false, false).await?;
+            let (scope_id, vault_id) = Self::scope_and_vault_of(&store).await?;
+            let slots = store.list_local_unlock_slots().await?;
+            let root_slot = slots
+                .iter()
+                .min_by_key(|s| (s.created_at, s.id))
+                .ok_or(ClientError::NotFound)?;
+            let db_id = *root_slot.id.as_bytes();
+            let limits = OpenLimits::default();
+            let (matched_slot_id, mk) = if let Some(target_id) = slot_id {
+                let slot = slots
+                    .iter()
+                    .find(|s| s.id == target_id && s.status == KeyStatus::Active)
+                    .ok_or(ClientError::NotFound)?;
+                let wrapped = slot
+                    .wrapped_local_mk
+                    .clone()
+                    .ok_or(ClientError::Store(StoreError::Corrupt))?;
+                let mk = unlock_slot_blocking(
+                    db_id,
+                    slot.id,
+                    slot.factor_manifest.clone(),
+                    wrapped,
+                    to_owned_factors(factors),
+                    limits,
+                )
+                .await?;
+                (slot.id, mk)
             } else {
-                VgdbContainerMode::Vgdb1Default
-            },
-            None,
-            path_ref.to_path_buf(),
-            Some(Arc::clone(&ram_pool)),
-        );
+                let mut kdf_trials = 0usize;
+                let mut unlocked: Option<(Id, KeyBytes)> = None;
+                for slot in &slots {
+                    if slot.status != KeyStatus::Active {
+                        continue;
+                    }
+                    let Some(wrapped) = slot.wrapped_local_mk.clone() else {
+                        continue;
+                    };
+                    let Ok(manifest) = FactorManifest::decode(&slot.factor_manifest, &limits)
+                    else {
+                        continue;
+                    };
+                    if manifest.descriptors.len() != factors.len()
+                        || !manifest
+                            .descriptors
+                            .iter()
+                            .zip(factors.iter())
+                            .all(|(d, f)| d.kind() == f.kind())
+                    {
+                        continue;
+                    }
+                    kdf_trials += 1;
+                    if kdf_trials > super::MAX_UNPINNED_KDF_TRIALS {
+                        break;
+                    }
+                    if let Ok(mk) = unlock_slot_blocking(
+                        db_id,
+                        slot.id,
+                        slot.factor_manifest.clone(),
+                        wrapped,
+                        to_owned_factors(factors),
+                        limits,
+                    )
+                    .await
+                    {
+                        unlocked = Some((slot.id, mk));
+                        break;
+                    }
+                }
+                unlocked.ok_or(ClientError::AuthFailed)?
+            };
+            let client = Self::from_parts(
+                store,
+                scope_id,
+                vault_id,
+                db_id,
+                matched_slot_id,
+                mk,
+                true,
+                VgdbContainerMode::Vgdb1Fips,
+                None,
+                path_ref.to_path_buf(),
+                Some(Arc::clone(&ram_pool)),
+            );
+            (client, ram_pool, Some(matched_slot_id), db_id, vault_id)
+        } else {
+            let mut plain_client =
+                Self::unlock_plain_sqlite(path_ref, slot_id, factors, false).await?;
+            verify_store_integrity_and_audit(plain_client.store.provider(), true, false).await?;
+
+            let db_id = plain_client.db_id;
+            let scope_id = plain_client.scope_id;
+            let vault_id = plain_client.vault_id;
+            let unlocked_slot_id = plain_client.slot_id;
+            let local_mk = KeyBytes::new(*plain_client.require_mk()?.expose());
+
+            // With pending WAL frames, snapshot via `VACUUM INTO` a temp
+            // copy (FIPS) so no checkpoint is forced on the source; in
+            // standard mode, checkpoint as before.
+            let read_path: PathBuf = if fips_mode {
+                let temp_path = fips_temp_copy_path(path_ref)?;
+                let backup_res = plain_client.store.backup_to(&temp_path).await;
+                plain_client.lock();
+                drop(plain_client);
+                backup_res?;
+                temp_path
+            } else {
+                plain_client.store.checkpoint_truncate().await?;
+                plain_client.lock();
+                drop(plain_client);
+                path_ref.to_path_buf()
+            };
+
+            let owned_path = read_path.clone();
+            let sqlite_bytes =
+                tokio::task::spawn_blocking(move || read_plain_sqlite_bytes_blocking(&owned_path))
+                    .await
+                    .map_err(|_| ClientError::Io("plaintext read task failed"))??;
+            if fips_mode {
+                let _ = std::fs::remove_file(&read_path);
+                remove_sqlite_wal_shm_sidecars(&read_path);
+            }
+
+            let ram_pool = RamSqlitePool::open_ram_from_bytes(sqlite_bytes).await?;
+            let store = open_with_pool(
+                VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
+                local_open_options(false),
+                false,
+            )
+            .await?;
+
+            let client = Self::from_parts(
+                store,
+                scope_id,
+                vault_id,
+                db_id,
+                unlocked_slot_id.unwrap_or(Id::nil()),
+                KeyBytes::new(*local_mk.expose()),
+                fips_mode,
+                if fips_mode {
+                    VgdbContainerMode::Vgdb1Fips
+                } else {
+                    VgdbContainerMode::Vgdb1Default
+                },
+                None,
+                path_ref.to_path_buf(),
+                Some(Arc::clone(&ram_pool)),
+            );
+            (client, ram_pool, unlocked_slot_id, db_id, vault_id)
+        };
         ram_client.slot_id = unlocked_slot_id;
+        let local_mk = KeyBytes::new(*ram_client.require_mk()?.expose());
+
+        if fips_mode {
+            // Pre-validate and reseal every inner envelope under FIPS in the
+            // RAM copy only. On failure the plaintext file on disk is left
+            // untouched (fail closed, no partial conversion).
+            reseal_ram_client_to_fips(&mut ram_client, factors).await?;
+        }
 
         let now = now_micros()?;
         let audit = ram_client.make_audit(

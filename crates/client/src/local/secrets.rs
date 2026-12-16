@@ -27,6 +27,7 @@ use vaelguard_core::{
 use vaelguard_seal::{OtpAlgorithm, OtpAuthUri, OtpKind, SshSignatureOutput};
 use zeroize::Zeroizing;
 
+use super::lifecycle::validate_field_text_fips;
 use super::{LocalVaultClient, now_micros};
 use crate::error::ClientError;
 
@@ -230,6 +231,27 @@ fn check_primary_value(
     }
 }
 
+fn check_primary_value_fips(
+    template: &vaelguard_core::SecretTemplateManifest,
+    plain: &[u8],
+) -> Result<(), ClientError> {
+    let Some(def) = template
+        .fields
+        .iter()
+        .find(|f| f.target == TemplateFieldTarget::Value)
+    else {
+        return Ok(());
+    };
+    if matches!(
+        def.type_hint,
+        FieldTypeHint::Totp | FieldTypeHint::Hotp | FieldTypeHint::Passkey
+    ) && let Ok(text) = std::str::from_utf8(plain)
+    {
+        validate_field_text_fips(def.type_hint, text)?;
+    }
+    Ok(())
+}
+
 fn check_field_counts(rows: &[VaultSecretField]) -> Result<(), ClientError> {
     if rows.len() > MAX_FIELDS_PER_SECRET {
         return Err(invalid("too many custom fields"));
@@ -350,6 +372,9 @@ impl LocalVaultClient {
             .ok_or(ClientError::InvalidInput("field value required"))?;
         let text = value.as_secret().as_str();
         validate_field_text(def, dto.type_hint, text)?;
+        if self.fips_mode {
+            validate_field_text_fips(dto.type_hint, text)?;
+        }
         let plain_len = text.len();
         if dto.encrypted {
             let (key_id, epoch, dek) = self.current_dek().await?;
@@ -524,6 +549,9 @@ impl LocalVaultClient {
             return Err(invalid("primary value too large"));
         }
         check_primary_value(&template, plain)?;
+        if self.fips_mode {
+            check_primary_value_fips(&template, plain)?;
+        }
         let value_seal_id = Id::now_v7();
         let value_cipher = self.seal_value(&dek, key_id, epoch, secret_id, value_seal_id, plain)?;
 
@@ -738,6 +766,9 @@ impl LocalVaultClient {
                 return Err(invalid("primary value too large"));
             }
             check_primary_value(&template, plain)?;
+            if self.fips_mode {
+                check_primary_value_fips(&template, plain)?;
+            }
             let seal_id = Id::now_v7();
             let cipher = self.seal_value(&dek, key_id, epoch, secret_id, seal_id, plain)?;
             updated.value_cipher = cipher;

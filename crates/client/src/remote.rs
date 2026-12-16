@@ -1245,12 +1245,16 @@ impl RemoteClient {
         vault_id: Id,
         req: &CreateSecretDto,
     ) -> Result<SecretSummaryDto, ClientError> {
-        self.request_json(
-            Method::POST,
-            &format!("/api/v1/vaults/{vault_id}/secrets"),
-            Some(req),
-        )
-        .await
+        // The server returns the full detail DTO on create; project the
+        // summary for callers (sync compares by key/id from the summary).
+        let detail: SecretDetailDto = self
+            .request_json(
+                Method::POST,
+                &format!("/api/v1/vaults/{vault_id}/secrets"),
+                Some(req),
+            )
+            .await?;
+        Ok(detail.secret)
     }
 
     /// Update a secret (`PUT /api/v1/vaults/{vault_id}/secrets/{secret_id}`, CAS on `expected_row_version`).
@@ -1263,12 +1267,15 @@ impl RemoteClient {
         secret_id: Id,
         req: &UpdateSecretDto,
     ) -> Result<SecretSummaryDto, ClientError> {
-        self.request_json(
-            Method::PUT,
-            &format!("/api/v1/vaults/{vault_id}/secrets/{secret_id}"),
-            Some(req),
-        )
-        .await
+        // The server returns the full detail DTO on update (see create).
+        let detail: SecretDetailDto = self
+            .request_json(
+                Method::PUT,
+                &format!("/api/v1/vaults/{vault_id}/secrets/{secret_id}"),
+                Some(req),
+            )
+            .await?;
+        Ok(detail.secret)
     }
 
     /// Trash (or hard-purge with `purge = true`) a secret
@@ -1375,8 +1382,10 @@ impl RemoteClient {
     }
 
     /// List SSH identities from active `ssh` secrets by reading only their
-    /// plaintext `public_key` fields — this never calls reveal and never
-    /// touches private key material.
+    /// plaintext `public_key` fields — this never touches private key
+    /// material. (Secret detail descriptors never carry field values, so
+    /// the plain `public_key` field is read through the metadata-class
+    /// field reveal route.)
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
@@ -1402,12 +1411,23 @@ impl RemoteClient {
                 }
             }
             let detail = self.get_secret(vault_id, secret.id).await?;
-            let Some(line) = detail
+            let has_plain_public_key = detail
                 .fields
                 .iter()
-                .find(|f| f.name == "public_key" && !f.encrypted)
-                .and_then(|f| f.value.as_ref())
-                .map(|v| v.as_secret().as_str().to_owned())
+                .any(|f| f.name == "public_key" && !f.encrypted);
+            if !has_plain_public_key {
+                continue;
+            }
+            let Ok(revealed) = self
+                .reveal_secret_field(vault_id, secret.id, "public_key")
+                .await
+            else {
+                continue;
+            };
+            let Some(line) = revealed
+                .get("value")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
             else {
                 continue;
             };

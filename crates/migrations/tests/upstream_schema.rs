@@ -130,7 +130,7 @@ mod mark2_render {
 
     #[test]
     fn all_dialects_render_both_formats() {
-        assert_eq!(vault_blueprints(StoreFormat::LocalSqlite).len(), 25);
+        assert_eq!(vault_blueprints(StoreFormat::LocalSqlite).len(), 27);
         assert_eq!(vault_blueprints(StoreFormat::RemoteServer).len(), 46);
         for format in StoreFormat::ALL {
             for dialect in PORTABLE_DIALECTS {
@@ -156,31 +156,53 @@ mod mark2_render {
                 );
             }
         }
-        // Local layout omits every server-only table; remote includes them.
+        // Local layout omits every multi-user/server-only table; remote
+        // includes them. Agent policy/token tables are shared by both
+        // formats (local `.vgdb` needs them for the daemon's `AgentExec`).
         let local = render_vault_schema(Dialect::Sqlite, StoreFormat::LocalSqlite)
             .expect("portable dialect renders");
         for server_table in [
             "vault_member",
+            "vault_member_group",
+            "vault_member_group_member",
             "vault_grant",
             "vault_member_share",
             "vault_access_policy",
+            "vault_access_policy_binding",
             "vault_kdbx_blob",
             "vault_pki_ca",
+            "vault_pki_role",
+            "vault_pki_cert",
+            "vault_pki_crl",
             "vault_ssh_ca",
+            "vault_ssh_role",
+            "vault_ssh_cert",
             "vault_jit_target",
+            "vault_jit_request",
+            "vault_jit_lease",
             "vault_wrapped_response",
-            "vault_agent_policy",
-            "vault_agent_token",
         ] {
             assert!(
                 !local.contains(&format!("CREATE TABLE {server_table} ")),
-                "{server_table}"
+                "{server_table} must be remote_server-only"
+            );
+        }
+        for shared_table in ["vault_agent_policy", "vault_agent_token"] {
+            assert!(
+                local.contains(&format!("CREATE TABLE {shared_table} ")),
+                "{shared_table} must be present in local_sqlite"
             );
         }
         let remote = render_vault_schema(Dialect::Sqlite, StoreFormat::RemoteServer)
             .expect("portable dialect renders");
         assert!(remote.contains("CREATE TABLE vault_member "));
         assert!(remote.contains("CREATE TABLE vault_member_share "));
+        for shared_table in ["vault_agent_policy", "vault_agent_token"] {
+            assert!(
+                remote.contains(&format!("CREATE TABLE {shared_table} ")),
+                "{shared_table} must be present in remote_server"
+            );
+        }
 
         // VarBinary spot checks per dialect (vault_group.slug B(128)).
         let sqlite = render_vault_schema(Dialect::Sqlite, StoreFormat::LocalSqlite)

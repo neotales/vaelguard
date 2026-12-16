@@ -3,13 +3,18 @@
 
 use std::collections::HashSet;
 
-use neotales_dbapi::query::prelude::{Select, Update};
-use vaelguard_core::{Id, StoreError, Timestamp, VaultAudit, VaultAuditInput, VaultChangeLog};
+use neotales_dbapi::query::prelude::{Select, Update, col};
+use vaelguard_core::{
+    Id, KeyStatus, StoreError, Timestamp, VaultAttachmentBlob, VaultAudit, VaultAuditInput,
+    VaultChangeLog, VaultKey,
+};
 
-use super::{DbapiVaultStore, DialectExec, append_audit_opt, row_limit};
+use super::{DbapiVaultStore, DialectExec, append_audit_opt, cas_check, row_limit};
 use crate::params::{bytes, id, map_db_error, opt_id, ts_p, u64_p};
 use crate::provider::{DialectTx, VaultSessionProvider};
-use crate::rows::{row_to_audit, row_to_change_log};
+use crate::rows::{
+    row_to_attachment_blob, row_to_audit, row_to_change_log, row_to_local_unlock_slot,
+};
 use crate::tx_helpers::{append_audit_row, lock_vault_meta};
 
 /// One resealed cell supplied by the DEK-rotation caller.
@@ -176,6 +181,176 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)?;
         Ok(resealed)
+    }
+
+    /// Raw-reseal one active local unlock slot (FIPS upgrade path): replace
+    /// its factor manifest and wrapped `local_mk` under a CAS on
+    /// `expected_row_version`. No change-log row is written; the caller is
+    /// performing a container-format upgrade, not a user-visible edit.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for empty/oversized replacement
+    /// material, [`StoreError::NotFound`] for a missing slot,
+    /// [`StoreError::Conflict`] for a revoked slot, and
+    /// [`StoreError::PreconditionFailed`] on a CAS miss.
+    pub async fn reseal_local_unlock_slot(
+        &self,
+        slot_id: Id,
+        expected_row_version: u64,
+        factor_manifest: &[u8],
+        wrapped_local_mk: &[u8],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        self.ensure_local()?;
+        if factor_manifest.is_empty()
+            || factor_manifest.len() > 4096
+            || wrapped_local_mk.len() < 62
+            || slot_id == vaelguard_core::ROOT_UUID
+        {
+            return Err(StoreError::Invalid);
+        }
+        let mut session = self.acquire_session().await?;
+        let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
+        lock_vault_meta(&mut tx).await?;
+        let row = tx
+            .fetch_first_query_async(
+                &Select::from_table("vault_local_unlock_slot")
+                    .select_all()
+                    .where_eq("id", id(slot_id).value().clone()),
+                row_limit(1),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let slot = row_to_local_unlock_slot(&row)?;
+        cas_check(slot.row_version, expected_row_version)?;
+        if slot.status != KeyStatus::Active {
+            return Err(StoreError::Conflict);
+        }
+        let params = [
+            bytes(factor_manifest),
+            bytes(wrapped_local_mk),
+            ts_p(now)?,
+            id(slot_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_query_async(
+                &Update::table("vault_local_unlock_slot")
+                    .set("factor_manifest", params[0].value().clone())
+                    .set("wrapped_local_mk", params[1].value().clone())
+                    .set("updated_at", params[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("id", params[3].value().clone())
+                    .where_eq("row_version", params[4].value().clone())
+                    .where_eq("status", "active"),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::PreconditionFailed);
+        }
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    /// Raw-reseal one `vault_key_slot` wrapped DEK (FIPS upgrade path):
+    /// replace `wrapped_key` under a CAS on `expected_row_version`. No
+    /// change-log row is written (see [`Self::reseal_local_unlock_slot`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for undersized replacement material,
+    /// [`StoreError::NotFound`] for a missing slot, and
+    /// [`StoreError::PreconditionFailed`] on a CAS miss.
+    pub async fn reseal_key_slot_wrapped(
+        &self,
+        vault_id: Id,
+        slot_id: Id,
+        expected_row_version: u64,
+        wrapped_key: &[u8],
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        if wrapped_key.len() < 62
+            || slot_id == vaelguard_core::ROOT_UUID
+            || vault_id == vaelguard_core::ROOT_UUID
+        {
+            return Err(StoreError::Invalid);
+        }
+        let mut session = self.acquire_session().await?;
+        let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
+        lock_vault_meta(&mut tx).await?;
+        let params = [
+            bytes(wrapped_key),
+            ts_p(now)?,
+            id(vault_id),
+            id(slot_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_query_async(
+                &Update::table("vault_key_slot")
+                    .set("wrapped_key", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("vault_id", params[2].value().clone())
+                    .where_eq("id", params[3].value().clone())
+                    .where_eq("row_version", params[4].value().clone()),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::PreconditionFailed);
+        }
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    /// Load a full key row including revoked private material, for the
+    /// FIPS reseal path only. Ordinary reads must keep using `get_key`,
+    /// which fails closed with [`StoreError::Revoked`] on revoked private
+    /// keys; this raw loader exists so a revoked *FIPS-legal* key (for
+    /// example a revoked P-256 key) can be re-enveloped during a
+    /// plaintext-to-FIPS container upgrade without ever revealing it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the vault or key is missing.
+    pub async fn load_key_raw_for_reseal(
+        &self,
+        scope_id: Id,
+        vault_id: Id,
+        key_id: Id,
+    ) -> Result<VaultKey, StoreError> {
+        let mut session = self.acquire_session().await?;
+        super::load_vault_tx(&mut session, scope_id, vault_id).await?;
+        super::certs_keys::load_key_raw_tx(&mut session, vault_id, key_id).await
+    }
+
+    /// List every attachment blob row in a vault, including blobs only
+    /// referenced by historical version manifests (the FIPS reseal path
+    /// must re-envelope those too; live-manifest listing would miss them).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the vault is missing.
+    pub async fn list_all_attachment_blobs(
+        &self,
+        scope_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultAttachmentBlob>, StoreError> {
+        let mut session = self.acquire_session().await?;
+        super::load_vault_tx(&mut session, scope_id, vault_id).await?;
+        let rows = session
+            .fetch_all_query_async(
+                &Select::from_table("vault_attachment_blob")
+                    .select_all()
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .order_asc("secret_id")
+                    .order_asc("attachment_id")
+                    .order_asc("seal_id"),
+                row_limit(16384),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_attachment_blob).collect()
     }
 }
 

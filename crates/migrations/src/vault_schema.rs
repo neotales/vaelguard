@@ -12,8 +12,10 @@
 //! (`NOT NULL DEFAULT 1 UNIQUE CHECK (singleton = 1)`) so a second scope or
 //! vault is impossible at the SQL engine level. [`StoreFormat::RemoteServer`]
 //! is the single-instance multi-vault server layout and additionally
-//! carries the member/sharing, access-policy, PKI/SSH-CA, JIT, wrapping,
-//! and agent tables consolidated from the former additive extensions.
+//! carries the member/sharing, access-policy, PKI/SSH-CA, JIT, and wrapping
+//! tables consolidated from the former additive extensions. Agent policy
+//! and token tables are shared: local `.vgdb` files carry them for the
+//! local daemon's `AgentExec` path as well as the server.
 
 use neotales_dbapi::Dialect;
 
@@ -49,7 +51,7 @@ impl StoreFormat {
 }
 
 /// All shared vault tables present in both store formats, in dependency order.
-pub const LOCAL_VAULT_TABLE_NAMES: [&str; 25] = [
+pub const LOCAL_VAULT_TABLE_NAMES: [&str; 27] = [
     "vault_meta",
     "vault_scope",
     "vault",
@@ -75,10 +77,12 @@ pub const LOCAL_VAULT_TABLE_NAMES: [&str; 25] = [
     "vault_audit",
     "vault_change_log",
     "vault_sync_cursor",
+    "vault_agent_policy",
+    "vault_agent_token",
 ];
 
 /// All vault tables in the `remote_server` format (shared core plus the
-/// server-only member, policy, CA, JIT, wrapping, and agent tables), in
+/// server-only member, policy, CA, JIT, and wrapping tables), in
 /// dependency order.
 pub const REMOTE_VAULT_TABLE_NAMES: [&str; 46] = [
     "vault_meta",
@@ -106,6 +110,8 @@ pub const REMOTE_VAULT_TABLE_NAMES: [&str; 46] = [
     "vault_audit",
     "vault_change_log",
     "vault_sync_cursor",
+    "vault_agent_policy",
+    "vault_agent_token",
     "vault_member",
     "vault_member_group",
     "vault_member_group_member",
@@ -125,8 +131,6 @@ pub const REMOTE_VAULT_TABLE_NAMES: [&str; 46] = [
     "vault_jit_request",
     "vault_jit_lease",
     "vault_wrapped_response",
-    "vault_agent_policy",
-    "vault_agent_token",
 ];
 
 /// All vault tables managed by the `remote_server` schema, in dependency
@@ -258,6 +262,8 @@ pub fn vault_blueprints(format: StoreFormat) -> Vec<TableBlueprint> {
         vault_audit_bp(),
         vault_change_log_bp(),
         vault_sync_cursor_bp(),
+        vault_agent_policy_bp(),
+        vault_agent_token_bp(),
     ];
     if format == StoreFormat::RemoteServer {
         tables.extend([
@@ -272,7 +278,6 @@ pub fn vault_blueprints(format: StoreFormat) -> Vec<TableBlueprint> {
         tables.extend(crate::ext::pki::blueprints());
         tables.extend(crate::ext::jit::blueprints());
         tables.extend(crate::ext::wrap::blueprints());
-        tables.extend([vault_agent_policy_bp(), vault_agent_token_bp()]);
     }
     tables
 }
@@ -1697,7 +1702,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(vault_blueprints(StoreFormat::LocalSqlite).len(), 25);
+        assert_eq!(vault_blueprints(StoreFormat::LocalSqlite).len(), 27);
         assert_eq!(vault_blueprints(StoreFormat::RemoteServer).len(), 46);
         assert_eq!(
             vault_index_names(),

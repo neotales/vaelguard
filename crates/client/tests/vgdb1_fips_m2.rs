@@ -1,25 +1,34 @@
-//! Milestone M2 integration & unit tests for `VGDB1` containers, `FIPS_MODE` enforcement,
-//! plaintext-to-VGDB1 upgrades, concurrent CAS conflict, encrypted backups, `dotenv`, and
-//! `shell_trust`.
+//! Milestone M2 integration tests for `VGDB1` containers, `FIPS_MODE` enforcement,
+//! plaintext-to-VGDB1 upgrades (incl. FIPS pre-validation + inner-envelope reseal),
+//! concurrent generation CAS, encrypted backups, `dotenv`, and `shell_trust`.
+
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines
+)]
 
 use std::sync::Arc;
 
-use ed25519_dalek::SigningKey;
+use vaelguard_client::vgdb1_io::DetectedContainer;
 use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, ClipboardBackend as _, ClipboardDigestMode,
-    DetectedContainer, DotenvValue, InMemoryClipboard, InitVgdbOptions, LocalVaultClient,
-    MergeStrategy, ProviderUnlockInputs, SHELL_CONFIG_FILENAME, ShellTrustStatus, ShellTrustStore,
-    TimedClipboard, VgdbContainerMode, check_password_offline_for_mode,
-    check_password_online_hibp_for_mode, discover_shell_config, export_vault_age, import_vault_age,
-    load_shell_trust_store, merge_vgdb, merge_vgdb_with_options, parse_dotenv_bytes,
-    parse_shell_config_toml, parse_shell_trust_json, read_vgdb1_header_unverified,
-    save_shell_trust_store, sidecar_lock_path, sniff_container_format, sync_vault,
-    unlock_with_required_providers_with_options, validate_shell_env_var,
+    DotenvValue, InMemoryClipboard, InitVgdbOptions, LocalVaultClient, MergeStrategy,
+    ProviderUnlockInputs, SHELL_CONFIG_FILENAME, ShellTrustStatus, ShellTrustStore, TimedClipboard,
+    VgdbContainerMode, check_password_offline_for_mode, check_password_online_hibp_for_mode,
+    discover_shell_config, export_vault_age, import_vault_age, load_shell_trust_store, merge_vgdb,
+    merge_vgdb_with_options, parse_dotenv_bytes, parse_shell_config_toml, parse_shell_trust_json,
+    read_vgdb1_header_unverified, save_shell_trust_store, sidecar_lock_path,
+    sniff_container_format, sync_vault, unlock_with_required_providers_with_options,
+    validate_shell_env_var,
+};
+use vaelguard_core::api::{
+    CreateKeyDto, CreateSecretDto, SecretFieldDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    Id, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LocalFactorKind, LoginBody,
-    PasskeyAlg, PasskeyBody, Payload, SecretBody, SecretBytes, SecretText, SshKeyAlg,
-    SshPrivateKey, Timestamp, TotpAlg, TotpConfig, VaultKind, VaultSecretKind, floor_micros,
+    FieldTypeHint, Id, KeyBytes, KeyKind, KeyUsage, KeyVisibility, LocalFactorKind, SecretBytes,
+    SecretText, Timestamp, TotpAlg, floor_micros,
 };
 use vaelguard_seal::{
     LocalFactorInput, LocalPasswordParams, OtpAuthUri, SealConfig, SealError, VGDB1_FLAG_FIPS_MODE,
@@ -33,6 +42,37 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     parallelism: 1,
 };
 
+fn field(name: &str, hint: FieldTypeHint, encrypted: bool, value: &str) -> SecretFieldDto {
+    SecretFieldDto {
+        name: name.to_owned(),
+        type_hint: hint,
+        encrypted,
+        value: Some(WireSecretText::from_str_slice(value)),
+        ..SecretFieldDto::default()
+    }
+}
+
+fn ssh_pem(kind: KeyKind) -> String {
+    let body = vaelguard_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelguard", false).unwrap();
+    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+        panic!("expected unified ssh key");
+    };
+    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+        .unwrap()
+        .to_string()
+}
+
+fn login_dto(leaf: &str, password: &str, fields: Vec<SecretFieldDto>) -> CreateSecretDto {
+    CreateSecretDto {
+        leaf_key: Some(leaf.to_owned()),
+        value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+            password.as_bytes(),
+        ))),
+        fields,
+        ..CreateSecretDto::default()
+    }
+}
+
 #[tokio::test]
 async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
     let dir = canonical_tempdir().unwrap();
@@ -45,28 +85,10 @@ async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
         .expect("default init creates VGDB1");
     assert!(client.is_vgdb1_container());
     assert!(!client.is_fips_mode());
+    assert_eq!(client.vault().await.unwrap().slug.as_str(), "default");
 
-    let vault = client
-        .create_vault("app", "App", None, VaultKind::Personal)
-        .await
-        .expect("create vault");
     let item = client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "db/password",
-            Some("DB Password"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
-                b"super-secret-value-1",
-            ))),
-            None,
-            None,
-        )
+        .create_secret(login_dto("db-password", "super-secret-value-1", vec![]))
         .await
         .expect("create item");
     client.lock();
@@ -82,25 +104,17 @@ async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
         DetectedContainer::Vgdb1
     );
 
-    // Reload from disk and decrypt secret.
     let mut reopened = LocalVaultClient::unlock(&db_path, None, &factors, false)
         .await
         .expect("unlock VGDB1");
     assert!(reopened.is_vgdb1_container());
     assert!(!reopened.is_fips_mode());
-    let revealed = reopened
-        .reveal_secret_payload(vault.id, item.id, None)
-        .await
-        .expect("reveal");
-    match revealed {
-        Payload::Secret(SecretBody::Opaque(s)) => assert_eq!(s.expose(), b"super-secret-value-1"),
-        other => panic!("unexpected payload: {other:?}"),
-    }
+    let revealed = reopened.reveal_secret(item.id).await.expect("reveal");
+    assert_eq!(revealed.value.expose(), b"super-secret-value-1");
     reopened.lock();
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     let dir = canonical_tempdir().unwrap();
     let fips_path = dir.path().join("fips.vgdb");
@@ -108,14 +122,10 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     let pw = SecretBytes::from_slice(b"correct-horse-fips-mode-99");
     let factors = [LocalFactorInput::Password(&pw)];
 
-    // Initialize non-FIPS standard VGDB1 and verify require_fips = true refuses unlocking it.
+    // Standard VGDB1 must be refused under require_fips.
     let std_client = LocalVaultClient::init(&std_path, "slot1", &factors, TEST_PASS_PARAMS, false)
         .await
         .expect("init std");
-    let _std_vault = std_client
-        .create_vault("std", "Std", None, VaultKind::Personal)
-        .await
-        .expect("create std vault");
     drop(std_client);
     let req_fips_err =
         LocalVaultClient::unlock_with_options(&std_path, None, &factors, false, true)
@@ -123,7 +133,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
             .expect_err("require_fips must refuse non-FIPS DB");
     assert!(matches!(req_fips_err, ClientError::FipsDisallowed(_)));
 
-    // Initialize strict FIPS VGDB1 (Suite 2 AES-256-CTR + HMAC-SHA256 + FLAG_FIPS_MODE).
+    // Strict FIPS VGDB1 (Suite 2 AES-256-CTR + HMAC-SHA256 container, FLAG_FIPS_MODE).
     let fips_client = LocalVaultClient::init_vgdb_with_options(
         &fips_path,
         "slot1",
@@ -139,13 +149,12 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     assert!(fips_client.is_vgdb1_container());
     assert!(fips_client.is_fips_mode());
 
-    // Header on disk must carry FLAG_FIPS_MODE, Suite 2, and PBKDF2-SHA256.
     let hdr = read_vgdb1_header_unverified(&fips_path).expect("read header");
     assert_ne!(hdr.flags & VGDB1_FLAG_FIPS_MODE, 0);
     assert_eq!(hdr.cipher_suite, Vgdb1CipherSuite::Aes256CtrHmacSha256);
     assert_eq!(hdr.kdf_policy, Vgdb1KdfPolicy::Fips);
 
-    // Reject --litestream + VGDB1 cleanly.
+    // --litestream + VGDB1-FIPS is rejected as FipsDisallowed.
     let litestream_err = LocalVaultClient::init_vgdb_with_options(
         dir.path().join("bad-litestream.vgdb"),
         "slot1",
@@ -161,16 +170,11 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     .expect_err("--litestream + VGDB1 must be rejected");
     assert!(matches!(litestream_err, ClientError::FipsDisallowed(_)));
 
-    let vault = fips_client
-        .create_vault("fips-vault", "FIPS Vault", None, VaultKind::Personal)
-        .await
-        .expect("create vault");
-
-    // 1. Disallow Argon2id & XChaCha20 at seal boundary + FIPS KDF combinator.
+    // 1. Seal boundary: standard envelope + Argon2 FIPS combinator refused.
     let sealed_nonfips = SealConfig::symmetric_default();
     let test_aad =
         vaelguard_seal::ContextAad::local_mk(&[1u8; 16], Id::now_v7(), &[2u8; 32], 1).expect("aad");
-    let fips_open_err = vaelguard_seal::VgEnvelope::seal(
+    let sealed_std = vaelguard_seal::VgEnvelope::seal(
         &sealed_nonfips,
         vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7u8; 32])),
         &vaelguard_seal::HeaderExt::default(),
@@ -183,7 +187,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
         vaelguard_seal::KeyKind::SymmetricKey,
         &vaelguard_seal::OpenLimits::fips(),
         &test_aad,
-        &fips_open_err,
+        &sealed_std,
     );
     assert!(matches!(open_fips_res, Err(SealError::FipsDisallowed(_))));
     let argon_fips_res = combine_factors_and_seal_local_mk_fips(
@@ -196,43 +200,30 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     );
     assert!(matches!(argon_fips_res, Err(SealError::FipsDisallowed(_))));
 
-    // 2. Disallow SHA-1 TOTP creation (and omitted-algorithm otpauth:// URI) & evaluation.
+    // 2. SHA-1 TOTP creation (explicit and omitted algorithm) refused; SHA-256 works.
+    let sha1_uri = "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30";
     let sha1_login_err = fips_client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "auth/sha1-totp",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Login(LoginBody {
-                username: SecretBytes::from_slice(b"alice"),
-                password: SecretBytes::from_slice(b"pw"),
-                totp: Some(TotpConfig {
-                    alg: TotpAlg::Sha1,
-                    digits: 6,
-                    period_secs: 30,
-                    secret: SecretBytes::from_slice(b"12345678901234567890"),
-                }),
-                urls: vec![],
-                recovery_codes: vec![],
-                custom_fields: vec![],
-                notes: SecretBytes::from_slice(b""),
-            }),
-            None,
-            None,
-        )
+        .create_secret(login_dto(
+            "sha1-totp",
+            "pw",
+            vec![field("totp", FieldTypeHint::Totp, true, sha1_uri)],
+        ))
         .await
         .expect_err("SHA-1 TOTP creation must fail with FipsDisallowed");
     assert!(matches!(sha1_login_err, ClientError::FipsDisallowed(_)));
+    let omitted_uri =
+        "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example";
+    let omitted_err = fips_client
+        .create_secret(login_dto(
+            "omitted-totp",
+            "pw",
+            vec![field("totp", FieldTypeHint::Totp, true, omitted_uri)],
+        ))
+        .await
+        .expect_err("omitted-algorithm TOTP defaults to SHA-1 and must fail in FIPS");
+    assert!(matches!(omitted_err, ClientError::FipsDisallowed(_)));
     assert!(matches!(
-        OtpAuthUri::parse_with_fips(
-            "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example",
-            true,
-        ),
+        OtpAuthUri::parse_with_fips(omitted_uri, true),
         Err(SealError::FipsDisallowed(_))
     ));
     let totp_secret = SecretBytes::from_slice(b"12345678901234567890");
@@ -241,138 +232,79 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
         Err(SealError::FipsDisallowed(_))
     ));
 
-    // SHA-256 TOTP succeeds in FIPS mode.
+    let sha256_uri = "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA256&digits=6&period=30";
     let sha256_item = fips_client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "auth/sha256-totp",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Login(LoginBody {
-                username: SecretBytes::from_slice(b"alice"),
-                password: SecretBytes::from_slice(b"pw"),
-                totp: Some(TotpConfig {
-                    alg: TotpAlg::Sha256,
-                    digits: 6,
-                    period_secs: 30,
-                    secret: SecretBytes::from_slice(b"12345678901234567890123456789012"),
-                }),
-                urls: vec![],
-                recovery_codes: vec![],
-                custom_fields: vec![],
-                notes: SecretBytes::from_slice(b""),
-            }),
-            None,
-            None,
-        )
+        .create_secret(login_dto(
+            "sha256-totp",
+            "pw",
+            vec![field("totp", FieldTypeHint::Totp, true, sha256_uri)],
+        ))
         .await
         .expect("SHA-256 TOTP must succeed in FIPS mode");
     let code = fips_client
-        .compute_secret_totp(vault.id, sha256_item.id, 60)
+        .compute_secret_totp(sha256_item.id, 60)
         .await
         .expect("compute SHA-256 TOTP");
     assert_eq!(code.code.as_str().len(), 6);
 
-    // 3. Disallow Ed25519 Passkey.
-    let pk_seed = [0x44u8; 32];
-    let pk_pub = SigningKey::from_bytes(&pk_seed)
-        .verifying_key()
-        .to_bytes()
-        .to_vec();
+    // 3. Ed25519 passkey field refused in FIPS.
+    let ed_passkey = r#"{"rp_id":"example.com","alg":"Ed25519","credential_id":"c1"}"#;
     let ed_pk_err = fips_client
-        .create_passkey(
-            vault.id,
-            None,
-            "auth/ed-pk",
-            None,
-            PasskeyBody {
-                rp_id: SecretText::new("example.com"),
-                rp_name: SecretText::new("Example"),
-                user_name: SecretText::new("alice"),
-                user_handle: SecretBytes::from_slice(b"u1"),
-                credential_id: SecretBytes::from_slice(b"c1"),
-                alg: PasskeyAlg::Ed25519,
-                private_key: KeyBytes::new(pk_seed),
-                public_key: pk_pub.clone(),
-                sign_count: 0,
-                backup_eligible: false,
-                backup_state: false,
-                custom_fields: vec![],
-            },
-        )
+        .create_secret(login_dto(
+            "ed-passkey",
+            "pw",
+            vec![field("passkey", FieldTypeHint::Passkey, true, ed_passkey)],
+        ))
         .await
         .expect_err("Ed25519 passkey must be rejected in FIPS");
     assert!(matches!(ed_pk_err, ClientError::FipsDisallowed(_)));
 
-    // 4. Disallow Ed25519 SSH key and KeyUsage::Age.
+    // 4. Ed25519 SSH secret and Age vault_key refused in FIPS.
+    let ed_pem = ssh_pem(KeyKind::Ed25519);
     let ssh_ed_err = fips_client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "keys/ssh-ed",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Key(KeyBody {
-                key_usage: KeyUsage::Ssh,
-                visibility: KeyVisibility::Private,
-                algorithm: "ssh-ed25519".to_owned(),
-                format: KeyBodyFormat::SshParsed {
-                    alg: SshKeyAlg::Ed25519,
-                    pub_blob: pk_pub,
-                    comment: "test".to_owned(),
-                    private: Some(SshPrivateKey::Ed25519 {
-                        seed: KeyBytes::new(pk_seed),
-                    }),
-                },
-            }),
-            None,
-            None,
-        )
+        .create_secret(CreateSecretDto {
+            leaf_key: Some("ssh-ed".to_owned()),
+            secret_type: "ssh".to_owned(),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                ed_pem.as_bytes(),
+            ))),
+            ..CreateSecretDto::default()
+        })
         .await
         .expect_err("Ed25519 SSH key must be rejected in FIPS");
     assert!(matches!(ssh_ed_err, ClientError::FipsDisallowed(_)));
 
     let age_key_err = fips_client
-        .create_secret_payload(
-            vault.id,
-            None,
-            "keys/age-key",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Key(KeyBody {
-                key_usage: KeyUsage::Age,
-                visibility: KeyVisibility::Private,
-                algorithm: "age".to_owned(),
-                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
-                    b"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ47G8Q",
-                )),
-            }),
-            None,
-            None,
-        )
+        .create_key(CreateKeyDto {
+            id: None,
+            name: "age-key".to_owned(),
+            description: None,
+            key_usage: KeyUsage::Age,
+            key_kind: Some(KeyKind::X25519),
+            visibility: KeyVisibility::Private,
+            algorithm: "age".to_owned(),
+            fingerprint: None,
+            public_blob: None,
+            comment: None,
+            private_key: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                b"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ47G8Q",
+            ))),
+            private_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        })
         .await
         .expect_err("KeyUsage::Age must be rejected in FIPS");
     assert!(matches!(age_key_err, ClientError::FipsDisallowed(_)));
 
-    // 5. Disallow `age` export/import, HIBP/offline leak check, `sync_vault`, Litestream, and non-FIPS->FIPS merge.
-    let archive_path = dir.path().join("out.vga1.age");
+    // 5. age export/import, HIBP, litestream, sync, non-FIPS->FIPS merge refused.
+    let archive_path = dir.path().join("out.vga2.age");
     let age_pw = SecretText::new("age-archive-pass");
     let exp_err = export_vault_age(
         &fips_client,
-        vault.id,
         &archive_path,
         &AgeExportTarget::Passphrase(age_pw.clone()),
         false,
@@ -382,7 +314,6 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     assert!(matches!(exp_err, ClientError::FipsDisallowed(_)));
     let imp_err = import_vault_age(
         &fips_client,
-        "imp",
         &archive_path,
         &AgeImportIdentity::Passphrase(age_pw),
         MergeStrategy::KeepBoth,
@@ -411,21 +342,20 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     ));
 
     let remote = vaelguard_client::RemoteClient::new("http://127.0.0.1:9").unwrap();
-    let sync_err = sync_vault(&fips_client, vault.id, &remote, Id::now_v7())
+    let sync_err = sync_vault(&fips_client, &remote, Id::now_v7())
         .await
         .expect_err("sync_vault must be rejected in FIPS");
     assert!(matches!(sync_err, ClientError::FipsDisallowed(_)));
 
-    // Merge non-FIPS source into FIPS destination must fail with FipsDisallowed.
     let std_src = LocalVaultClient::unlock(&std_path, None, &factors, false)
         .await
         .expect("unlock std_src");
-    let merge_err = merge_vgdb(&fips_client, &std_src, "std", MergeStrategy::KeepBoth)
+    let merge_err = merge_vgdb(&fips_client, &std_src, MergeStrategy::KeepBoth)
         .await
         .expect_err("non-FIPS -> FIPS merge must be rejected");
     assert!(matches!(merge_err, ClientError::FipsDisallowed(_)));
 
-    // Reopen FIPS DB with require_fips=true and verify encrypted backup_to writes a VGDB1 container (0600).
+    // backup_to writes a sealed VGDB1 container that reopens under require_fips.
     let backup_path = dir.path().join("backup-fips.vgdb");
     fips_client
         .backup_to(&backup_path)
@@ -439,8 +369,8 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
             .expect("unlock backed up FIPS VGDB1");
     assert!(unlocked_backup.is_fips_mode());
     assert!(unlocked_backup.is_vgdb1_container());
+    drop(unlocked_backup);
 
-    // Unlock via providers with require_fips = true succeeds on FIPS DB and rejects non-FIPS DB.
     drop(fips_client);
     let prov_inputs = ProviderUnlockInputs {
         password: Some(&pw),
@@ -457,6 +387,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     .await
     .expect("provider unlock FIPS");
     assert!(prov_client.is_fips_mode());
+    drop(prov_client);
 
     let prov_err = unlock_with_required_providers_with_options(
         &std_path,
@@ -472,7 +403,6 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_items() {
     let dir = canonical_tempdir().unwrap();
     let plain_std = dir.path().join("legacy-std.vgdb");
@@ -480,7 +410,6 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
     let pw = SecretBytes::from_slice(b"legacy-plaintext-password-01");
     let factors = [LocalFactorInput::Password(&pw)];
 
-    // Create a legacy plaintext SQLite `.vgdb` and populate an AES/opaque secret.
     let c1 = LocalVaultClient::init_vgdb_with_options(
         &plain_std,
         "slot1",
@@ -494,54 +423,63 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
     .await
     .expect("init legacy plain");
     assert!(!c1.is_vgdb1_container());
-    let v1 = c1
-        .create_vault("legacy", "Legacy", None, VaultKind::Personal)
-        .await
-        .expect("create vault");
     let item1 = c1
-        .create_secret_payload(
-            v1.id,
-            None,
-            "api/token",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"tok-123"))),
-            None,
-            None,
-        )
+        .create_secret(login_dto("api-token", "tok-123", vec![]))
         .await
         .expect("create item");
+    // An attachment + a second version exercise inner-envelope reseal paths.
+    let att = c1
+        .put_secret_attachment(
+            item1.id,
+            "note",
+            Some("note.txt".to_owned()),
+            Some("text/plain".to_owned()),
+            0,
+            b"attachment-bytes",
+        )
+        .await
+        .expect("put attachment");
     drop(c1);
     assert_eq!(
         sniff_container_format(&plain_std).unwrap(),
         DetectedContainer::PlainSqlite
     );
 
-    // Upgrade plaintext -> VGDB1 FIPS.
+    // Upgrade plaintext -> VGDB1 FIPS: inner envelopes + unlock slot resealed.
     let mut upgraded = LocalVaultClient::seal_plaintext_vgdb(&plain_std, &factors, true)
         .await
         .expect("seal_plaintext_vgdb fips");
     assert!(upgraded.is_vgdb1_container());
     assert!(upgraded.is_fips_mode());
     let revealed = upgraded
-        .reveal_secret_payload(v1.id, item1.id, None)
+        .reveal_secret(item1.id)
         .await
         .expect("reveal after upgrade");
-    match revealed {
-        Payload::Secret(SecretBody::Opaque(s)) => assert_eq!(s.expose(), b"tok-123"),
-        other => panic!("unexpected: {other:?}"),
-    }
+    assert_eq!(revealed.value.expose(), b"tok-123");
+    let att_bytes = upgraded
+        .reveal_secret_attachment(item1.id, att.attachment_id)
+        .await
+        .expect("reveal resealed attachment");
+    assert_eq!(att_bytes.expose(), b"attachment-bytes");
     upgraded.lock();
+    drop(upgraded);
     assert_eq!(
         sniff_container_format(&plain_std).unwrap(),
         DetectedContainer::Vgdb1
     );
+    // Strict FIPS reopen succeeds (FIPS unlock slot + header policy).
+    let strict = LocalVaultClient::unlock_with_options(&plain_std, None, &factors, false, true)
+        .await
+        .expect("strict FIPS reopen after upgrade");
+    assert!(strict.is_fips_mode());
+    assert_eq!(
+        strict.reveal_secret(item1.id).await.unwrap().value.expose(),
+        b"tok-123"
+    );
+    drop(strict);
 
-    // Create plaintext `.vgdb` containing an Ed25519 passkey; FIPS upgrade MUST refuse with FipsDisallowed!
+    // Plaintext DB with an Ed25519 passkey field: FIPS upgrade must refuse
+    // before mutating the file; standard upgrade succeeds.
     let c2 = LocalVaultClient::init_vgdb_with_options(
         &plain_bad,
         "slot1",
@@ -554,49 +492,50 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
     )
     .await
     .expect("init plain_bad");
-    let v2 = c2
-        .create_vault("bad", "Bad", None, VaultKind::Personal)
-        .await
-        .expect("create vault 2");
-    let seed = [0x44u8; 32];
-    let pubk = SigningKey::from_bytes(&seed)
-        .verifying_key()
-        .to_bytes()
-        .to_vec();
-    c2.create_passkey(
-        v2.id,
-        None,
-        "auth/legacy-ed",
-        None,
-        PasskeyBody {
-            rp_id: SecretText::new("example.com"),
-            rp_name: SecretText::new("Example"),
-            user_name: SecretText::new("bob"),
-            user_handle: SecretBytes::from_slice(b"u2"),
-            credential_id: SecretBytes::from_slice(b"c2"),
-            alg: PasskeyAlg::Ed25519,
-            private_key: KeyBytes::new(seed),
-            public_key: pubk,
-            sign_count: 0,
-            backup_eligible: false,
-            backup_state: false,
-            custom_fields: vec![],
-        },
-    )
+    let ed_passkey = r#"{"rp_id":"example.com","alg":"Ed25519","credential_id":"c2"}"#;
+    c2.create_secret(login_dto(
+        "legacy-ed",
+        "pw",
+        vec![field("passkey", FieldTypeHint::Passkey, true, ed_passkey)],
+    ))
     .await
     .expect("create legacy ed25519 passkey");
     drop(c2);
 
+    // Let the dropped plain client's pool settle (its background connection
+    // reaper may still checkpoint the WAL into the main file asynchronously).
+    let wal_path = {
+        let mut s = plain_bad.as_os_str().to_owned();
+        s.push("-wal");
+        std::path::PathBuf::from(s)
+    };
+    let mut last_wal: Option<u64> = None;
+    let mut stable = 0u32;
+    for _ in 0..50 {
+        let cur = std::fs::metadata(&wal_path).ok().map(|m| m.len());
+        if cur == last_wal {
+            stable += 1;
+            if stable >= 5 {
+                break;
+            }
+        } else {
+            stable = 0;
+            last_wal = cur;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let before = std::fs::read(&plain_bad).unwrap();
     let refuse_fips = LocalVaultClient::seal_plaintext_vgdb(&plain_bad, &factors, true)
         .await
         .expect_err("Ed25519 passkey must block FIPS seal upgrade");
     assert!(matches!(refuse_fips, ClientError::FipsDisallowed(_)));
-    // File must remain untouched plaintext SQLite!
     assert_eq!(
         sniff_container_format(&plain_bad).unwrap(),
         DetectedContainer::PlainSqlite
     );
-    // Standard (non-FIPS) VGDB1 seal upgrade succeeds cleanly.
+    // Fail-closed: the plaintext file bytes are untouched by the refusal.
+    assert_eq!(std::fs::read(&plain_bad).unwrap(), before);
+
     let std_sealed = LocalVaultClient::seal_plaintext_vgdb(&plain_bad, &factors, false)
         .await
         .expect("standard VGDB1 seal upgrade succeeds");
@@ -614,10 +553,6 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
     let c0 = LocalVaultClient::init(&db_path, "slot1", &factors, TEST_PASS_PARAMS, false)
         .await
         .expect("init");
-    let vault = c0
-        .create_vault("cas", "CAS", None, VaultKind::Personal)
-        .await
-        .expect("vault");
     drop(c0);
 
     let writer1 = LocalVaultClient::unlock(&db_path, None, &factors, false)
@@ -627,41 +562,14 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
         .await
         .expect("writer2 unlock");
 
-    // Writer 1 mutates first (generation increments on disk).
     writer1
-        .create_secret_payload(
-            vault.id,
-            None,
-            "w1/secret",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"from-w1"))),
-            None,
-            None,
-        )
+        .create_secret(login_dto("w1-secret", "from-w1", vec![]))
         .await
         .expect("writer1 write succeeds");
 
-    // Writer 2 holds stale loaded_generation and MUST fail with ClientError::Conflict!
+    // Writer 2 holds a stale loaded_generation and must fail with Conflict.
     let err = writer2
-        .create_secret_payload(
-            vault.id,
-            None,
-            "w2/secret",
-            None,
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"from-w2"))),
-            None,
-            None,
-        )
+        .create_secret(login_dto("w2-secret", "from-w2", vec![]))
         .await
         .expect_err("stale writer2 commit must fail with Conflict");
     assert!(matches!(
@@ -669,23 +577,18 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
         ClientError::Conflict | ClientError::Store(vaelguard_core::StoreError::Conflict)
     ));
 
-    // Sidecar lockfile path matches spec `<parent>/.<name>.vgdb.lock`.
     let expected_lock = dir.path().join(".cas.vgdb.lock");
     assert_eq!(
         sidecar_lock_path(&db_path).expect("sidecar lock path"),
         expected_lock
     );
 
-    // Reloading confirms writer 1's item survived intact.
     let verifier = LocalVaultClient::unlock(&db_path, None, &factors, false)
         .await
         .expect("verifier unlock");
-    let items = verifier
-        .list_secrets(vault.id, Some(VaultSecretKind::Secret), false, None)
-        .await
-        .expect("list");
+    let items = verifier.list_secrets(false).await.expect("list");
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0].path, "w1/secret");
+    assert_eq!(items[0].leaf_key.as_str(), "w1-secret");
 }
 
 #[tokio::test]
@@ -697,10 +600,6 @@ async fn merge_vgdb_with_options_require_fips_enforced() {
     let factors = [LocalFactorInput::Password(&pw)];
 
     let src = LocalVaultClient::init(&src_path, "slot1", &factors, TEST_PASS_PARAMS, false)
-        .await
-        .unwrap();
-    let _src_vault = src
-        .create_vault("shared", "Shared", None, VaultKind::Personal)
         .await
         .unwrap();
     let dst = LocalVaultClient::init_vgdb_with_options(
@@ -715,10 +614,14 @@ async fn merge_vgdb_with_options_require_fips_enforced() {
     )
     .await
     .unwrap();
-    let err = merge_vgdb_with_options(&dst, &src, "shared", MergeStrategy::KeepBoth, true)
+    let err = merge_vgdb_with_options(&dst, &src, MergeStrategy::KeepBoth, true)
         .await
         .expect_err("require_fips merge must fail");
     assert!(matches!(err, ClientError::FipsDisallowed(_)));
+    let err2 = merge_vgdb(&dst, &src, MergeStrategy::KeepBoth)
+        .await
+        .expect_err("non-FIPS into FIPS merge must fail");
+    assert!(matches!(err2, ClientError::FipsDisallowed(_)));
 }
 
 #[tokio::test]
@@ -767,7 +670,6 @@ EMPTY_VAL=\n";
     }
     assert_eq!(entries[3].key, "EMPTY_VAL");
 
-    // NUL bytes and oversized files must be rejected.
     assert!(parse_dotenv_bytes(b"FOO=bar\0baz\n").is_err());
     let oversized = vec![b'A'; vaelguard_client::MAX_DOTENV_BYTES + 1];
     assert!(parse_dotenv_bytes(&oversized).is_err());
@@ -795,11 +697,9 @@ APP_ENV = "staging"
     assert_eq!(parsed.vault.as_deref(), Some("app"));
     assert_eq!(parsed.env.len(), 2);
 
-    // Unknown fields and blocked env vars in `.vaelguard.toml` must fail closed.
     assert!(parse_shell_config_toml(b"unknown_key = 1\n").is_err());
     assert!(parse_shell_config_toml(b"[env]\n__VAELGUARD_X = '1'\n").is_err());
 
-    // Blocked env vars: spec §3.3 full matrix.
     for blocked in [
         "PATH",
         "LD_PRELOAD",
@@ -835,7 +735,6 @@ APP_ENV = "staging"
     }
     assert!(validate_shell_env_var("MY_APP_API_KEY").is_ok());
 
-    // Discover from subdirectory & verify Trust -> Modified -> Untrust lifecycle.
     let found = discover_shell_config(&sub_dir)
         .expect("discover_shell_config")
         .expect("some config");
@@ -861,7 +760,6 @@ APP_ENV = "staging"
     assert_eq!(loaded, store);
     assert!(parse_shell_trust_json(b"{\"entries\":[{\"config_path\":\"/a\",\"sha256_hex\":\"bad\",\"trusted_at\":\"2026-01-01T00:00:00Z\"}]}").is_err());
 
-    // Item 6: untrust_path works even after `.vaelguard.toml` has been deleted, and duplicate config_path is rejected.
     std::fs::remove_file(&cfg_path).unwrap();
     assert!(store.untrust_path(&cfg_dir));
     assert_eq!(store.entries, Vec::new());
@@ -884,13 +782,11 @@ APP_ENV = "staging"
 
 #[test]
 fn dotenv_rejects_bare_cr_in_comments_and_bounds_64kib_without_realloc() {
-    // Item 10: bare `\r` inside a `#` comment MUST be rejected (not swallow following line).
     assert!(matches!(
         parse_dotenv_bytes(b"# comment\rEVIL=1\n"),
         Err(ClientError::InvalidInput(_))
     ));
 
-    // Exact 64 KiB value accepted; 64 KiB + 1 rejected.
     let max_val = "A".repeat(vaelguard_client::MAX_DOTENV_VALUE_BYTES);
     let ok_buf = format!("BIG=\"{max_val}\"\n");
     let entries = parse_dotenv_bytes(ok_buf.as_bytes()).expect("exact 64 KiB value allowed");
@@ -903,21 +799,19 @@ fn dotenv_rejects_bare_cr_in_comments_and_bounds_64kib_without_realloc() {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
 async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_and_cas() {
     use vaelguard_client::vgdb1_io::{Vgdb1DiskPersister, build_vgdb1_slots_from_rows};
-    use vaelguard_core::{KeyStatus, StoreError, VaultLocalUnlockSlot};
+    use vaelguard_core::{StoreError, VaultLocalUnlockSlot};
     use vaelguard_seal::{
         DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, MAX_VGDB1_HEADER_BYTES, OpenLimits,
-        VGDB1_FIXED_HEADER_LEN, VGDB1_HEADER_MAC_LEN, Vgdb1CipherSuite, YubiKeyResponse,
+        VGDB1_FIXED_HEADER_LEN, VGDB1_HEADER_MAC_LEN, Vgdb1CipherSuite, Vgdb1FactorHint,
+        YubiKeyResponse,
     };
     use vaelguard_store::sqlite::{RamSnapshot, Vgdb1Persister};
 
     let dir = canonical_tempdir().unwrap();
 
-    // Item 1: fixed slot wire budget is 28 bytes (matching seal/src/vgdb1.rs), so exact
-    // MAX_VGDB1_HEADER_BYTES is accepted & matches `seal_vgdb1_container`, and +1 byte fails
-    // pre-commit with StoreError::Invalid.
+    // Item 1: exact MAX_VGDB1_HEADER_BYTES accepted, +1 byte fails pre-commit.
     let mk = KeyBytes::new([0x33u8; 32]);
     let fido_keys: [KeyBytes; 8] =
         std::array::from_fn(|idx| KeyBytes::new([0x40 + u8::try_from(idx).unwrap(); 32]));
@@ -928,8 +822,8 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let fido_manifest = FactorManifest {
         descriptors: fido_descs,
     };
-    let mut rows = Vec::new();
-    let mut hint_rows = Vec::new();
+    let mut rows: Vec<VaultLocalUnlockSlot> = Vec::new();
+    let mut hint_rows: Vec<(Id, Vgdb1FactorHint)> = Vec::new();
     let now = floor_micros(Timestamp::now_utc()).unwrap();
     let root_id = Id::now_v7();
     let db_id = *root_id.as_bytes();
@@ -950,13 +844,12 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         .unwrap();
         let label = format!("slot-{i:02}");
         let mut slot_cost = 28 + label.len() + m_bytes.len() + w_bytes.len();
-        let mut slot_hints = Vec::new();
+        let mut slot_hints: Vec<Vgdb1FactorHint> = Vec::new();
         for f_idx in 0..8u8 {
             let h_cost = 4 + big_hint_json.len();
             if total_bytes + slot_cost + h_cost <= avail {
                 slot_cost += h_cost;
-                slot_hints.push(vaelguard_core::VaultLocalFactorHint {
-                    slot_id,
+                slot_hints.push(Vgdb1FactorHint {
                     factor_idx: f_idx,
                     factor_kind: LocalFactorKind::Fido2HmacSecret,
                     hint_json: big_hint_json.clone(),
@@ -971,14 +864,14 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
             id: slot_id,
             slot_label: label,
             factor_manifest: m_bytes,
-            wrapped_local_mk: w_bytes,
-            status: KeyStatus::Active,
+            wrapped_local_mk: Some(w_bytes),
+            status: vaelguard_core::KeyStatus::Active,
             created_at: now,
             updated_at: now,
             revoked_at: None,
             row_version: 1,
         });
-        hint_rows.extend(slot_hints);
+        hint_rows.extend(slot_hints.into_iter().map(|h| (slot_id, h)));
     }
     let mut rem = avail - total_bytes;
     assert!(rem < 4 + big_hint_json.len());
@@ -986,22 +879,21 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     if rem >= 4 + hint_overhead + 2 {
         let cred_len = ((rem - 4 - hint_overhead) / 2) * 2;
         let target_slot_id = rows.last().unwrap().id;
-        let used_idx = hint_rows
-            .iter()
-            .filter(|h| h.slot_id == target_slot_id)
-            .count();
+        let used_idx = hint_rows.iter().filter(|h| h.0 == target_slot_id).count();
         if used_idx < 8 {
             let exact_hint = format!(
                 "{{\"rp_id\":\"example.com\",\"credential_id\":\"{}\"}}",
                 "b".repeat(cred_len)
             );
             assert_eq!(exact_hint.len(), hint_overhead + cred_len);
-            hint_rows.push(vaelguard_core::VaultLocalFactorHint {
-                slot_id: target_slot_id,
-                factor_idx: u8::try_from(used_idx).unwrap(),
-                factor_kind: LocalFactorKind::Fido2HmacSecret,
-                hint_json: exact_hint,
-            });
+            hint_rows.push((
+                target_slot_id,
+                Vgdb1FactorHint {
+                    factor_idx: u8::try_from(used_idx).unwrap(),
+                    factor_kind: LocalFactorKind::Fido2HmacSecret,
+                    hint_json: exact_hint,
+                },
+            ));
             total_bytes += 4 + hint_overhead + cred_len;
             rem = avail - total_bytes;
         }
@@ -1037,7 +929,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let hdr_exact = vaelguard_seal::Vgdb1Header::decode_unverified(&sealed_exact).unwrap();
     assert_eq!(hdr_exact.header_len as usize, MAX_VGDB1_HEADER_BYTES);
 
-    let mut overflow_rows = rows;
+    let mut overflow_rows = rows.clone();
     overflow_rows[0].slot_label.push('y');
     assert!(matches!(
         build_vgdb1_slots_from_rows(
@@ -1051,8 +943,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     ));
     let pw = SecretBytes::from_slice(b"budget-test-pw");
 
-    // Item 2: `seal_plaintext_vgdb --fips` preserves `Fido2HmacSecret` salt AND cleanly re-seals
-    // revoked FIPS-legal keys (e.g. revoked P-256 key).
+    // Item 2: seal_plaintext --fips preserves FIDO2 salt AND reseals a revoked P-256 key.
     let fido_plain = dir.path().join("fido-revoked-p256.vgdb");
     let fido_secret = KeyBytes::new([0x77u8; 32]);
     let factors = [
@@ -1078,34 +969,17 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         vaelguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt } => *salt,
         other => panic!("expected Fido2HmacSecret, got {other:?}"),
     };
-    let v_plain = c_plain
-        .create_vault("k", "Keys", None, VaultKind::Personal)
-        .await
-        .expect("vault");
-    let p256_item = c_plain
-        .create_secret_payload(
-            v_plain.id,
-            None,
-            "keys/revoked-p256",
-            Some("Old P256"),
-            vec![],
-            None,
-            None,
-            false,
-            None,
-            Payload::Key(KeyBody {
-                key_usage: KeyUsage::Signing,
-                visibility: KeyVisibility::Private,
-                algorithm: "ecdsa-p256".to_owned(),
-                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"p256-raw-key-bytes")),
-            }),
-            None,
-            None,
+    let p256_meta = c_plain
+        .generate_and_store_key(
+            "revoked-p256",
+            KeyKind::EcP256,
+            KeyUsage::Signing,
+            "old p256",
         )
         .await
-        .expect("create p256 key");
+        .expect("generate p256 key");
     c_plain
-        .revoke_key_secret(v_plain.id, p256_item.id, p256_item.row_version)
+        .revoke_key(p256_meta.id, p256_meta.row_version)
         .await
         .expect("revoke p256 key");
     drop(c_plain);
@@ -1115,6 +989,15 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         .expect("seal_plaintext_vgdb --fips must preserve FIDO2 salt and handle revoked P-256 key");
     assert!(sealed_fips.is_fips_mode());
     assert!(sealed_fips.is_vgdb1_container());
+    let revoked_meta = sealed_fips
+        .get_key_meta(p256_meta.id)
+        .await
+        .expect("revoked key meta readable after reseal");
+    assert!(revoked_meta.revoked_at.is_some());
+    assert!(matches!(
+        sealed_fips.reveal_key(p256_meta.id).await,
+        Err(ClientError::KeyRevoked)
+    ));
     drop(sealed_fips);
 
     let hdr = read_vgdb1_header_unverified(&fido_plain).expect("read upgraded header");
@@ -1129,13 +1012,13 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         "FIDO2 salt must be preserved"
     );
 
-    // Re-unlock with original factors works cleanly.
     let reopened = LocalVaultClient::unlock_with_options(&fido_plain, None, &factors, false, true)
         .await
         .expect("unlock upgraded VGDB1 with original FIDO2 factor");
     assert!(reopened.is_fips_mode());
+    drop(reopened);
 
-    // Item 7: YubiKey factor in `unlock_with_options` with `require_fips = true` returns `FipsDisallowed`.
+    // Item 7: YubiKey factor with require_fips returns FipsDisallowed.
     let yk = YubiKeyResponse::from_slice(&[0x55u8; 20]).unwrap();
     let yk_err = LocalVaultClient::unlock_with_options(
         &fido_plain,
@@ -1148,7 +1031,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     .expect_err("YubiKey + require_fips must return FipsDisallowed");
     assert!(matches!(yk_err, ClientError::FipsDisallowed(_)));
 
-    // Item 8: bare filename sidecar path AND existing 0o755 parent directory is NOT chmod-ed to 0o700.
+    // Item 8: bare filename sidecar path AND existing 0o755 parent not chmodded.
     let bare_lock = sidecar_lock_path(std::path::Path::new("vault.vgdb")).expect("bare lock path");
     assert_eq!(bare_lock, std::path::Path::new("./.vault.vgdb.lock"));
 
@@ -1179,7 +1062,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         );
     }
 
-    // Item 9: non-NotFound error on target path with expected_gen == 0 must NOT be treated as new file.
+    // Item 9: non-NotFound error on target path with expected_gen == 0 fails closed.
     let dir_as_db = dir.path().join("is-a-directory.vgdb");
     std::fs::create_dir(&dir_as_db).unwrap();
     let bad_persister = Vgdb1DiskPersister::new(
@@ -1197,7 +1080,6 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         .persist_snapshot(RamSnapshot {
             sqlite_bytes: zeroize::Zeroizing::new(vec![0u8; 100]),
             slots: orig_slots,
-            hints: vec![],
         })
         .await
         .expect_err("directory path at expected_gen==0 must fail closed");
@@ -1211,7 +1093,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
 async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
     use vaelguard_client::generate_litestream_config;
 
-    // 1. TimedClipboard always uses HMAC-SHA256 regardless of constructor or set_digest_mode.
+    // 1. TimedClipboard always uses HMAC-SHA256 regardless of constructor/mode.
     let backend = Arc::new(InMemoryClipboard::new());
     let clip_default = TimedClipboard::new(backend.clone()).expect("new");
     assert_eq!(
@@ -1269,7 +1151,7 @@ async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
         b"sentinel-do-not-clobber"
     );
 
-    // 3. generate_litestream_config propagates sniff/header errors on existing corrupt files.
+    // 3. generate_litestream_config propagates sniff/header errors on corrupt files.
     let corrupt_file = dir.path().join("corrupt.sqlite");
     std::fs::write(&corrupt_file, b"NOT_A_VALID_DB_MAGIC").unwrap();
     assert!(generate_litestream_config(&corrupt_file, "s3://bucket/key").is_err());
@@ -1278,7 +1160,7 @@ async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
     std::fs::write(&truncated_vgdb1, b"VGDB1\0truncated").unwrap();
     assert!(generate_litestream_config(&truncated_vgdb1, "s3://bucket/key").is_err());
 
-    // 4. load_shell_trust_store rejects group/world-writable shell_trust.json and parent dir on Unix.
+    // 4. load_shell_trust_store rejects group/world-writable files/dirs on Unix.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -1,25 +1,25 @@
-//! Fuzz `VGA1` portable vault archive decoding, canonical re-encoding, and `age` stream header/decryption bounds.
+//! Fuzz `VGA2` portable vault archive decoding, canonical re-encoding, and `age` stream header/decryption bounds.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use vaelguard_client::archive::decrypt_age_bytes_with_max_work_factor;
 use vaelguard_client::{
-    AgeImportIdentity, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
+    AgeImportIdentity, decode_vga2_archive, decrypt_age_bytes, encode_vga2_archive,
 };
 use vaelguard_core::SecretText;
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(archive) = decode_vga1_archive(data) {
-        for item in &archive.items {
-            let dbg = format!("{item:?}");
+    if let Ok(archive) = decode_vga2_archive(data) {
+        for secret in &archive.secrets {
+            let dbg = format!("{secret:?}");
             assert!(dbg.contains("[redacted]"));
         }
-        let reencoded = encode_vga1_archive(&archive).expect("decoded VGA1 archive must re-encode");
+        let reencoded = encode_vga2_archive(&archive).expect("decoded VGA2 archive must re-encode");
         let redecoded =
-            decode_vga1_archive(&reencoded).expect("re-encoded VGA1 archive must decode");
+            decode_vga2_archive(&reencoded).expect("re-encoded VGA2 archive must decode");
         assert_eq!(redecoded.vault.slug, archive.vault.slug);
-        assert_eq!(redecoded.items.len(), archive.items.len());
+        assert_eq!(redecoded.secrets.len(), archive.secrets.len());
     }
 
     if data.len() > 16 {

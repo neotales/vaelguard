@@ -155,6 +155,79 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
             .await
     }
 
+    /// Raw-reseal one active local unlock slot (see
+    /// [`crate::DbapiVaultStore::reseal_local_unlock_slot`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on CAS/validation or database failure.
+    pub async fn reseal_local_unlock_slot(
+        &self,
+        slot_id: vaelguard_core::Id,
+        expected_row_version: u64,
+        factor_manifest: &[u8],
+        wrapped_local_mk: &[u8],
+        now: vaelguard_core::Timestamp,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .reseal_local_unlock_slot(
+                slot_id,
+                expected_row_version,
+                factor_manifest,
+                wrapped_local_mk,
+                now,
+            )
+            .await
+    }
+
+    /// Raw-reseal one `vault_key_slot` wrapped DEK (see
+    /// [`crate::DbapiVaultStore::reseal_key_slot_wrapped`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on CAS/validation or database failure.
+    pub async fn reseal_key_slot_wrapped(
+        &self,
+        vault_id: vaelguard_core::Id,
+        slot_id: vaelguard_core::Id,
+        expected_row_version: u64,
+        wrapped_key: &[u8],
+        now: vaelguard_core::Timestamp,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .reseal_key_slot_wrapped(vault_id, slot_id, expected_row_version, wrapped_key, now)
+            .await
+    }
+
+    /// Load a full key row including revoked private material (see
+    /// [`crate::DbapiVaultStore::load_key_raw_for_reseal`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] when the vault/key is missing or on database failure.
+    pub async fn load_key_raw_for_reseal(
+        &self,
+        scope_id: vaelguard_core::Id,
+        vault_id: vaelguard_core::Id,
+        key_id: vaelguard_core::Id,
+    ) -> Result<vaelguard_core::VaultKey, StoreError> {
+        self.inner
+            .load_key_raw_for_reseal(scope_id, vault_id, key_id)
+            .await
+    }
+
+    /// List every attachment blob in a vault (see
+    /// [`crate::DbapiVaultStore::list_all_attachment_blobs`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] when the vault is missing or on database failure.
+    pub async fn list_all_attachment_blobs(
+        &self,
+        scope_id: vaelguard_core::Id,
+        vault_id: vaelguard_core::Id,
+    ) -> Result<Vec<vaelguard_core::VaultAttachmentBlob>, StoreError> {
+        self.inner
+            .list_all_attachment_blobs(scope_id, vault_id)
+            .await
+    }
+
     /// Settle any prior in-flight KEK transaction (see [`crate::DbapiVaultStore::kek_recovery_barrier`]).
     ///
     /// # Errors

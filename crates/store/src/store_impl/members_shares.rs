@@ -1,7 +1,8 @@
 //! Members, member groups, grants, expiring member shares, and agent
-//! policies/tokens. Every multi-user operation is server-only
-//! (`StoreFormat::RemoteServer`); `local_sqlite` rejects them all with
-//! [`StoreError::Unsupported`].
+//! policies/tokens. Multi-user operations are server-only
+//! (`StoreFormat::RemoteServer`); `local_sqlite` rejects them with
+//! [`StoreError::Unsupported`]. Agent policies/tokens are shared by both
+//! formats so a local `.vgdb` can serve the daemon's `AgentExec`.
 
 use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update, col};
 use vaelguard_access::{
@@ -861,7 +862,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         policy: &VaultAgentPolicy,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
-        self.ensure_remote()?;
         if policy.scope_id != scope_id || policy.id == vaelguard_core::ROOT_UUID {
             return Err(StoreError::Invalid);
         }
@@ -999,7 +999,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         vault_id: Id,
         policy_id: Id,
     ) -> Result<VaultAgentPolicy, StoreError> {
-        self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;
         let policy = load_agent_policy_tx(&mut session, scope_id, vault_id, policy_id).await?;
@@ -1012,7 +1011,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         vault_id: Id,
         include_revoked: bool,
     ) -> Result<Vec<VaultAgentPolicy>, StoreError> {
-        self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;
         let mut query = Select::from_table("vault_agent_policy")
@@ -1041,7 +1039,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
-        self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_and_require_writable(&mut tx, scope_id, vault_id).await?;
@@ -1095,7 +1092,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         token: &VaultAgentToken,
         audit: Option<VaultAuditInput>,
     ) -> Result<(), StoreError> {
-        self.ensure_remote()?;
         validate_token_prefix(&token.token_prefix)?;
         if token.scope_id != scope_id
             || token.id == vaelguard_core::ROOT_UUID
@@ -1171,7 +1167,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         vault_id: Id,
         include_revoked: bool,
     ) -> Result<Vec<VaultAgentToken>, StoreError> {
-        self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;
         let mut query = Select::from_table("vault_agent_token")
@@ -1200,7 +1195,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<(), StoreError> {
-        self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_and_require_writable(&mut tx, scope_id, vault_id).await?;
@@ -1247,7 +1241,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         &self,
         reqs: &[AgentTokenConsumeRequest],
     ) -> Result<AgentTokenConsumeResult, StoreError> {
-        self.ensure_remote()?;
         let first = reqs.first().ok_or(StoreError::Invalid)?;
         for req in reqs.iter().skip(1) {
             if req.scope_id != first.scope_id
@@ -1363,7 +1356,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         presented_token_hash: &vaelguard_core::KeyBytes,
         now: Timestamp,
     ) -> Result<VaultAgentToken, StoreError> {
-        self.ensure_remote()?;
         if validate_token_prefix(token_prefix).is_err() {
             return Err(StoreError::Denied);
         }

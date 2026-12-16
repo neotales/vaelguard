@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_client::local::parse_and_hash_agent_token;
+use vaelguard_client::parse_and_hash_agent_token;
 use vaelguard_client::providers::{
     decode_hex_bytes, is_safe_dbus_unix_address, parse_hex_20_response,
 };

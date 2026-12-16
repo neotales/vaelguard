@@ -661,6 +661,14 @@ impl LocalVaultClient {
         {
             return Err(invalid("invalid fingerprint"));
         }
+        if self.fips_mode
+            && (dto.key_usage == KeyUsage::Age
+                || dto.key_kind.is_some_and(|k| !k.is_fips_allowed()))
+        {
+            return Err(ClientError::FipsDisallowed(
+                "non-FIPS key kind/usage is disallowed in FIPS mode",
+            ));
+        }
         if let Some(kind) = dto.key_kind
             && kind
                 .validate_for_usage(dto.key_usage, self.fips_mode)
@@ -765,6 +773,14 @@ impl LocalVaultClient {
         let _ = self.require_mk()?;
         if dto.private_cipher.is_some() || dto.seal_id.is_some() || dto.key_id_dek.is_some() {
             return Err(invalid("pre-sealed key cells are not accepted locally"));
+        }
+        if self.fips_mode
+            && (dto.key_usage == Some(KeyUsage::Age)
+                || dto.key_kind.is_some_and(|k| !k.is_fips_allowed()))
+        {
+            return Err(ClientError::FipsDisallowed(
+                "non-FIPS key kind/usage is disallowed in FIPS mode",
+            ));
         }
         let mut key = self.get_key(key_id).await?;
         let expected = dto.expected_row_version;
