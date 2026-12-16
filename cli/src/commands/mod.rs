@@ -41,7 +41,9 @@ use vaelguard_core::api::{SecretSummaryDto, VaultDto};
 use vaelguard_core::{Id, SecretKey, SecretText, VaultSecret, format_rfc3339_micros};
 use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
 
-use crate::factors::{UnlockPasswordOverride, collect_unlock_factors, resolve_api_key};
+use crate::factors::{
+    UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags, resolve_api_key,
+};
 
 /// How [`open_local`] selects the unlock slot ID.
 #[derive(Debug, Clone, Copy)]
@@ -276,6 +278,82 @@ pub async fn open_local(
     .await?)
 }
 
+/// Attempt to connect to a running daemon that already has `db_path` unlocked.
+///
+/// Used only when the caller supplied no unlock factors: an explicit
+/// `--password-env`/`--keyfile`/etc. always wins and unlocks locally.
+pub async fn try_connect_unlocked_daemon(
+    root: &ArgMatches,
+    db_path: &Path,
+) -> Option<(DaemonClient, PathBuf)> {
+    if has_any_unlock_factor_flags(root) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(db_path).ok()?;
+    let runtime_dir = resolve_runtime_dir(root).ok()?;
+    let mut client = DaemonClient::connect_human(&runtime_dir).await.ok()?;
+    let DaemonResponse::Ping(status) = client.request(&DaemonRequest::Ping).await.ok()? else {
+        return None;
+    };
+    if !status.unlocked_dbs.iter().any(|p| p == &canon) {
+        return None;
+    }
+    if root.get_flag("fips")
+        && !status.fips_only
+        && !status.dbs.iter().any(|d| d.path == canon && d.fips_mode)
+    {
+        return None;
+    }
+    Some((client, canon))
+}
+
+/// Resolve the (singleton) vault slug for a daemon-unlocked `.vgdb`.
+pub async fn resolve_daemon_vault_slug(
+    root: &ArgMatches,
+    client: &mut DaemonClient,
+    db_path: &Path,
+) -> Result<String, CliError> {
+    if let Some(raw) = root.get_one::<String>("vault") {
+        if let Ok(id) = Id::parse_str(raw) {
+            let DaemonResponse::Vaults(vaults) = client
+                .request(&DaemonRequest::ListVaults {
+                    db_path: db_path.to_path_buf(),
+                })
+                .await?
+            else {
+                return Err(CliError::Io(
+                    "unexpected daemon ListVaults response".to_owned(),
+                ));
+            };
+            return vaults
+                .into_iter()
+                .find(|v| v.id == id)
+                .map(|v| v.slug)
+                .ok_or(CliError::Client(ClientError::NotFound));
+        }
+        return Ok(raw.clone());
+    }
+    if let Ok((_, _, Some(cfg_vault))) = resolve_local_db_context(root) {
+        return Ok(cfg_vault);
+    }
+    let DaemonResponse::Vaults(vaults) = client
+        .request(&DaemonRequest::ListVaults {
+            db_path: db_path.to_path_buf(),
+        })
+        .await?
+    else {
+        return Err(CliError::Io(
+            "unexpected daemon ListVaults response".to_owned(),
+        ));
+    };
+    if vaults.len() == 1 {
+        return Ok(vaults.into_iter().next().expect("single vault").slug);
+    }
+    Err(CliError::InvalidArgs(
+        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
+    ))
+}
+
 pub fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
     let Some(vals) = root.get_many::<String>("slot-id") else {
         return Ok(None);
@@ -400,10 +478,24 @@ pub async fn resolve_local_secret(
     local: &LocalVaultClient,
     name_or_id: &str,
 ) -> Result<VaultSecret, CliError> {
+    resolve_local_secret_with_deleted(local, name_or_id, false).await
+}
+
+/// Resolve a local secret by UUID, full secret key (`a/b/leaf`), or unique leaf
+/// segment, optionally including trashed entries (for `rm --purge`).
+///
+/// # Errors
+/// Returns not-found / ambiguity errors without echoing secret material.
+pub async fn resolve_local_secret_with_deleted(
+    local: &LocalVaultClient,
+    name_or_id: &str,
+    include_deleted: bool,
+) -> Result<VaultSecret, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
         return Ok(local.get_secret(id).await?);
     }
-    if let Ok(key) = SecretKey::parse(name_or_id)
+    if !include_deleted
+        && let Ok(key) = SecretKey::parse(name_or_id)
         && let Ok(secret) = local.get_secret_by_key(&key).await
     {
         return Ok(secret);
@@ -413,7 +505,22 @@ pub async fn resolve_local_secret(
         .iter()
         .map(|g| (g.id, g.full_prefix.as_str().to_owned()))
         .collect();
-    let secrets = local.list_secrets(false).await?;
+    let secrets = local.list_secrets(include_deleted).await?;
+    // Full-key match first (covers trashed entries skipped above), then leaf.
+    let groups_for_key = local.list_groups().await?;
+    let by_full_key: Vec<&VaultSecret> = secrets
+        .iter()
+        .filter(|s| {
+            let prefix = s
+                .group_id
+                .and_then(|gid| groups_for_key.iter().find(|g| g.id == gid))
+                .map(|g| &g.full_prefix);
+            s.key(prefix).is_ok_and(|k| k.as_str() == name_or_id)
+        })
+        .collect();
+    if by_full_key.len() == 1 {
+        return Ok(by_full_key.into_iter().next().expect("single").clone());
+    }
     let leaf_matches: Vec<&VaultSecret> = secrets
         .iter()
         .filter(|s| s.leaf_key.as_str() == name_or_id)

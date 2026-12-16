@@ -10,8 +10,6 @@
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
 use tokio::net::TcpListener;
 use vaelguard_server::{KEY_LEN, Settings, app_with};
@@ -78,11 +76,10 @@ fn assert_ok(out: &Output, ctx: &str) {
 }
 
 fn minimal_x509_pem() -> String {
-    let der = [
-        0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01, 0x00,
-    ];
-    let b64 = B64.encode(der);
-    format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+    // A real self-signed X.509 PEM (the Mark 2 loaders reject placeholder DER).
+    let cert = rcgen::generate_simple_self_signed(vec!["edge.example".to_owned()])
+        .expect("generate self-signed cert");
+    cert.cert.pem()
 }
 
 fn spawn_locked_server(
@@ -199,7 +196,28 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         "missing --local-db must not silently create an empty file"
     );
 
-    // 2. Multi-vault: create personal + work vaults
+    // 2. Single-vault Mark 2 local DB: exactly one vault ("default") created
+    // by init; creating additional local vaults is refused.
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "vault",
+            "list",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "vault list singleton");
+    let vaults_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(vaults_json.as_array().unwrap().len(), 1);
+    assert_eq!(vaults_json[0]["slug"], "default");
+
     let out = run_cli(
         &[
             "--local-db",
@@ -217,28 +235,10 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         &auth_envs,
         None,
     );
-    assert_ok(&out, "vault create personal");
-
-    let out = run_cli(
-        &[
-            "--local-db",
-            db_str,
-            "--password-env",
-            "VAELGUARD_TEST_PASS",
-            "--keyfile",
-            kf_str,
-            "vault",
-            "create",
-            "work",
-            "--name",
-            "Work",
-            "--kind",
-            "shared",
-        ],
-        &auth_envs,
-        None,
+    assert!(
+        !out.status.success(),
+        "local .vgdb must refuse creating a second vault"
     );
-    assert_ok(&out, "vault create work");
 
     // 3. Secret set (KV + opaque v1/v2), get, versions, reveal
     let out = run_cli(
@@ -249,17 +249,13 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "personal",
             "secret",
             "set",
             "db/prod",
-            "--title",
-            "Prod DB",
-            "--kv",
-            "username=DB_USER",
-            "--kv",
-            "password=DB_PASS",
+            "--username",
+            "pg_app",
+            "--value-env",
+            "DB_PASS",
         ],
         &[
             ("VAELGUARD_TEST_PASS", pw),
@@ -278,8 +274,6 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "personal",
             "secret",
             "get",
             "db/prod",
@@ -290,7 +284,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_ok(&out, "secret get");
     let sec_get: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sec_get["secret"]["path"], "db/prod");
+    assert_eq!(sec_get["key"], "db/prod");
 
     let out = run_cli(
         &[
@@ -300,18 +294,14 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "personal",
             "secret",
             "reveal",
             "db/prod",
-            "--field",
-            "password",
         ],
         &auth_envs,
         None,
     );
-    assert_ok(&out, "secret reveal --field");
+    assert_ok(&out, "secret reveal");
     assert_eq!(out.stdout, b"s3cr3t-pg-pass");
 
     // 4. Cert import / get
@@ -325,11 +315,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "cert",
             "import",
-            "tls/edge",
+            "edge",
             "--file",
             cert_file.to_str().unwrap(),
             "--encoding",
@@ -359,11 +347,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "cert",
             "get",
-            "tls/edge",
+            "edge",
             "--json",
         ],
         &auth_envs,
@@ -371,11 +357,24 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_ok(&out, "cert get");
     let cert_get: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(cert_get["cert_meta"]["subject"], "CN=edge.example");
+    assert_eq!(cert_get["subject"], "CN=edge.example");
 
     // 5. Key import / get / link-key / revoke
     let ssh_seed_file = dir.path().join("deploy.key");
-    std::fs::write(&ssh_seed_file, [0x22u8; 32]).unwrap();
+    let ssh_body = vaelguard_seal::generate_key(
+        vaelguard_core::KeyKind::Ed25519,
+        vaelguard_core::KeyUsage::Ssh,
+        "deploy@test",
+        false,
+    )
+    .expect("generate ssh key");
+    let vaelguard_core::KeyBodyFormat::Unified(ssh_material) = ssh_body.format else {
+        panic!("expected unified ssh key material");
+    };
+    let ssh_pem =
+        vaelguard_seal::encrypt_openssh_private_key_with_rounds(&ssh_material, None, 4, false)
+            .expect("openssh pem");
+    std::fs::write(&ssh_seed_file, ssh_pem.as_bytes()).unwrap();
     let out = run_cli(
         &[
             "--local-db",
@@ -384,11 +383,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "key",
             "import",
-            "ssh/deploy",
+            "deploy",
             "--file",
             ssh_seed_file.to_str().unwrap(),
             "--usage",
@@ -410,11 +407,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "key",
             "get",
-            "ssh/deploy",
+            "deploy",
             "--json",
         ],
         &auth_envs,
@@ -422,7 +417,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_ok(&out, "key get");
     let key_get: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(key_get["key_meta"]["algorithm"], "ssh-ed25519");
+    assert_eq!(key_get["algorithm"], "ed25519");
 
     let out = run_cli(
         &[
@@ -432,12 +427,10 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "cert",
             "link-key",
-            "tls/edge",
-            "ssh/deploy",
+            "edge",
+            "deploy",
         ],
         &auth_envs,
         None,
@@ -452,11 +445,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "key",
             "revoke",
-            "ssh/deploy",
+            "deploy",
         ],
         &auth_envs,
         None,
@@ -471,11 +462,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "key",
             "reveal",
-            "ssh/deploy",
+            "deploy",
         ],
         &auth_envs,
         None,
@@ -494,8 +483,6 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "personal",
             "login",
             "set",
             "github/work",
@@ -525,8 +512,6 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "personal",
             "login",
             "reveal",
             "github/work",
@@ -537,8 +522,26 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_ok(&out, "login reveal");
     let login_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(login_json["username"], "octocat");
-    assert_eq!(login_json["password"], "gh-pw-99");
+    assert_eq!(login_json["utf8"], "gh-pw-99");
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "login",
+            "reveal",
+            "github/work",
+            "--field",
+            "username",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "login reveal --field username");
+    assert_eq!(out.stdout, b"octocat");
 
     // 7. Note set / reveal
     let out = run_cli(
@@ -549,14 +552,12 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "note",
             "set",
             "runbook/failover",
             "--body-stdin",
             "--tag",
-            "ops",
+            "ops=runbook",
         ],
         &auth_envs,
         Some(b"Promote replica first."),
@@ -571,8 +572,6 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
-            "--vault",
-            "work",
             "note",
             "reveal",
             "runbook/failover",
@@ -593,7 +592,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--keyfile",
             kf_str,
             "resolve",
-            "vg://personal/secrets/db/prod#password",
+            "vg://default/db/prod#password",
         ],
         &auth_envs,
         None,
@@ -662,7 +661,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--recovery-key-env",
             "RECOVERY_HEX",
             "resolve",
-            "vg://work/notes/runbook/failover",
+            "vg://default/runbook/failover",
         ],
         &[("RECOVERY_HEX", recovery_hex)],
         None,
@@ -756,9 +755,9 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 kf_str,
                 "run",
                 "--env",
-                "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+                "INJECTED_SECRET=vg://default/db/prod#password",
                 "--env",
-                "INJECTED_USER=vg://personal/logins/github/work#username",
+                "INJECTED_USER=vg://default/github/work#username",
                 "--",
                 probe,
                 "lifecycle",
@@ -792,7 +791,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 kf_str,
                 "run",
                 "--env",
-                "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+                "INJECTED_SECRET=vg://default/db/prod#password",
                 "--",
                 probe,
                 "exit",
@@ -805,15 +804,15 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
 
     // Reject --env destinations that start with VAELGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
     for bad_dest in [
-        "VAELGUARD_API_KEY=vg://personal/secrets/db/prod#password",
-        "vaelguard_secret=vg://personal/secrets/db/prod#password",
-        "VG_SECRET=vg://personal/secrets/db/prod#password",
-        "vg_secret=vg://personal/secrets/db/prod#password",
-        "VGC_TOKEN=vg://personal/secrets/db/prod#password",
-        "vgc_token=vg://personal/secrets/db/prod#password",
-        "CUSTOM_UNLOCK_PASS=vg://personal/secrets/db/prod#password",
-        "CUSTOM_REKEY_PASS=vg://personal/secrets/db/prod#password",
-        "CUSTOM_AGENT_TOK=vg://personal/secrets/db/prod#password",
+        "VAELGUARD_API_KEY=vg://default/db/prod#password",
+        "vaelguard_secret=vg://default/db/prod#password",
+        "VG_SECRET=vg://default/db/prod#password",
+        "vg_secret=vg://default/db/prod#password",
+        "VGC_TOKEN=vg://default/db/prod#password",
+        "vgc_token=vg://default/db/prod#password",
+        "CUSTOM_UNLOCK_PASS=vg://default/db/prod#password",
+        "CUSTOM_REKEY_PASS=vg://default/db/prod#password",
+        "CUSTOM_AGENT_TOK=vg://default/db/prod#password",
     ] {
         let rejected = run_cli(
             &[
@@ -1040,7 +1039,9 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     assert_ok(&out, "remote cert import");
 
     let tls_key_file = dir.path().join("srv-tls.key");
-    std::fs::write(&tls_key_file, b"tls-private-key-material").unwrap();
+    let tls_cert = rcgen::generate_simple_self_signed(vec!["srv.example".to_owned()])
+        .expect("generate tls signing key");
+    std::fs::write(&tls_key_file, tls_cert.signing_key.serialize_pem()).unwrap();
     let out = run_cli(
         &[
             "--vault",
@@ -1090,33 +1091,14 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     );
     assert_ok(&out, "sync local init");
 
+    // Mark 2 local `.vgdb` holds exactly one vault ("default"); sync maps it
+    // to the remote "team-shared" vault.
     let out = run_cli(
         &[
             "--local-db",
             local_str,
             "--password-env",
             "LOCAL_PW",
-            "vault",
-            "create",
-            "team-shared",
-            "--name",
-            "Team Shared",
-            "--kind",
-            "shared",
-        ],
-        &[("LOCAL_PW", local_pw)],
-        None,
-    );
-    assert_ok(&out, "sync local vault create");
-
-    let out = run_cli(
-        &[
-            "--local-db",
-            local_str,
-            "--password-env",
-            "LOCAL_PW",
-            "--vault",
-            "team-shared",
             "secret",
             "set",
             "laptop/key",
@@ -1136,7 +1118,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "--password-env",
             "LOCAL_PW",
             "--local-vault",
-            "team-shared",
+            "default",
             "--server",
             &base_url,
             "--remote-vault",
@@ -1151,16 +1133,12 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     );
     assert_ok(&out, "cli sync");
     let sync_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sync_json["pulled"], 3); // cloud/token, tls/srv, tls/srv-key
+    assert_eq!(sync_json["pulled"], 4); // cloud group + cloud/token + tls/srv cert + tls/srv-key key
     assert_eq!(sync_json["pushed"], 1); // laptop/key
     assert_eq!(sync_json["conflicts"].as_array().unwrap().len(), 0);
 
     // Confirm remote has laptop/key and local has cloud/token!
-    let out = run_cli(
-        &["resolve", "vg://team-shared/secrets/laptop/key"],
-        &srv_envs,
-        None,
-    );
+    let out = run_cli(&["resolve", "vg://team-shared/laptop/key"], &srv_envs, None);
     assert_ok(&out, "resolve pushed secret on remote");
     assert_eq!(out.stdout, b"local-secret-v1");
 
@@ -1171,7 +1149,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "--password-env",
             "LOCAL_PW",
             "resolve",
-            "vg://team-shared/secrets/cloud/token",
+            "vg://default/cloud/token",
         ],
         &[("LOCAL_PW", local_pw)],
         None,
@@ -1197,9 +1175,12 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     );
     assert_ok(&out, "remote secret version-restore");
     let restored_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(restored_json["current_version_num"], 3);
+    assert!(
+        restored_json["row_version"].as_u64().unwrap() > 2,
+        "restore must create a new version"
+    );
     let out = run_cli(
-        &["resolve", "vg://team-shared/secrets/cloud/token"],
+        &["resolve", "vg://team-shared/cloud/token"],
         &srv_envs,
         None,
     );
@@ -1303,7 +1284,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
                 "PW",
                 "exec",
                 "-B",
-                "APP_TOK=vg://default/secrets/app/token",
+                "APP_TOK=vg://default/app/token",
                 "--",
                 probe,
                 "dangerous",
@@ -1331,10 +1312,10 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
 
     // 2. Direct `vg exec` rejects blocked destination env vars.
     for bad_dest in [
-        "LD_PRELOAD=vg://default/secrets/app/token",
-        "RUSTC_WORKSPACE_WRAPPER=vg://default/secrets/app/token",
-        "PYTHONSTARTUP=vg://default/secrets/app/token",
-        "PATH=vg://default/secrets/app/token",
+        "LD_PRELOAD=vg://default/app/token",
+        "RUSTC_WORKSPACE_WRAPPER=vg://default/app/token",
+        "PYTHONSTARTUP=vg://default/app/token",
+        "PATH=vg://default/app/token",
     ] {
         let rej = run_cli(
             &[

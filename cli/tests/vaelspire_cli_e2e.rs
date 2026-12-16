@@ -111,7 +111,8 @@ fn forbidden(output: &Output) {
 }
 fn rule(entries: Value, capabilities: Value) -> Value {
     let mut rule = json!({"effect":"allow","targets":["*"],
-        "path_patterns":[],"kinds":["*"]});
+        "entry_ids":[],"path_patterns":[],"kinds":["*"],
+        "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]});
     rule["entry_ids"] = entries;
     rule["capabilities"] = capabilities;
     rule
@@ -270,6 +271,7 @@ async fn live_vaelspire_group_policy_cli() {
     let url = format!("http://{address}");
     let router = app_with(
         Settings::new(dir.path().join("vault.sqlite"))
+            .with_instance_flavor(vaelguard_core::InstanceFlavor::Business)
             .with_key([61; 32])
             .with_admin("admin@live.test", PASSWORD)
             .with_initial_vault_kek(KeyBytes::new([62; 32]))
@@ -302,18 +304,26 @@ async fn live_vaelspire_group_policy_cli() {
     let vid = vault["id"].as_str().unwrap();
     let mut items = Vec::new();
     for path in ["allowed", "denied"] {
-        items.push(admin.post(&format!("/api/v1/vaults/{vid}/secrets"), json!({
-            "secret_kind":"secret","path":path,"title":format!("CLI {path}"),
-                "payload":{"kind":"secret","mode":"opaque","value":STANDARD.encode(format!("live-cli-{path}-value"))}
-        }), 201).await);
+        items.push(
+            admin
+                .post(
+                    &format!("/api/v1/vaults/{vid}/secrets"),
+                    json!({
+                        "key":path,"create_missing_groups":true,"secret_type":"login",
+                            "value":STANDARD.encode(format!("live-cli-{path}-value"))
+                    }),
+                    201,
+                )
+                .await,
+        );
     }
     admin.post("/api/v1/policies", json!({"name":"administrators","bind_caller":true,
-        "document":{"version":1,"rules":[rule(json!([]),json!(["admin","read","reveal","write","delete"]))]}}), 201).await;
+        "document":{"version":1,"rules":[rule(json!([]),json!(["admin","read_metadata","reveal_field","write","delete"]))]}}), 201).await;
     let policy = admin
         .post(
             "/api/v1/policies",
             json!({"name":"external-readers",
-        "document":{"version":1,"rules":[rule(json!([items[0]["id"]]),json!(["read","reveal"]))]}}),
+"document":{"version":1,"rules":[rule(json!([items[0]["secret"]["id"].clone()]),json!(["read_metadata","reveal_field"]))]}}),
             201,
         )
         .await;
@@ -357,14 +367,14 @@ async fn live_vaelspire_group_policy_cli() {
     let search = success(&cli(&["search", "--json"]));
     let hits = search["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0]["id"], items[0]["id"]);
+    assert_eq!(hits[0]["key"], "allowed");
     for command in ["show", "get"] {
         let output = cli(&[
             "--vault", vid, command, "allowed", "--kind", "secret", "--json",
         ]);
         let allowed = success(&output);
         if command == "show" {
-            assert_eq!(allowed["id"], items[0]["id"]);
+            assert_eq!(allowed["id"], items[0]["secret"]["id"]);
         } else {
             assert!(
                 allowed["utf8"].as_str() == Some("live-cli-allowed-value"),

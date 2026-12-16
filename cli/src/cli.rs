@@ -2432,7 +2432,8 @@ fn login_cmd() -> Command {
                 Command::new("reveal")
                     .about("Reveal login payload")
                     .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
-                    .arg(Arg::new("version").long("version").value_name("VERSION")),
+                    .arg(Arg::new("version").long("version").value_name("VERSION"))
+                    .arg(Arg::new("field").long("field").value_name("FIELD")),
             ),
     )
 }
@@ -2474,7 +2475,8 @@ fn note_cmd() -> Command {
             Command::new("reveal")
                 .about("Reveal note payload")
                 .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
-                .arg(Arg::new("version").long("version").value_name("VERSION")),
+                .arg(Arg::new("version").long("version").value_name("VERSION"))
+                .arg(Arg::new("field").long("field").value_name("FIELD")),
         )
 }
 

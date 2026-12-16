@@ -20,6 +20,7 @@ use vaelguard_core::{
     FieldTypeHint, Id, PatchField, PathSegment, SecretAddressWrite, SecretBytes, SecretKey,
     SecretText, VaultSecret, format_rfc3339_micros,
 };
+use vaelguard_daemon::{DaemonRequest, DaemonResponse};
 use vaelguard_seal::{
     BreachHashSplit, BreachResult, MAX_HIBP_RANGE_BODY_BYTES, PassphraseGenConfig,
     PasswordGenConfig, generate_passphrase, generate_password, parse_hibp_range_response,
@@ -29,8 +30,9 @@ use zeroize::Zeroizing;
 
 use crate::commands::{
     TargetClient, TargetMode, copy_to_clipboard, ensure_local_only, open_local, open_target,
-    resolve_local_group_id, resolve_local_secret, resolve_remote_group_id, resolve_remote_secret,
-    resolve_remote_vault, resolve_target_mode,
+    resolve_daemon_vault_slug, resolve_local_db_context, resolve_local_group_id,
+    resolve_local_secret, resolve_remote_group_id, resolve_remote_secret, resolve_remote_vault,
+    resolve_target_mode, try_connect_unlocked_daemon,
 };
 use crate::factors::{
     MAX_SECRET_STDIN_BYTES, UnlockPasswordOverride, prompt_secret_bytes, read_env_secret_bytes,
@@ -240,6 +242,56 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
             json,
         )
         .await;
+    }
+
+    // Passwordless daemon fast path: when the daemon already holds this
+    // `.vgdb` unlocked and no unlock factors were supplied, list through it
+    // instead of requiring a fresh direct unlock.
+    let is_cert_or_key = matches!(
+        kind_arg.map(str::to_ascii_lowercase).as_deref(),
+        Some("cert" | "certs" | "certificate" | "certificates" | "key" | "keys")
+    );
+    if !is_cert_or_key
+        && let Ok((db_path, _, _)) = resolve_local_db_context(root)
+        && let Some((mut client, canon)) = try_connect_unlocked_daemon(root, &db_path).await
+    {
+        let vault_slug = resolve_daemon_vault_slug(root, &mut client, &canon).await?;
+        let DaemonResponse::SecretsList(mut items) = client
+            .request(&DaemonRequest::ListSecrets {
+                db_path: canon,
+                vault_slug,
+                secret_type: None,
+                include_deleted,
+                query: None,
+            })
+            .await?
+        else {
+            return Err(CliError::Io(
+                "unexpected daemon ListSecrets response".to_owned(),
+            ));
+        };
+        if let Some(t) = tag_arg {
+            items.retain(|s| s.tags.iter().any(|tag| tag.as_pair() == t || tag.key == t));
+        }
+        if let Some(g) = group_arg {
+            // Direct children only: the remainder after `<group>/` has no `/`.
+            let prefix = format!("{}/", g.trim_matches('/'));
+            items.retain(|s| {
+                s.key
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.contains('/'))
+            });
+        }
+        if let Some(k) = kind_arg
+            && !matches!(k.to_ascii_lowercase().as_str(), "secret" | "secrets")
+        {
+            let want = normalize_kind_filter(k);
+            items.retain(|s| s.secret_type == want);
+        }
+        if let Some(q) = query {
+            items.retain(|s| s.leaf_key.contains(q));
+        }
+        return emit_secret_table(json, &items);
     }
 
     let local = open_local(
@@ -734,6 +786,53 @@ pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         return emit_revealed_view(root, &view, field, clip, ttl, json).await;
     }
 
+    // Passwordless daemon fast path (see `handle_ls`).
+    if let Ok((db_path, _, _)) = resolve_local_db_context(root)
+        && let Some((mut client, canon)) = try_connect_unlocked_daemon(root, &db_path).await
+    {
+        let vault_slug = resolve_daemon_vault_slug(root, &mut client, &canon).await?;
+        let DaemonResponse::SecretsList(summaries) = client
+            .request(&DaemonRequest::ListSecrets {
+                db_path: canon.clone(),
+                vault_slug: vault_slug.clone(),
+                secret_type: None,
+                include_deleted: false,
+                query: None,
+            })
+            .await?
+        else {
+            return Err(CliError::Io(
+                "unexpected daemon ListSecrets response".to_owned(),
+            ));
+        };
+        let summary = resolve_daemon_secret_summary(&summaries, secret_ref)?;
+        let DaemonResponse::RevealedSecret(revealed) = client
+            .request(&DaemonRequest::RevealSecret {
+                db_path: canon,
+                vault_slug,
+                secret_id: summary.id,
+                version_num: version,
+            })
+            .await?
+        else {
+            return Err(CliError::Io(
+                "unexpected daemon RevealSecret response".to_owned(),
+            ));
+        };
+        let view = RevealedView {
+            value: revealed.value,
+            notes: revealed.notes,
+            username: summary.username.clone(),
+            url: summary.url.clone(),
+            fields: revealed
+                .fields
+                .into_iter()
+                .map(|f| (f.field_key, f.value))
+                .collect(),
+        };
+        return emit_revealed_view(root, &view, field, clip, ttl, json).await;
+    }
+
     let local = open_local(
         root,
         None,
@@ -744,6 +843,32 @@ pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let row = resolve_local_secret(&local, secret_ref).await?;
     let view = reveal_local_view(&local, &row, version).await?;
     emit_revealed_view(root, &view, field, clip, ttl, json).await
+}
+
+/// Resolve a daemon secret summary by UUID, full key, or unique leaf segment.
+fn resolve_daemon_secret_summary<'a>(
+    summaries: &'a [SecretSummaryDto],
+    secret_ref: &str,
+) -> Result<&'a SecretSummaryDto, CliError> {
+    if let Ok(id) = Id::parse_str(secret_ref)
+        && let Some(found) = summaries.iter().find(|s| s.id == id)
+    {
+        return Ok(found);
+    }
+    if let Some(found) = summaries.iter().find(|s| s.key == secret_ref) {
+        return Ok(found);
+    }
+    let leaf_matches: Vec<&SecretSummaryDto> = summaries
+        .iter()
+        .filter(|s| s.leaf_key == secret_ref)
+        .collect();
+    match leaf_matches.len() {
+        1 => Ok(leaf_matches.into_iter().next().expect("single match")),
+        0 => Err(CliError::Client(ClientError::NotFound)),
+        _ => Err(CliError::InvalidArgs(format!(
+            "multiple entries share leaf '{secret_ref}'; pass the full key or secret UUID"
+        ))),
+    }
 }
 
 fn parse_version_num_opt(version_str: Option<&str>) -> Result<Option<u64>, CliError> {
@@ -866,14 +991,16 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         .map(|name| read_env_secret_text(name))
         .transpose()?;
 
+    // `-F/--field` custom fields may accompany any primary-value source; a
+    // field-only invocation leaves the primary empty (templates that require
+    // a primary value then fail closed in the client with a clear error).
     let value_modes = usize::from(use_stdin)
         + usize::from(file_path.is_some())
         + usize::from(env_var.is_some())
-        + usize::from(use_gen)
-        + usize::from(!field_args.is_empty());
+        + usize::from(use_gen);
     if value_modes > 1 {
         return Err(CliError::InvalidArgs(
-            "specify at most one of --stdin, --file, --env, --gen, or -F/--field".to_owned(),
+            "specify at most one of --stdin, --file, --env, or --gen".to_owned(),
         ));
     }
 
@@ -1005,10 +1132,13 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     };
     let _ = SecretKey::parse(&key_str)?;
 
+    // Mark 2 notes are login-typed entries whose body is the primary value
+    // (the login template requires a non-empty primary); --note on secrets
+    // still populates the separate notes field.
     let notes_wire: Option<WireSecretText> = if is_note {
-        let text = SecretText::from_utf8(value_bytes.expose())
+        let _text = SecretText::from_utf8(value_bytes.expose())
             .map_err(|_| CliError::InvalidArgs("note body must be valid UTF-8".to_owned()))?;
-        Some(WireSecretText::new(text))
+        None
     } else {
         note_text
             .as_ref()
@@ -1057,11 +1187,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             sort_order: None,
             disabled: None,
             expires_at: PatchField::Unchanged,
-            value: if is_note {
-                None
-            } else {
-                Some(WireSecretBytes::new(value_bytes))
-            },
+            value: Some(WireSecretBytes::new(value_bytes)),
             notes: match &notes_wire {
                 Some(n) => PatchField::Set(n.duplicate()),
                 None => PatchField::Unchanged,
@@ -1089,7 +1215,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             group_id: None,
             leaf_key: None,
             key: Some(key_str.clone()),
-            create_missing_groups: group_id.is_some(),
+            create_missing_groups: true,
             secret_type: secret_type.clone(),
             template_revision: 1,
             url,
@@ -1098,11 +1224,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             sort_order: 0,
             disabled: false,
             expires_at: None,
-            value: if is_note {
-                None
-            } else {
-                Some(WireSecretBytes::new(value_bytes))
-            },
+            value: Some(WireSecretBytes::new(value_bytes)),
             notes: notes_wire,
             fields,
             tags: Vec::new(),
@@ -1227,7 +1349,11 @@ pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
         &UnlockPasswordOverride::UseGlobalFlags,
     )
     .await?;
-    let row = resolve_local_secret(&local, secret_ref).await?;
+    let row = if purge {
+        crate::commands::resolve_local_secret_with_deleted(&local, secret_ref, true).await?
+    } else {
+        resolve_local_secret(&local, secret_ref).await?
+    };
     let ver = expected.unwrap_or(row.row_version);
     if purge {
         local.purge_secret(row.id, ver).await?;

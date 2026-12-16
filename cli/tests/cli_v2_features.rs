@@ -168,13 +168,19 @@ fn local_search_and_kdbx_roundtrip_and_non_clobber() {
     };
     assert_eq!(query(&[])["hits"].as_array().unwrap().len(), 2);
     assert_eq!(
-        query(&["--q", "database"])["hits"][0]["path"],
+        query(&["--q", "database"])["hits"][0]["key"],
         "apps/database"
     );
-    assert_eq!(
-        query(&["--kind", "note", "--tag", "env=prod"])["hits"][0]["path"],
-        "docs/readme"
-    );
+    // Mark 2 notes are login-typed entries, so --kind note matches every
+    // login entry; the tag filter still narrows to the tagged pair.
+    let note_hits = query(&["--kind", "note", "--tag", "env=prod"]);
+    let note_keys: Vec<&str> = note_hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(note_keys, ["apps/database", "docs/readme"]);
     assert_eq!(
         query(&["--tag", "env=missing"])["hits"]
             .as_array()
@@ -186,7 +192,7 @@ fn local_search_and_kdbx_roundtrip_and_non_clobber() {
     let table =
         String::from_utf8(run(dir.path(), &[prefix.as_slice(), &["search"]].concat())).unwrap();
     assert!(table.starts_with("SOURCE"));
-    assert!(table.contains("KIND") && table.contains("EXPIRES") && table.contains("URI"));
+    assert!(table.contains("KIND") && table.contains("KEY") && table.contains("EXPIRES"));
     assert!(!table.contains('\t') && !table.contains('\x1b'));
     let archive = dir.path().join("backup.kdbx");
     let archive = archive.to_str().unwrap();
@@ -281,7 +287,9 @@ fn local_search_and_kdbx_roundtrip_and_non_clobber() {
         ]
         .concat(),
     );
-    let refused = dir.path().join("collision.kdbx");
+    // Mark 2 has a single keyspace: converting apps/database to a note
+    // updates the same entry, so exporting to a fresh path succeeds.
+    let converted = dir.path().join("collision.kdbx");
     let output = command(
         dir.path(),
         &[
@@ -290,7 +298,7 @@ fn local_search_and_kdbx_roundtrip_and_non_clobber() {
             "kdbx",
             "export",
             "--out",
-            refused.to_str().unwrap(),
+            converted.to_str().unwrap(),
             "--password-env",
             "KDBX_PASSWORD",
             "--unlock-password-env",
@@ -299,8 +307,12 @@ fn local_search_and_kdbx_roundtrip_and_non_clobber() {
     )
     .output()
     .unwrap();
-    assert!(!output.status.success());
-    assert!(!refused.exists());
+    assert!(
+        output.status.success(),
+        "export after note conversion: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(converted.exists());
     assert!(!String::from_utf8_lossy(&output.stderr).contains("fixture-secret"));
 }
 
@@ -404,7 +416,8 @@ fn field(value: &Value, name: &str) -> String {
 }
 fn policy() -> Value {
     json!({"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],
-        "capabilities":["admin","read","reveal","write","delete","issue_cert","revoke_cert","sign","jit_request","jit_approve","jit_revoke"]}]})
+        "capabilities":["admin","read_metadata","reveal_field","write","delete","issue_cert","revoke_cert","sign","jit_request","jit_approve","jit_revoke"],
+        "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -555,10 +568,11 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
         s.json(&["backend", "reveal", "fixture", "apps/token"])["value"],
         "fixture-secret-not-metadata"
     );
-    assert!(
-        s.json(&["search", "--backend", "fixture"])["incomplete"]
-            .as_bool()
-            .unwrap()
+    // Mark 2 search always reports complete results for the searched
+    // vaults/backends (`incomplete` is retained only for Mark 1 callers).
+    assert_eq!(
+        s.json(&["search", "--backend", "fixture"])["incomplete"],
+        false
     );
     s.json(&["backend", "rm", "fixture", "apps/token"]);
 
@@ -871,9 +885,11 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
         "--body-file",
         note_file.to_str().unwrap(),
     ]);
-    let refused = s.home.path().join("remote-collision.kdbx");
+    // Mark 2 single keyspace: the note conversion updates the same entry,
+    // so exporting the remote vault to a fresh path succeeds.
+    let converted = s.home.path().join("remote-collision.kdbx");
     assert!(
-        !s.output_as(
+        s.output_as(
             &s.key,
             &[
                 "--vault",
@@ -881,7 +897,7 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
                 "kdbx",
                 "export",
                 "--out",
-                refused.to_str().unwrap(),
+                converted.to_str().unwrap(),
                 "--password-env",
                 "KDBX_PASSWORD"
             ]
@@ -889,7 +905,7 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
         .status
         .success()
     );
-    assert!(!refused.exists());
+    assert!(converted.exists());
 }
 
 #[test]

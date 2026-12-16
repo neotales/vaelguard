@@ -295,7 +295,9 @@ async fn handle_group_rename(
                 expected_row_version: src.row_version,
                 parent_id: ParentIdPatch::Keep,
                 name: Some(new_name.to_owned()),
-                slug: None,
+                // Rename cascades: updating the slug rewrites descendant
+                // full_prefixes (and therefore descendant secret keys).
+                slug: Some(new_name.to_owned()),
                 icon_id: None,
                 sort_order: None,
             },
@@ -1110,7 +1112,7 @@ async fn handle_passkey_add(
         )));
     }
     let _ = key_kind;
-    let group_id =
+    let _group_id =
         resolve_local_group_id(local, args.get_one::<String>("group").map(String::as_str)).await?;
 
     let (private_key, public_key_hex) = generate_passkey_keypair(alg_label)?;
@@ -1139,7 +1141,7 @@ async fn handle_passkey_add(
         group_id: None,
         leaf_key: None,
         key: Some(key_str.clone()),
-        create_missing_groups: group_id.is_some(),
+        create_missing_groups: true,
         secret_type: "login".to_owned(),
         template_revision: 1,
         url: None,
@@ -1148,8 +1150,10 @@ async fn handle_passkey_add(
         sort_order: 0,
         disabled: false,
         expires_at: None,
+        // The passkey JSON is both the primary value (the login template
+        // requires a non-empty primary) and the sealed `passkey` field.
         value: Some(vaelguard_core::api::WireSecretBytes::new(
-            SecretBytes::from_slice(b""),
+            SecretBytes::from_slice(body_json.to_string().as_bytes()),
         )),
         notes: None,
         fields: vec![SecretFieldDto {

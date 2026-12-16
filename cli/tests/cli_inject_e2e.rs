@@ -47,14 +47,7 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
     let set = run_vg(
         &cfg_dir,
         &data_dir,
-        &[
-            "--password-env",
-            "PW",
-            "set",
-            "db",
-            "-F",
-            "password=SCRIPT_PASS",
-        ],
+        &["--password-env", "PW", "set", "db", "--env", "SCRIPT_PASS"],
         pw,
     );
     assert!(
@@ -66,7 +59,7 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
     let tpl_path = tmp.path().join("deploy.sh.tpl");
     std::fs::write(
         &tpl_path,
-        "#!/usr/bin/env bash\nset -euo pipefail\necho \"PASS={{ vg://default/secrets/db#password }} LITERAL=\\{{keep}}\"\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\necho \"PASS={{ vg://default/db#password }} LITERAL=\\{{keep}}\"\n",
     )
     .expect("write template");
     let out_path = tmp.path().join("deploy.sh");

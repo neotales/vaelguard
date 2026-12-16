@@ -1,6 +1,6 @@
 //! Local split-socket daemon (`daemon`), `unlock`/`lock` shortcuts, and agent `policy`/`token` commands.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::ArgMatches;
@@ -19,12 +19,13 @@ use vaelguard_core::{
 };
 use vaelguard_daemon::{
     AgentPolicyDto, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse, DaemonServer,
-    PingStatus, WireFactorInput,
+    PingStatus, PolicyUpsertInput, WireFactorInput,
 };
 
 use crate::commands::{
     SlotOverride, ensure_local_only, ensure_vgdb_satisfies_fips, load_config_best_effort,
-    open_local, resolve_alias_or_db_path, resolve_local_group_id, resolve_runtime_dir,
+    open_local, resolve_alias_or_db_path, resolve_local_db_context, resolve_local_group_id,
+    resolve_runtime_dir,
 };
 use crate::factors::{
     OwnedFactor, UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags,
@@ -630,6 +631,68 @@ pub async fn handle_lock(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
 }
 
+/// Connect to a running daemon that already has the active `.vgdb` unlocked.
+///
+/// Policy/token management must go through the daemon whenever it holds the
+/// unlocked session and the caller supplied no unlock factors: writing those
+/// rows through a second direct local unlock would be invisible to the
+/// daemon's in-memory session (`AgentExec` would then deny the token).
+/// Returns `(client, canonical db_path, vault_slug)` on success.
+async fn try_policy_daemon(root: &ArgMatches) -> Option<(DaemonClient, PathBuf, String)> {
+    if has_any_unlock_factor_flags(root) {
+        return None;
+    }
+    let (db_path, _, _) = resolve_local_db_context(root).ok()?;
+    let canon = std::fs::canonicalize(&db_path).ok()?;
+    let runtime_dir = resolve_runtime_dir(root).ok()?;
+    let mut client = DaemonClient::connect_human(&runtime_dir).await.ok()?;
+    let DaemonResponse::Ping(status) = client.request(&DaemonRequest::Ping).await.ok()? else {
+        return None;
+    };
+    if !status.unlocked_dbs.iter().any(|p| p == &canon) {
+        return None;
+    }
+    if root.get_flag("fips")
+        && !status.fips_only
+        && !status.dbs.iter().any(|d| d.path == canon && d.fips_mode)
+    {
+        return None;
+    }
+    let vault_slug = match root.get_one::<String>("vault") {
+        Some(raw) if Id::parse_str(raw).is_ok() => {
+            let id = Id::parse_str(raw).ok()?;
+            let DaemonResponse::Vaults(vaults) = client
+                .request(&DaemonRequest::ListVaults {
+                    db_path: canon.clone(),
+                })
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            vaults.iter().find(|v| v.id == id).map(|v| v.slug.clone())?
+        }
+        Some(raw) => raw.clone(),
+        None => {
+            let DaemonResponse::Vaults(vaults) = client
+                .request(&DaemonRequest::ListVaults {
+                    db_path: canon.clone(),
+                })
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            if vaults.len() == 1 {
+                vaults.into_iter().next().expect("single vault").slug
+            } else {
+                return None;
+            }
+        }
+    };
+    Some((client, canon, vault_slug))
+}
+
 /// Handle `vaelguard policy <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_policy(
@@ -641,19 +704,36 @@ pub async fn handle_policy(
     match sub.subcommand() {
         Some(("ls", args)) => {
             let include_revoked = args.get_flag("include-revoked");
-            let local = open_local(
-                root,
-                None,
-                SlotOverride::FromGlobal,
-                &UnlockPasswordOverride::UseGlobalFlags,
-            )
-            .await?;
-            let dtos: Vec<AgentPolicyDto> = local
-                .list_agent_policies(include_revoked)
-                .await?
-                .iter()
-                .map(AgentPolicyDto::from_policy)
-                .collect::<Result<Vec<_>, _>>()?;
+            let dtos: Vec<AgentPolicyDto> =
+                if let Some((mut client, db_path, vault_slug)) = try_policy_daemon(root).await {
+                    let DaemonResponse::Policies(dtos) = client
+                        .request(&DaemonRequest::PolicyList {
+                            db_path,
+                            vault_slug,
+                            include_revoked,
+                        })
+                        .await?
+                    else {
+                        return Err(CliError::Io(
+                            "unexpected daemon PolicyList response".to_owned(),
+                        ));
+                    };
+                    dtos
+                } else {
+                    let local = open_local(
+                        root,
+                        None,
+                        SlotOverride::FromGlobal,
+                        &UnlockPasswordOverride::UseGlobalFlags,
+                    )
+                    .await?;
+                    local
+                        .list_agent_policies(include_revoked)
+                        .await?
+                        .iter()
+                        .map(AgentPolicyDto::from_policy)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
             emit(json, &dtos, |list| {
                 for p in list {
                     println!(
@@ -755,6 +835,64 @@ async fn handle_policy_add(
     let description = args.get_one::<String>("description").cloned();
     let policy_id = Id::now_v7();
 
+    // Group-scoped policies need local group resolution; all other forms go
+    // through the daemon session when it already holds the DB unlocked.
+    if group_arg.is_none()
+        && let Some((mut client, db_path, vault_slug)) = try_policy_daemon(root).await
+    {
+        let input = PolicyUpsertInput {
+            id: Some(policy_id),
+            name: name.clone(),
+            description,
+            effect,
+            group_id: None,
+            include_subgroups: include_subfolders,
+            secret_id,
+            path_pattern,
+            tag_key,
+            tag_value,
+            allowed_fields,
+            can_use,
+            can_read_meta,
+            can_reveal,
+            can_write,
+            allowed_commands,
+            priority,
+            disabled: false,
+        };
+        match client
+            .request(&DaemonRequest::PolicyUpsert {
+                db_path,
+                vault_slug,
+                policy: input,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => {}
+            _ => {
+                return Err(CliError::Io(
+                    "unexpected daemon PolicyUpsert response".to_owned(),
+                ));
+            }
+        }
+        return emit(
+            json,
+            &PolicyAddedOut {
+                id: policy_id,
+                name,
+                effect,
+            },
+            |p| {
+                println!(
+                    "Saved policy {} (name={}, effect={})",
+                    p.id,
+                    p.name,
+                    p.effect.as_str()
+                );
+            },
+        );
+    }
+
     let local = open_local(
         root,
         None,
@@ -821,6 +959,45 @@ async fn handle_policy_rm(
     let policy_id = Id::parse_str(raw_id)
         .map_err(|_| CliError::InvalidArgs("invalid policy UUID".to_owned()))?;
     let expected_opt = args.get_one::<u64>("expected-row-version").copied();
+
+    if let Some((mut client, db_path, vault_slug)) = try_policy_daemon(root).await {
+        let ver = if let Some(v) = expected_opt {
+            v
+        } else {
+            let DaemonResponse::Policies(list) = client
+                .request(&DaemonRequest::PolicyList {
+                    db_path: db_path.clone(),
+                    vault_slug: vault_slug.clone(),
+                    include_revoked: false,
+                })
+                .await?
+            else {
+                return Err(CliError::Io(
+                    "unexpected daemon PolicyList response".to_owned(),
+                ));
+            };
+            list.into_iter()
+                .find(|p| p.id == policy_id)
+                .ok_or(CliError::Client(ClientError::NotFound))?
+                .row_version
+        };
+        client
+            .request(&DaemonRequest::PolicyRevoke {
+                db_path,
+                vault_slug,
+                policy_id,
+                expected_row_version: ver,
+            })
+            .await?;
+        return emit(
+            json,
+            &RevokePolOut {
+                policy_id,
+                revoked: true,
+            },
+            |v| println!("Revoked policy {}", v.policy_id),
+        );
+    }
 
     {
         let local = open_local(
@@ -899,19 +1076,41 @@ async fn handle_policy_token_issue(
     };
     let max_uses = args.get_one::<u64>("max-uses").copied();
 
-    let (token_id, token_prefix, raw_token) = {
-        let local = open_local(
-            root,
-            None,
-            SlotOverride::FromGlobal,
-            &UnlockPasswordOverride::UseGlobalFlags,
-        )
-        .await?;
-        let (tok, raw) = local
-            .issue_agent_token(label, &policy_ids, expires_at, max_uses)
+    let (token_id, token_prefix, raw_token) =
+        if let Some((mut client, db_path, vault_slug)) = try_policy_daemon(root).await {
+            let DaemonResponse::IssuedToken {
+                token_id,
+                token_prefix,
+                raw_token,
+            } = client
+                .request(&DaemonRequest::IssueAgentToken {
+                    db_path,
+                    vault_slug,
+                    label: label.to_owned(),
+                    policy_ids,
+                    expires_at,
+                    max_uses,
+                })
+                .await?
+            else {
+                return Err(CliError::Io(
+                    "unexpected daemon IssueAgentToken response".to_owned(),
+                ));
+            };
+            (token_id, token_prefix, raw_token)
+        } else {
+            let local = open_local(
+                root,
+                None,
+                SlotOverride::FromGlobal,
+                &UnlockPasswordOverride::UseGlobalFlags,
+            )
             .await?;
-        (tok.id, tok.token_prefix, raw)
-    };
+            let (tok, raw) = local
+                .issue_agent_token(label, &policy_ids, expires_at, max_uses)
+                .await?;
+            (tok.id, tok.token_prefix, raw)
+        };
 
     let out = IssuedTokenOut {
         token_id,

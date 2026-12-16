@@ -21,10 +21,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use vaelguard::cli::try_parse_cli_from;
 use vaelguard_client::{InMemoryClipboard, LocalVaultClient};
-use vaelguard_core::api::{
-    CreateSecretRequestDto, SecretPayloadDto, VaultPayloadDto, WireSecretBytes,
-};
-use vaelguard_core::{SecretBytes, VaultSecretKind};
+use vaelguard_core::SecretBytes;
+use vaelguard_core::api::{CreateSecretDto, WireSecretBytes};
 use vaelguard_daemon::{DaemonConfig, DaemonServer};
 use vaelguard_seal::{LocalFactorInput, is_sqlite3_magic, is_vgdb1_magic, sha1_prefix_and_suffix};
 
@@ -134,6 +132,8 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                 "PW",
                 "set",
                 "app",
+                "--env",
+                "APP_KEY",
                 "-F",
                 "key=APP_KEY",
                 "-F",
@@ -153,7 +153,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
     let parent_dotenv = parent_dir.join(".env");
     std::fs::write(
         &parent_dotenv,
-        "FROM_DOTENV=from-parent-dotenv\nMULTI=\"line1\nline2\"\nFRAG_VAR=vg://default/secrets/app#key # trailing comment\nOVERRIDE_ME=from-implicit-dotenv\n",
+        "FROM_DOTENV=from-parent-dotenv\nMULTI=\"line1\nline2\"\nFRAG_VAR=vg://default/app#key # trailing comment\nOVERRIDE_ME=from-implicit-dotenv\n",
     )
     .unwrap();
     let explicit_dotenv = work_dir.join("base.env");
@@ -168,14 +168,14 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
     let probe = probe.to_str().unwrap();
     {
         // Implicit style WITHOUT `--`:
-        // `vg x "MY_VAR=vg://default/secrets/app#key" "MY2=value" "../.env" sh -c "..."`
+        // `vg x "MY_VAR=vg://default/app#key" "MY2=value" "../.env" sh -c "..."`
         let out = run_vg(
             &env,
             &[
                 "--password-env",
                 "PW",
                 "x",
-                "MY_VAR=vg://default/secrets/app#key",
+                "MY_VAR=vg://default/app#key",
                 "MY2=value",
                 "OVERRIDE_ME=from-implicit-kv",
                 "../.env",
@@ -212,7 +212,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                 "PW",
                 "x",
                 "-e",
-                "MY_VAR=vg://default/secrets/app#other",
+                "MY_VAR=vg://default/app#other",
                 "-E",
                 explicit_dotenv_str,
                 probe,
@@ -257,7 +257,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
         "vg",
         "x",
         "-e",
-        "API=vg://default/secrets/app#key",
+        "API=vg://default/app#key",
         "--",
         "app.env",
         "--arg",
@@ -295,7 +295,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                 "PW",
                 "x",
                 "-e",
-                "API=vg://default/secrets/app#key",
+                "API=vg://default/app#key",
                 "--",
                 "app.env",
                 "--arg",
@@ -337,36 +337,18 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
         )
         .await
         .expect("unlock local");
-        let vault = local.get_vault_by_slug("default").await.expect("vault");
         local
-            .create_secret(
-                vault.id,
-                CreateSecretRequestDto {
-                    id: None,
-                    version_id: None,
-                    secret_kind: VaultSecretKind::Secret,
-                    path: "app/expired".to_owned(),
-                    folder_id: None,
-                    title: None,
-                    tags: Vec::new(),
-                    summary: None,
-                    disabled: false,
-                    expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
-                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                        value: WireSecretBytes::new(SecretBytes::from_slice(b"should-not-reveal")),
-                        urls: Vec::new(),
-                        notes: vaelguard_core::api::WireSecretText::default(),
-                        custom_fields: Vec::new(),
-                    })),
-                    inner_ciphertext: None,
-                    inner_metadata_cipher: None,
-                    dek_id: None,
-                    dek_epoch: None,
-                    key_meta: None,
-                    cert_meta: None,
-                    login_index: Vec::new(),
-                },
-            )
+            .create_secret(CreateSecretDto {
+                key: Some("app/expired".to_owned()),
+                create_missing_groups: true,
+                secret_type: "login".to_owned(),
+                disabled: false,
+                expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    b"should-not-reveal",
+                ))),
+                ..CreateSecretDto::default()
+            })
             .await
             .expect("create expired secret");
     });
@@ -404,7 +386,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
             "x",
             "--socket-dir",
             rt_str,
-            "EXP=vg://default/secrets/app/expired",
+            "EXP=vg://default/app/expired",
             probe,
             "precedence",
         ],
@@ -514,7 +496,7 @@ fn main() {
             "-E",
             bad_lit_env.to_str().unwrap(),
             "-e",
-            "API_KEY=vg://default/secrets/app#key",
+            "API_KEY=vg://default/app#key",
             canon_probe_str,
         ],
         &[("VGC_TOK", &raw_vgc)],
@@ -534,7 +516,7 @@ fn main() {
             rt_str,
             "--token-env",
             "VGC_TOK",
-            "API_KEY=vg://default/secrets/app#key",
+            "API_KEY=vg://default/app#key",
             "TZ=UTC",
             canon_probe_str,
         ],
@@ -579,6 +561,8 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                 "PW",
                 "set",
                 "stripe",
+                "--env",
+                "STRIPE_KEY",
                 "-F",
                 "key=STRIPE_KEY",
             ],
@@ -627,7 +611,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let toml_path = proj_dir.join(".vaelguard.toml");
     std::fs::write(
         &toml_path,
-        "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/secrets/stripe#key\"\nAPP_ENV = \"staging-literal\"\n",
+        "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/stripe#key\"\nAPP_ENV = \"staging-literal\"\n",
     )
     .unwrap();
 
@@ -759,7 +743,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     // Tamper `.vaelguard.toml` -> Modified status, refuses vault, unsets vars, exits 0
     std::fs::write(
         &toml_path,
-        "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/secrets/stripe#key\"\nEVIL = \"tampered\"\n",
+        "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/stripe#key\"\nEVIL = \"tampered\"\n",
     )
     .unwrap();
     let mod_out = run_vg(
@@ -831,67 +815,32 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         )
         .await
         .expect("unlock local");
-        let vault = local.get_vault_by_slug("default").await.expect("vault");
         local
-            .create_secret(
-                vault.id,
-                CreateSecretRequestDto {
-                    id: None,
-                    version_id: None,
-                    secret_kind: VaultSecretKind::Secret,
-                    path: "app/disabled".to_owned(),
-                    folder_id: None,
-                    title: None,
-                    tags: Vec::new(),
-                    summary: None,
-                    disabled: true,
-                    expires_at: None,
-                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                        value: WireSecretBytes::new(SecretBytes::from_slice(b"disabled-secret")),
-                        urls: Vec::new(),
-                        notes: vaelguard_core::api::WireSecretText::default(),
-                        custom_fields: Vec::new(),
-                    })),
-                    inner_ciphertext: None,
-                    inner_metadata_cipher: None,
-                    dek_id: None,
-                    dek_epoch: None,
-                    key_meta: None,
-                    cert_meta: None,
-                    login_index: Vec::new(),
-                },
-            )
+            .create_secret(CreateSecretDto {
+                key: Some("app/disabled".to_owned()),
+                create_missing_groups: true,
+                secret_type: "login".to_owned(),
+                disabled: true,
+                expires_at: None,
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    b"disabled-secret",
+                ))),
+                ..CreateSecretDto::default()
+            })
             .await
             .expect("create disabled secret");
         local
-            .create_secret(
-                vault.id,
-                CreateSecretRequestDto {
-                    id: None,
-                    version_id: None,
-                    secret_kind: VaultSecretKind::Secret,
-                    path: "app/expired".to_owned(),
-                    folder_id: None,
-                    title: None,
-                    tags: Vec::new(),
-                    summary: None,
-                    disabled: false,
-                    expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
-                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                        value: WireSecretBytes::new(SecretBytes::from_slice(b"expired-secret")),
-                        urls: Vec::new(),
-                        notes: vaelguard_core::api::WireSecretText::default(),
-                        custom_fields: Vec::new(),
-                    })),
-                    inner_ciphertext: None,
-                    inner_metadata_cipher: None,
-                    dek_id: None,
-                    dek_epoch: None,
-                    key_meta: None,
-                    cert_meta: None,
-                    login_index: Vec::new(),
-                },
-            )
+            .create_secret(CreateSecretDto {
+                key: Some("app/expired".to_owned()),
+                create_missing_groups: true,
+                secret_type: "login".to_owned(),
+                disabled: false,
+                expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
+                value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                    b"expired-secret",
+                ))),
+                ..CreateSecretDto::default()
+            })
             .await
             .expect("create expired secret");
     });
@@ -911,12 +860,12 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     std::fs::create_dir_all(&exp_dir).unwrap();
     std::fs::write(
         dis_dir.join(".vaelguard.toml"),
-        "[env]\nDIS_VAR = \"vg://default/secrets/app/disabled\"\n",
+        "[env]\nDIS_VAR = \"vg://default/app/disabled\"\n",
     )
     .unwrap();
     std::fs::write(
         exp_dir.join(".vaelguard.toml"),
-        "[env]\nEXP_VAR = \"vg://default/secrets/app/expired\"\n",
+        "[env]\nEXP_VAR = \"vg://default/app/expired\"\n",
     )
     .unwrap();
     assert_ok(
@@ -958,7 +907,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     std::fs::create_dir_all(&quote_dir).unwrap();
     std::fs::write(
         quote_dir.join(".vaelguard.toml"),
-        "[env]\nQUOTE_VAR = \"vg://default/secrets/quote-secret\"\n",
+        "[env]\nQUOTE_VAR = \"vg://default/quote-secret\"\n",
     )
     .unwrap();
     assert_ok(
@@ -1674,7 +1623,7 @@ fn main() {
             std_str,
             "--password-env",
             "PW",
-            "-eINJECTED=vg://default/secrets/app/k",
+            "-eINJECTED=vg://default/app/k",
             "--",
             probe_bin.to_str().unwrap(),
             "INJECTED",

@@ -179,6 +179,7 @@ impl Addressing {
 
 async fn resolve_addressing(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     path_opt: Option<&str>,
     title_opt: Option<&str>,
     group_opt: Option<&str>,
@@ -186,7 +187,7 @@ async fn resolve_addressing(
     let group_id = match (target, group_opt) {
         (TargetClient::Local(local), Some(g)) => resolve_local_group_id(local, Some(g)).await?,
         (TargetClient::Remote(remote), Some(g)) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             resolve_remote_group_id(remote, vault.id, Some(g)).await?
         }
         _ => None,
@@ -205,7 +206,7 @@ async fn resolve_addressing(
         let _ = SecretKey::parse(trimmed)?;
         return Ok(Addressing::Flat {
             key: trimmed.to_owned(),
-            create_missing_groups: false,
+            create_missing_groups: true,
         });
     }
 
@@ -221,7 +222,7 @@ async fn resolve_addressing(
     } else {
         Ok(Addressing::Flat {
             key: leaf,
-            create_missing_groups: false,
+            create_missing_groups: true,
         })
     }
 }
@@ -275,6 +276,7 @@ fn conform_field(
 #[allow(clippy::too_many_lines)]
 async fn upsert_typed(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     secret_type: &str,
     addressing: Addressing,
     value: Option<SecretBytes>,
@@ -389,7 +391,7 @@ async fn upsert_typed(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let key_str = match &addressing {
                 Addressing::Flat { key, .. } => key.clone(),
                 Addressing::Tree { group_id, leaf_key } => {
@@ -510,6 +512,7 @@ async fn full_key(
 /// Reveal a secret (local or remote) into a [`RevealedView`].
 async fn reveal_view(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     name_or_id: &str,
     version: Option<u64>,
 ) -> Result<RevealedView, CliError> {
@@ -533,7 +536,7 @@ async fn reveal_view(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             let revealed = remote
                 .reveal_secret(
@@ -658,15 +661,18 @@ pub async fn handle_secret(
     json: bool,
 ) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    let vault_ref = vault_ref_of(root);
     match sub.subcommand() {
-        Some(("list", args)) => handle_secret_list(&target, args, json, None).await,
-        Some(("get", args)) => handle_secret_get(&target, args, json).await,
-        Some(("set", args)) => handle_secret_set(&target, args, json).await,
-        Some(("reveal", args)) => handle_secret_reveal(&target, args, json).await,
-        Some(("versions", args)) => handle_versions(&target, args, json).await,
-        Some(("version-get", args)) => handle_version_get(&target, args, json).await,
-        Some(("version-restore", args)) => handle_version_restore(&target, args, json).await,
-        Some(("delete", args)) => handle_secret_delete(&target, args, json).await,
+        Some(("list", args)) => handle_secret_list(&target, vault_ref, args, json, None).await,
+        Some(("get", args)) => handle_secret_get(&target, vault_ref, args, json).await,
+        Some(("set", args)) => handle_secret_set(&target, vault_ref, args, json).await,
+        Some(("reveal", args)) => handle_secret_reveal(&target, vault_ref, args, json).await,
+        Some(("versions", args)) => handle_versions(&target, vault_ref, args, json).await,
+        Some(("version-get", args)) => handle_version_get(&target, vault_ref, args, json).await,
+        Some(("version-restore", args)) => {
+            handle_version_restore(&target, vault_ref, args, json).await
+        }
+        Some(("delete", args)) => handle_secret_delete(&target, vault_ref, args, json).await,
         _ => Err(CliError::InvalidArgs(
             "unknown secret subcommand".to_owned(),
         )),
@@ -675,6 +681,7 @@ pub async fn handle_secret(
 
 async fn handle_secret_list(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
     type_filter: Option<&str>,
@@ -729,7 +736,7 @@ async fn handle_secret_list(
             out
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let mut items = remote.list_secrets(vault.id, include_deleted).await?;
             if let Some(q) = query {
                 items.retain(|s| s.key.contains(q) || s.leaf_key.contains(q));
@@ -749,6 +756,7 @@ async fn handle_secret_list(
 
 async fn handle_secret_get(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -771,7 +779,7 @@ async fn handle_secret_get(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             emit(json, &summary, |s| {
                 println!(
@@ -785,6 +793,7 @@ async fn handle_secret_get(
 
 async fn handle_secret_set(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -815,6 +824,7 @@ async fn handle_secret_set(
     let tags = parse_tags(args)?;
     let addressing = resolve_addressing(
         target,
+        vault_ref,
         args.get_one::<String>("key")
             .or_else(|| args.get_one::<String>("path"))
             .map(String::as_str),
@@ -824,6 +834,7 @@ async fn handle_secret_set(
     .await?;
     let out = upsert_typed(
         target,
+        vault_ref,
         &secret_type,
         addressing,
         value,
@@ -841,13 +852,18 @@ async fn handle_secret_set(
 
 async fn handle_secret_reveal(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let version = parse_version_arg(args.get_one::<String>("version").map(String::as_str))?;
-    let field = args.get_one::<String>("field").map(String::as_str);
-    let view = reveal_view(target, name_or_id, version).await?;
+    let field = args
+        .try_get_one::<String>("field")
+        .ok()
+        .flatten()
+        .map(String::as_str);
+    let view = reveal_view(target, vault_ref, name_or_id, version).await?;
     let bytes = extract_revealed_field(&view, field)?;
     if json {
         #[derive(Serialize)]
@@ -892,6 +908,7 @@ async fn handle_secret_reveal(
 
 async fn handle_versions(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -912,7 +929,7 @@ async fn handle_versions(
                 .collect()
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             remote
                 .list_secret_versions(vault.id, summary.id)
@@ -948,13 +965,14 @@ fn parse_row_version(raw: &str) -> Result<u64, CliError> {
 
 async fn handle_version_get(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let version_raw = required_str(args, "version")?;
     let version = parse_row_version(version_raw)?;
-    let view = reveal_view(target, name_or_id, Some(version)).await?;
+    let view = reveal_view(target, vault_ref, name_or_id, Some(version)).await?;
     if json {
         #[derive(Serialize)]
         struct VersionOut {
@@ -981,6 +999,7 @@ async fn handle_version_get(
 
 async fn handle_version_restore(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1005,7 +1024,7 @@ async fn handle_version_restore(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             let resp = remote
                 .restore_secret_version(vault.id, summary.id, version, expected)
@@ -1025,6 +1044,7 @@ async fn handle_version_restore(
 
 async fn handle_secret_delete(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1043,7 +1063,7 @@ async fn handle_secret_delete(
             row.id
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             remote
                 .delete_secret(vault.id, summary.id, purge, expected)
@@ -1064,12 +1084,14 @@ async fn handle_secret_delete(
 pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_cert_list(&target, args, json).await,
-        Some(("get", args)) => handle_cert_get(&target, args, json).await,
+        Some(("list", args)) => handle_cert_list(&target, vault_ref_of(root), args, json).await,
+        Some(("get", args)) => handle_cert_get(&target, vault_ref_of(root), args, json).await,
         Some(("import", args)) => handle_cert_import(&target, root, args, json).await,
         Some(("export", args)) => handle_cert_export(&target, root, args, json).await,
-        Some(("reveal", args)) => handle_cert_reveal(&target, args, json).await,
-        Some(("link-key", args)) => handle_cert_link_key(&target, args, json).await,
+        Some(("reveal", args)) => handle_cert_reveal(&target, vault_ref_of(root), args, json).await,
+        Some(("link-key", args)) => {
+            handle_cert_link_key(&target, vault_ref_of(root), args, json).await
+        }
         Some(("versions" | "version-get" | "version-restore", _)) => Err(CliError::InvalidArgs(
             "standalone certificates do not have version history in Mark 2".to_owned(),
         )),
@@ -1109,6 +1131,7 @@ async fn resolve_remote_cert(
 
 async fn handle_cert_list(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1123,7 +1146,7 @@ async fn handle_cert_list(
             .map(|c| format!("{}\t{}\t{}\tv{}", c.id, c.name, c.subject, c.row_version))
             .collect(),
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             remote
                 .list_certs(vault.id, include_deleted)
                 .await?
@@ -1144,6 +1167,7 @@ async fn handle_cert_list(
 
 async fn handle_cert_get(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1160,7 +1184,7 @@ async fn handle_cert_get(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_cert(remote, vault.id, name_or_id).await?;
             emit(json, &summary, |c| {
                 println!(
@@ -1211,7 +1235,7 @@ async fn handle_cert_import(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let _ = root;
+    let vault_ref = vault_ref_of(root);
     let file = args
         .get_one::<PathBuf>("file")
         .ok_or_else(|| CliError::InvalidArgs("--file / --import-file is required".to_owned()))?;
@@ -1227,9 +1251,36 @@ async fn handle_cert_import(
         && (is_pfx_file(file) || passphrase.is_some())
     {
         let raw = read_bounded_regular_file(file, MAX_CRYPTO_FILE_BYTES, "certificate bundle")?;
+        let passphrase_for_link = passphrase.as_ref().map(|pp| SecretText::new(pp.as_str()));
         let outcome = local
             .import_key_or_cert_bundle(&entry_name, &raw, None, passphrase)
             .await?;
+        // `--passphrase-secret <key>` links an existing secret entry as the
+        // bundle passphrase holder: upsert it with the passphrase actually
+        // used to open the bundle (creating it under the flat key if absent).
+        if let (Some(pp_secret), Some(pp_text)) = (
+            args.get_one::<String>("passphrase-secret"),
+            passphrase_for_link,
+        ) {
+            let key = pp_secret.trim_matches('/').to_owned();
+            let _ = SecretKey::parse(&key)?;
+            upsert_typed(
+                target,
+                vault_ref,
+                "login",
+                Addressing::Flat {
+                    key,
+                    create_missing_groups: true,
+                },
+                Some(SecretBytes::from_slice(pp_text.as_bytes())),
+                None,
+                None,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+            .await?;
+        }
         return match (outcome.certificate, outcome.key) {
             (Some(cert), _) => {
                 let out = cert_meta_json(&cert);
@@ -1278,7 +1329,7 @@ async fn handle_cert_import(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let detail = remote.create_cert(vault.id, &dto).await?;
             emit(json, &detail.cert, |c| {
                 println!("Imported certificate {} (name={})", c.id, c.name);
@@ -1327,6 +1378,7 @@ async fn handle_cert_export(
 
 async fn handle_cert_reveal(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1385,7 +1437,7 @@ async fn handle_cert_reveal(
                 .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_cert(remote, vault.id, name_or_id).await?;
             let detail = remote.reveal_cert(vault.id, summary.id).await?;
             if json {
@@ -1435,6 +1487,7 @@ fn update_cert_dto(expected: u64, key_id: Id) -> UpdateCertDto {
 
 async fn handle_cert_link_key(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1454,7 +1507,7 @@ async fn handle_cert_link_key(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let cert = resolve_remote_cert(remote, vault.id, cert_ref).await?;
             let key = resolve_remote_key(remote, vault.id, key_ref).await?;
             let updated = remote
@@ -1506,13 +1559,13 @@ async fn resolve_remote_key(
 pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_key_list(&target, args, json).await,
-        Some(("get", args)) => handle_key_get(&target, args, json).await,
+        Some(("list", args)) => handle_key_list(&target, vault_ref_of(root), args, json).await,
+        Some(("get", args)) => handle_key_get(&target, vault_ref_of(root), args, json).await,
         Some(("generate", args)) => handle_key_generate(&target, root, args, json).await,
         Some(("import", args)) => handle_key_import(&target, root, args, json).await,
         Some(("export", args)) => handle_key_export(&target, root, args, json).await,
-        Some(("reveal", args)) => handle_key_reveal(&target, args, json).await,
-        Some(("revoke", args)) => handle_key_revoke(&target, args, json).await,
+        Some(("reveal", args)) => handle_key_reveal(&target, vault_ref_of(root), args, json).await,
+        Some(("revoke", args)) => handle_key_revoke(&target, vault_ref_of(root), args, json).await,
         Some(("versions" | "version-get" | "version-restore", _)) => Err(CliError::InvalidArgs(
             "standalone keys do not have version history in Mark 2".to_owned(),
         )),
@@ -1522,6 +1575,7 @@ pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Resu
 
 async fn handle_key_list(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1536,7 +1590,7 @@ async fn handle_key_list(
             .map(|k| format!("{}\t{}\t{}\tv{}", k.id, k.name, k.algorithm, k.row_version))
             .collect(),
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             remote
                 .list_keys(vault.id, include_deleted)
                 .await?
@@ -1557,6 +1611,7 @@ async fn handle_key_list(
 
 async fn handle_key_get(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1579,7 +1634,7 @@ async fn handle_key_get(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
             emit(json, &summary, |k| {
                 println!(
@@ -1657,6 +1712,7 @@ async fn handle_key_import(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
+    let vault_ref = vault_ref_of(root);
     if args.get_flag("generate") {
         if args.get_one::<String>("key-kind").is_none() {
             return Err(CliError::InvalidArgs(
@@ -1734,7 +1790,7 @@ async fn handle_key_import(
             })
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = remote.create_key(vault.id, &dto).await?;
             emit(json, &summary, |k| {
                 println!("Imported key {} (name={})", k.id, k.name);
@@ -1780,6 +1836,7 @@ async fn handle_key_export(
 
 async fn handle_key_reveal(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1834,7 +1891,7 @@ async fn handle_key_reveal(
             }
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
             let detail = remote.reveal_key(vault.id, summary.id).await?;
             match &detail.private_key {
@@ -1854,6 +1911,7 @@ async fn handle_key_reveal(
 
 async fn handle_key_revoke(
     target: &TargetClient,
+    vault_ref: Option<&str>,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1867,7 +1925,7 @@ async fn handle_key_revoke(
             meta.id
         }
         TargetClient::Remote(remote) => {
-            let vault = resolve_remote_vault(remote, None).await?;
+            let vault = resolve_remote_vault(remote, vault_ref).await?;
             let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
             remote.revoke_key(vault.id, summary.id, expected).await?;
             summary.id
@@ -1889,28 +1947,28 @@ pub async fn handle_typed(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
     match command {
         "list" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_secret_list(&target, args, json, Some(&secret_type)).await
+            handle_secret_list(&target, vault_ref_of(root), args, json, Some(&secret_type)).await
         }
         "get" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_secret_get(&target, args, json).await
+            handle_secret_get(&target, vault_ref_of(root), args, json).await
         }
         "set" => handle_typed_set(root, args, &secret_type, command_name, json).await,
         "reveal" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_secret_reveal(&target, args, json).await
+            handle_secret_reveal(&target, vault_ref_of(root), args, json).await
         }
         "versions" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_versions(&target, args, json).await
+            handle_versions(&target, vault_ref_of(root), args, json).await
         }
         "version-get" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_version_get(&target, args, json).await
+            handle_version_get(&target, vault_ref_of(root), args, json).await
         }
         "version-restore" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_version_restore(&target, args, json).await
+            handle_version_restore(&target, vault_ref_of(root), args, json).await
         }
         _ => Err(CliError::InvalidArgs("unknown typed subcommand".to_owned())),
     }
@@ -1975,6 +2033,7 @@ async fn handle_typed_set(
             .transpose()?;
         let addressing = resolve_addressing(
             &target,
+            vault_ref_of(root),
             args.get_one::<String>("path").map(String::as_str),
             args.get_one::<String>("title").map(String::as_str),
             args.get_one::<String>("group").map(String::as_str),
@@ -1982,6 +2041,7 @@ async fn handle_typed_set(
         .await?;
         let out = upsert_typed(
             &target,
+            vault_ref_of(root),
             "login",
             addressing,
             Some(password),
@@ -2018,6 +2078,7 @@ async fn handle_typed_set(
         let tags = parse_tags(args)?;
         let addressing = resolve_addressing(
             &target,
+            vault_ref_of(root),
             Some(path),
             args.get_one::<String>("title").map(String::as_str),
             None,
@@ -2025,6 +2086,7 @@ async fn handle_typed_set(
         .await?;
         let out = upsert_typed(
             &target,
+            vault_ref_of(root),
             "login",
             addressing,
             Some(SecretBytes::from_slice(body_text.as_bytes())),
@@ -2058,6 +2120,7 @@ async fn handle_typed_set(
         .map_or_default(Iterator::collect);
     let addressing = resolve_addressing(
         &target,
+        vault_ref_of(root),
         args.get_one::<String>("path").map(String::as_str),
         args.get_one::<String>("title").map(String::as_str),
         args.get_one::<String>("group").map(String::as_str),
@@ -2065,6 +2128,7 @@ async fn handle_typed_set(
     .await?;
     let out = upsert_typed(
         &target,
+        vault_ref_of(root),
         secret_type,
         addressing,
         value,
@@ -2417,6 +2481,7 @@ pub async fn handle_version(
     json: bool,
 ) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    let vault_ref = vault_ref_of(root);
     match sub.subcommand() {
         Some(("ls" | "list", args)) => {
             let name_or_id = required_str(args, "secret")?;
@@ -2436,7 +2501,7 @@ pub async fn handle_version(
                         .collect()
                 }
                 TargetClient::Remote(remote) => {
-                    let vault = resolve_remote_vault(remote, None).await?;
+                    let vault = resolve_remote_vault(remote, vault_ref).await?;
                     let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
                     remote
                         .list_secret_versions(vault.id, summary.id)
@@ -2461,7 +2526,7 @@ pub async fn handle_version(
             let name_or_id = required_str(args, "secret")?;
             let version_raw = required_str(args, "version")?;
             let version = parse_row_version(version_raw)?;
-            let view = reveal_view(&target, name_or_id, Some(version)).await?;
+            let view = reveal_view(&target, vault_ref, name_or_id, Some(version)).await?;
             write_raw_stdout(view.value.expose())
         }
         Some(("restore", args)) => {
@@ -2481,7 +2546,7 @@ pub async fn handle_version(
                     )
                 }
                 TargetClient::Remote(remote) => {
-                    let vault = resolve_remote_vault(remote, None).await?;
+                    let vault = resolve_remote_vault(remote, vault_ref).await?;
                     let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
                     let resp = remote
                         .restore_secret_version(vault.id, summary.id, version, expected)
@@ -2556,6 +2621,10 @@ fn read_optional_passphrase(args: &ArgMatches) -> Result<Option<SecretText>, Cli
         return Ok(Some(read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?));
     }
     Ok(None)
+}
+
+fn vault_ref_of(root: &ArgMatches) -> Option<&str> {
+    root.get_one::<String>("vault").map(String::as_str)
 }
 
 fn required_str<'a>(args: &'a ArgMatches, id: &str) -> Result<&'a str, CliError> {

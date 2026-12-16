@@ -504,7 +504,7 @@ fn load_ssh_private_key(
         return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
-            algorithm: ssh_alg_name(alg).to_owned(),
+            algorithm: ssh_unified_algorithm_name(alg).to_owned(),
             public_blob: Some(final_pub),
             comment: Some(comment),
             private_key: Some(SecretBytes::from_slice(trimmed)),
@@ -527,7 +527,7 @@ fn load_ssh_private_key(
         return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
-            algorithm: ssh_alg_name(alg).to_owned(),
+            algorithm: ssh_unified_algorithm_name(alg).to_owned(),
             public_blob: Some(pub_blob),
             comment: Some(comment),
             private_key: Some(SecretBytes::from_zeroizing(pem)),
@@ -548,7 +548,7 @@ fn load_ssh_private_key(
         return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
-            algorithm: ssh_alg_name(alg).to_owned(),
+            algorithm: ssh_unified_algorithm_name(alg).to_owned(),
             public_blob: Some(pub_blob),
             comment: Some(comment),
             private_key: Some(SecretBytes::from_zeroizing(pem)),
@@ -574,6 +574,44 @@ fn parse_ssh_alg(raw: &str) -> Result<SshKeyAlg, CliError> {
         _ => Err(CliError::InvalidArgs(format!(
             "unsupported SSH algorithm '{raw}'; expected ssh-ed25519, ecdsa-sha2-nistp256, or ssh-rsa"
         ))),
+    }
+}
+
+/// Decode `OPENSSH PRIVATE KEY` PEM armor leniently (any line length).
+fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Vec<u8>, CliError> {
+    let err = || CliError::InvalidArgs("invalid OPENSSH PRIVATE KEY PEM".to_owned());
+    let text = std::str::from_utf8(pem_bytes).map_err(|_| err())?;
+    let trimmed = text.trim();
+    let rest = trimmed
+        .strip_prefix("-----BEGIN OPENSSH PRIVATE KEY-----")
+        .ok_or_else(err)?;
+    let body = rest
+        .strip_suffix("-----END OPENSSH PRIVATE KEY-----")
+        .ok_or_else(err)?;
+    let mut compact = String::with_capacity(body.len());
+    for c in body.chars() {
+        if !c.is_whitespace() {
+            compact.push(c);
+        }
+    }
+    if compact.is_empty() {
+        return Err(err());
+    }
+    B64.decode(compact.as_bytes()).map_err(|_| err())
+}
+
+/// Canonical `KeyBody.algorithm` for a private SSH import.
+///
+/// Mark 2 stores private SSH keys as Unified bodies, whose VGPM2 validation
+/// requires `algorithm == key_kind.as_str()` (`ed25519`, `ec-p256`, ...),
+/// not the OpenSSH wire name (`ssh-ed25519`, `ecdsa-sha2-nistp256`).
+/// RSA sizes cannot be derived from the wire name alone; keep `ssh-rsa`
+/// (the client Unified path refuses it with a clear codec error).
+const fn ssh_unified_algorithm_name(alg: SshKeyAlg) -> &'static str {
+    match alg {
+        SshKeyAlg::Ed25519 => "ed25519",
+        SshKeyAlg::EcdsaNistP256 => "ec-p256",
+        SshKeyAlg::Rsa => "ssh-rsa",
     }
 }
 
@@ -779,14 +817,11 @@ pub fn parse_openssh_private_key(
             "OPENSSH PRIVATE KEY PEM exceeds 1 MiB limit".to_owned(),
         ));
     }
-    let mut der_buf = Zeroizing::new(vec![0u8; pem_bytes.len()]);
-    let (label, der) = pem_rfc7468::decode(pem_bytes, &mut der_buf)
-        .map_err(|_| CliError::InvalidArgs("invalid OPENSSH PRIVATE KEY PEM".to_owned()))?;
-    if label != "OPENSSH PRIVATE KEY" {
-        return Err(CliError::InvalidArgs(
-            "expected OPENSSH PRIVATE KEY PEM block".to_owned(),
-        ));
-    }
+    // OpenSSH writes PEM armor with 70-character lines, which strict
+    // RFC 7468 decoding (64-character lines) rejects. Decode leniently:
+    // strip the armor lines and all whitespace, then base64-decode.
+    let der = decode_openssh_pem_armor(pem_bytes)?;
+    let der: &[u8] = &der;
 
     let mut r = WireReader::new(der);
     let magic = r.take(15)?;

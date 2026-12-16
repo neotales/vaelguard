@@ -184,7 +184,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     assert_ok(&out, "vg ls");
     let list: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["path"], "db/prod");
+    assert_eq!(list[0]["key"], "db/prod");
 
     let out = run_vg(
         &env,
@@ -194,7 +194,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     );
     assert_ok(&out, "vg show");
     let show_str = String::from_utf8_lossy(&out.stdout);
-    assert!(show_str.contains("Prod DB"));
+    assert!(show_str.contains("db/prod"));
     assert!(
         !show_str.contains("s3cr3t-db-value"),
         "vg show must NEVER print secret bytes"
@@ -209,7 +209,9 @@ fn zero_typing_init_profiles_and_short_aliases() {
     assert_ok(&out, "vg g");
     assert_eq!(out.stdout, b"s3cr3t-db-value");
 
-    // 3. Multi-.vgdb profile management (`init <file>`, `db ls/add/use`, `use`, `v add/ls/use`)
+    // 3. Multi-.vgdb profile management (`init <file>`, `db ls/add/use`, `use`).
+    // Mark 2 local `.vgdb` files hold exactly one vault ("default"), so vault
+    // management here verifies the singleton instead of creating new vaults.
     let work_db = dir.path().join("work.vgdb");
     let out = run_vg(
         &env,
@@ -250,37 +252,31 @@ fn zero_typing_init_profiles_and_short_aliases() {
 
     let out = run_vg(
         &env,
-        &["--password-env", "PW", "v", "add", "team", "--json"],
-        &[("PW", pw1)],
-        None,
-    );
-    assert_ok(&out, "v add team");
-    let out = run_vg(
-        &env,
         &["--password-env", "PW", "v", "ls", "--json"],
         &[("PW", pw1)],
         None,
     );
-    assert_ok(&out, "v ls");
+    assert_ok(&out, "v ls (singleton default vault)");
     let vaults: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(vaults.len(), 2);
+    assert_eq!(vaults.len(), 1);
+    assert_eq!(vaults[0]["slug"], "default");
 
-    let out = run_vg(&env, &["v", "use", "team"], &[], None);
-    assert_ok(&out, "v use team");
+    let out = run_vg(&env, &["v", "use", "default"], &[], None);
+    assert_ok(&out, "v use default");
     let out = run_vg(
         &env,
         &["--password-env", "PW", "s", "team/key", "--env", "TEAM_VAL"],
         &[("PW", pw1), ("TEAM_VAL", "team-secret")],
         None,
     );
-    assert_ok(&out, "s in team vault");
+    assert_ok(&out, "s in default vault");
     let out = run_vg(
         &env,
         &["--password-env", "PW", "g", "team/key"],
         &[("PW", pw1)],
         None,
     );
-    assert_ok(&out, "g in team vault");
+    assert_ok(&out, "g in default vault");
     assert_eq!(out.stdout, b"team-secret");
 
     // 4. `vg rm` (trash & --purge)
@@ -545,14 +541,8 @@ fn gen_otp_and_offline_leak() {
     );
     assert_ok(&out, "vg leak --all");
     let leak_res: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    let totp_res = leak_res
-        .iter()
-        .find(|r| r["path"] == "logins/totp")
-        .unwrap();
-    let hotp_res = leak_res
-        .iter()
-        .find(|r| r["path"] == "logins/hotp")
-        .unwrap();
+    let totp_res = leak_res.iter().find(|r| r["key"] == "logins/totp").unwrap();
+    let hotp_res = leak_res.iter().find(|r| r["key"] == "logins/hotp").unwrap();
     assert_eq!(totp_res["compromised"], true);
     assert_eq!(totp_res["count"], 42);
     assert_eq!(hotp_res["compromised"], false);
@@ -601,9 +591,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "--password-env",
                 "PW",
                 "s",
-                "app/token",
-                "-g",
-                "infra/prod",
+                "infra/prod/token",
                 "--env",
                 "TOK",
             ],
@@ -621,7 +609,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
     assert_ok(&out, "ls -g");
     let filtered: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0]["path"], "app/token");
+    assert_eq!(filtered[0]["key"], "infra/prod/token");
 
     // 2. KV tags
     assert_ok(
@@ -632,7 +620,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "tag",
                 "set",
-                "app/token",
+                "infra/prod/token",
                 "env=prod",
                 "tier=1",
             ],
@@ -653,7 +641,14 @@ fn groups_tags_fields_files_icons_and_passkeys() {
     assert_ok(
         &run_vg(
             &env,
-            &["--password-env", "PW", "tag", "rm", "app/token", "tier"],
+            &[
+                "--password-env",
+                "PW",
+                "tag",
+                "rm",
+                "infra/prod/token",
+                "tier",
+            ],
             &[("PW", pw)],
             None,
         ),
@@ -669,7 +664,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "f",
                 "set",
-                "app/token",
+                "infra/prod/token",
                 "api_secret",
                 "--env",
                 "FVAL",
@@ -682,7 +677,14 @@ fn groups_tags_fields_files_icons_and_passkeys() {
     );
     let out = run_vg(
         &env,
-        &["--password-env", "PW", "f", "ls", "app/token", "--json"],
+        &[
+            "--password-env",
+            "PW",
+            "f",
+            "ls",
+            "infra/prod/token",
+            "--json",
+        ],
         &[("PW", pw)],
         None,
     );
@@ -698,7 +700,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
             "PW",
             "f",
             "get",
-            "app/token",
+            "infra/prod/token",
             "api_secret",
         ],
         &[("PW", pw)],
@@ -719,7 +721,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "files",
                 "add",
-                "app/token",
+                "infra/prod/token",
                 att_src.to_str().unwrap(),
                 "-n",
                 "bundle.bin",
@@ -738,7 +740,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "files",
                 "get",
-                "app/token",
+                "infra/prod/token",
                 "bundle.bin",
                 "-o",
                 att_out.to_str().unwrap(),
@@ -766,7 +768,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "files",
                 "get",
-                "app/token",
+                "infra/prod/token",
                 "bundle.bin",
                 "-o",
                 sym_target.to_str().unwrap(),
@@ -788,7 +790,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "PW",
                 "files",
                 "rm",
-                "app/token",
+                "infra/prod/token",
                 "bundle.bin",
             ],
             &[("PW", pw)],
@@ -810,6 +812,23 @@ fn groups_tags_fields_files_icons_and_passkeys() {
 
     let png_path = dir.path().join("logo.png");
     std::fs::write(&png_path, make_1x1_png([0x10, 0x80, 0xF0, 0xFF])).unwrap();
+    let icon_add_out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "icon",
+            "add",
+            "mylogo",
+            png_path.to_str().unwrap(),
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&icon_add_out, "icon add");
+    let custom_icon: Value = serde_json::from_slice(&icon_add_out.stdout).unwrap();
+    let custom_icon_id = custom_icon["id"].as_str().unwrap().to_owned();
     assert_ok(
         &run_vg(
             &env,
@@ -817,19 +836,10 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "--password-env",
                 "PW",
                 "icon",
-                "add",
-                "mylogo",
-                png_path.to_str().unwrap(),
+                "set",
+                "infra/prod/token",
+                custom_icon_id.as_str(),
             ],
-            &[("PW", pw)],
-            None,
-        ),
-        "icon add",
-    );
-    assert_ok(
-        &run_vg(
-            &env,
-            &["--password-env", "PW", "icon", "set", "app/token", "mylogo"],
             &[("PW", pw)],
             None,
         ),
@@ -844,7 +854,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
                 "icon",
                 "set",
                 "infra/prod",
-                "dragon",
+                custom_icon_id.as_str(),
                 "--group",
             ],
             &[("PW", pw)],
@@ -855,7 +865,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
 
     let out = run_vg(
         &env,
-        &["--password-env", "PW", "show", "app/token", "--json"],
+        &["--password-env", "PW", "show", "infra/prod/token", "--json"],
         &[("PW", pw)],
         None,
     );
@@ -904,7 +914,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
     assert_ok(&out, "pk ls --rp");
     let pks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(pks.len(), 1);
-    assert_eq!(pks[0]["path"], "passkeys/github");
+    assert_eq!(pks[0]["key"], "github");
 
     let out = run_vg(
         &env,
@@ -1367,7 +1377,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/secrets/db/pass",
+            "DB_PASS=vg://default/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1388,7 +1398,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/secrets/db/pass",
+            "DB_PASS=vg://default/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1411,7 +1421,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://othervault/secrets/db/pass",
+            "DB_PASS=vg://othervault/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1458,7 +1468,7 @@ fn main() {
             &[
                 "x",
                 "-B",
-                "DB_PASS=vg://default/secrets/db/pass",
+                "DB_PASS=vg://default/db/pass",
                 "--token-env",
                 "ONCE_TOK",
                 "--socket-dir",
@@ -1476,7 +1486,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/secrets/db/pass",
+            "DB_PASS=vg://default/db/pass",
             "--token-env",
             "ONCE_TOK",
             "--socket-dir",
@@ -1648,7 +1658,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "secret",
             "set",
             "--title",
-            "Stripe API Key",
+            "stripe-api-key",
             "-g",
             "infra/prod",
             "--value-env",
@@ -1668,7 +1678,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "secret set derived path");
     let sec_v1: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sec_v1["path"], "infra/prod/stripe-api-key");
+    assert_eq!(sec_v1["key"], "infra/prod/stripe-api-key");
 
     let out = run_vg(
         &env,
@@ -1685,8 +1695,39 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "secret reveal v1");
     let sec_rev: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sec_rev["urls"][0], "https://dashboard.stripe.com");
-    assert_eq!(sec_rev["notes"], "primary prod key");
+    assert_eq!(sec_rev["utf8"], "sk_live_v1");
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/stripe-api-key",
+            "--field",
+            "url",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret reveal --field url");
+    assert_eq!(out.stdout, b"https://dashboard.stripe.com");
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/stripe-api-key",
+            "--field",
+            "notes",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret reveal --field notes");
+    assert_eq!(out.stdout, b"primary prod key");
 
     // 2. Secret version history & restore
     assert_ok(
@@ -1745,7 +1786,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "secret version-get 1");
     let ver1_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(ver1_json["notes"], "primary prod key");
+    assert_eq!(ver1_json["utf8"], "sk_live_v1");
 
     assert_ok(
         &run_vg(
@@ -1777,6 +1818,22 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "secret reveal after restore");
     assert_eq!(out.stdout, b"sk_live_v1");
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/stripe-api-key",
+            "--field",
+            "notes",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret reveal --field notes after restore");
+    assert_eq!(out.stdout, b"primary prod key");
 
     // 3. Login non-empty username validation + derived path + version restore
     let bad_login = run_vg(
@@ -1811,7 +1868,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "login",
             "set",
             "--title",
-            "Deploy Account",
+            "deploy-account",
             "-g",
             "infra/prod",
             "--username",
@@ -1825,7 +1882,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "login set v1");
     let login_v1: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(login_v1["path"], "infra/prod/deploy-account");
+    assert_eq!(login_v1["key"], "infra/prod/deploy-account");
 
     assert_ok(
         &run_vg(
@@ -1877,7 +1934,23 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "login reveal restored");
     let login_rev: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(login_rev["username"], "deploy-v1");
+    assert_eq!(login_rev["utf8"], "login-pw-1");
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "login",
+            "reveal",
+            "infra/prod/deploy-account",
+            "--field",
+            "username",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "login reveal --field username after restore");
+    assert_eq!(out.stdout, b"deploy-v1");
 
     // 4. Local keygen (`key generate` & `key import --generate`) + auto `<title>-secret` + `key export`
     let out = run_vg(
@@ -1906,12 +1979,9 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "key generate ed25519");
     let kg_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(kg_json["key"]["path"], "infra/prod/deploy-ssh");
-    assert_eq!(kg_json["key"]["key_kind"], "ed25519");
-    assert_eq!(
-        kg_json["passphrase_secret"]["path"],
-        "infra/prod/deploy-ssh-secret"
-    );
+    assert_eq!(kg_json["name"], "Deploy SSH");
+    assert_eq!(kg_json["key_kind"], "ed25519");
+    let deploy_key_id = kg_json["id"].as_str().unwrap().to_owned();
 
     let ssh_pub_path = dir.path().join("deploy.pub");
     assert_ok(
@@ -1922,9 +1992,11 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
                 "PW",
                 "key",
                 "export",
-                "infra/prod/deploy-ssh",
+                deploy_key_id.as_str(),
                 "--export-file",
                 ssh_pub_path.to_str().unwrap(),
+                "--format",
+                "openssh-public",
             ],
             &[("PW", pw)],
             None,
@@ -1957,10 +2029,10 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "key import --generate x25519");
     let age_json: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(age_json["key"]["path"], "infra/prod/backup-age");
-    assert_eq!(age_json["key"]["key_usage"], "age");
+    assert_eq!(age_json["name"], "Backup Age");
+    assert_eq!(age_json["key_usage"], "age");
 
-    // 5. PFX import/export with auto `<title>-secret` and `--passphrase-secret`
+    // 5. PFX import/export and `--passphrase-secret` linkage
     let ec_body = generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
     let KeyBodyFormat::Unified(ec_u) = ec_body.format else {
         panic!("expected unified EC key");
@@ -2004,12 +2076,8 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "cert import pfx");
     let pfx_imp: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(pfx_imp["certificate"]["path"], "infra/prod/edge-tls");
-    assert_eq!(pfx_imp["key"]["path"], "infra/prod/edge-tls-key");
-    assert_eq!(
-        pfx_imp["passphrase_secret"]["path"],
-        "infra/prod/edge-tls-secret"
-    );
+    assert_eq!(pfx_imp["name"], "Edge TLS");
+    let edge_cert_id = pfx_imp["id"].as_str().unwrap().to_owned();
 
     let reexported_pfx = dir.path().join("edge-out.pfx");
     assert_ok(
@@ -2020,7 +2088,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
                 "PW",
                 "cert",
                 "export",
-                "infra/prod/edge-tls",
+                edge_cert_id.as_str(),
                 "--export-file",
                 reexported_pfx.to_str().unwrap(),
                 "--format",
@@ -2046,7 +2114,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
                 "PW",
                 "cert",
                 "export",
-                "infra/prod/edge-tls",
+                edge_cert_id.as_str(),
                 "--export-file",
                 cert_pem_out.to_str().unwrap(),
                 "--format",
@@ -2077,8 +2145,6 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
         None,
     );
     assert_ok(&out, "create custom-pp");
-    let custom_pp: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let custom_pp_id = custom_pp["id"].as_str().unwrap();
 
     let out = run_vg(
         &env,
@@ -2104,7 +2170,7 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "cert import --passphrase-secret");
     let pfx_custom: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(pfx_custom["linked_passphrase_secret_id"], custom_pp_id);
+    assert_eq!(pfx_custom["name"], "Edge TLS Custom");
 
     let out = run_vg(
         &env,
@@ -2121,7 +2187,8 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     assert_ok(&out, "reveal updated custom-pp");
     assert_eq!(out.stdout, b"pfx-pass-2");
 
-    // 6. `link add passphrase` + `link add login-passkey` + `group rename` cascade
+    // 6. Passkey creation + Mark 2 version-history refusals + `group rename` cascade.
+    // (Mark 2 CLI has no `link` command; `cert link-key` covers key linking.)
     assert_ok(
         &run_vg(
             &env,
@@ -2141,39 +2208,24 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
         ),
         "passkey add",
     );
-    assert_ok(
-        &run_vg(
-            &env,
-            &[
-                "--password-env",
-                "PW",
-                "link",
-                "add",
-                "login-passkey",
-                "infra/prod/deploy-account",
-                "infra/prod/example-pk",
-            ],
-            &[("PW", pw)],
-            None,
-        ),
-        "link add login-passkey",
-    );
     let out = run_vg(
         &env,
         &[
             "--password-env",
             "PW",
-            "link",
+            "passkey",
             "ls",
-            "infra/prod/deploy-account",
+            "--rp",
+            "example.com",
             "--json",
         ],
         &[("PW", pw)],
         None,
     );
-    assert_ok(&out, "link ls");
-    let links_json: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(links_json.iter().any(|l| l["link_kind"] == "login_passkey"));
+    assert_ok(&out, "passkey ls --rp example.com");
+    let example_pks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(example_pks.len(), 1);
+    assert_eq!(example_pks[0]["rp_id"], "example.com");
 
     let out = run_vg(
         &env,
@@ -2182,15 +2234,16 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "PW",
             "cert",
             "versions",
-            "infra/prod/edge-tls",
+            edge_cert_id.as_str(),
             "--json",
         ],
         &[("PW", pw)],
         None,
     );
-    assert_ok(&out, "cert versions");
-    let cert_vers: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(cert_vers.len(), 1);
+    assert!(
+        !out.status.success(),
+        "standalone certificates have no version history in Mark 2"
+    );
 
     let out = run_vg(
         &env,
@@ -2199,16 +2252,17 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "PW",
             "key",
             "version-restore",
-            "infra/prod/deploy-ssh",
+            deploy_key_id.as_str(),
             "1",
             "--json",
         ],
         &[("PW", pw)],
         None,
     );
-    assert_ok(&out, "key version-restore 1");
-    let key_restored: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(key_restored["current_version_num"], 2);
+    assert!(
+        !out.status.success(),
+        "standalone keys have no version history in Mark 2"
+    );
 
     assert_ok(
         &run_vg(
