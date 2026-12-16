@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use neotales_dbapi::{Dialect, IsolationLevel, QueryOptions, RowLimit, TxOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vaelguard_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
@@ -27,11 +28,16 @@ use vaelguard_core::api::{
     SyncSeqResponseDto, VgResolveRequest, VgResolveResponse, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    AuditOutcome, CanonicalSelector, EncryptionMode, FieldKey, FieldStorage, GrantEffect, Id,
-    KeyBytes, SecretBytes, StoreError, Timestamp, VaultCapability, VaultStore, VgAuthority,
-    VgSelector, VgUri, resolve_selector, validate_agent_policy, validate_uuid_v7,
+    ActorKind, AuditOutcome, CanonicalSelector, EncryptionMode, FieldKey, FieldStorage,
+    FieldTypeHint, GrantEffect, Id, KeyBytes, PathSegment, ROOT_UUID, SecretBytes, StoreError,
+    Timestamp, VaultCapability, VaultSecret, VaultStore, VgAuthority, VgSelector, VgUri,
+    resolve_selector, validate_agent_policy, validate_plaintext_url, validate_uuid_v7,
 };
 use vaelguard_remote::{RemoteError, RemoteKind, RemoteStore};
+use vaelguard_store::params::{
+    id as id_param, map_db_error, read_bool, read_i64, read_id, read_opt_id, read_opt_ts, read_ts,
+    read_u64, read_varbinary, varbinary,
+};
 use zeroize::Zeroizing;
 
 use crate::backends::BackendError;
@@ -41,8 +47,8 @@ use crate::vault_state::VaultServerState;
 
 use super::authz::{load_snapshot, require_access};
 use super::common::{
-    authorize_vault, fail, fmt_ts, make_audit_input, map_cas_error, map_store_error, not_found,
-    now_micros, parse_json_bytes, require_scope, secret_reply,
+    authorize_vault, fail, fmt_ts, make_audit_input, map_store_error, not_found, now_micros,
+    parse_json_bytes, require_scope, secret_reply,
 };
 use super::remote_items::{
     audit as remote_audit, list_gate_with_snapshot, remote_error, request as remote_request,
@@ -506,17 +512,34 @@ async fn native_resolve(
     }
 }
 
-fn remote_canonical(selector: Option<&VgSelector>) -> Option<CanonicalSelector> {
+/// Canonical target for a legacy external-backend selector: omitted and
+/// `#value` address the primary value, reserved names keep their reserved
+/// targets, attachments stay attachments, everything else is a custom field.
+fn backend_canonical(selector: Option<&VgSelector>) -> CanonicalSelector {
     match selector {
-        None => None,
-        Some(VgSelector::Attachment(key)) => Some(CanonicalSelector::Attachment(key.clone())),
-        Some(VgSelector::Field(field)) => Some(match field.as_str() {
+        None => CanonicalSelector::Value,
+        Some(VgSelector::Attachment(key)) => CanonicalSelector::Attachment(key.clone()),
+        Some(VgSelector::Field(field)) => match field.as_str() {
             "value" => CanonicalSelector::Value,
             "username" => CanonicalSelector::Username,
             "url" => CanonicalSelector::Url,
             "notes" => CanonicalSelector::Notes,
             _ => CanonicalSelector::CustomField(field.clone()),
-        }),
+        },
+    }
+}
+
+/// Render a canonical selector back as the `VgSelector` to dispatch, so the
+/// exact target that was authorized is the target that is revealed.
+fn canonical_to_vg_selector(canonical: &CanonicalSelector) -> VgSelector {
+    let field = |name: &str| VgSelector::Field(FieldKey::parse(name).expect("valid field key"));
+    match canonical {
+        CanonicalSelector::Value => field("value"),
+        CanonicalSelector::Username => field("username"),
+        CanonicalSelector::Url => field("url"),
+        CanonicalSelector::Notes => field("notes"),
+        CanonicalSelector::CustomField(key) => VgSelector::Field(key.clone()),
+        CanonicalSelector::Attachment(key) => VgSelector::Attachment(key.clone()),
     }
 }
 
@@ -535,32 +558,46 @@ async fn remote_resolve(
     if !in_remotes && !in_backends {
         return not_found();
     }
-    // Policy evaluation BEFORE any remote dispatch.
-    let capability = if matches!(uri.selector(), Some(VgSelector::Attachment(_))) {
-        AccessCapability::DownloadAttachment
-    } else {
-        AccessCapability::RevealField
-    };
-    let mut request = native_request_for_remote(mount_name, uri, capability, caller.scope_id);
-    request.selector = remote_canonical(uri.selector());
-    if let Err(resp) = require_access(state, caller, &request, EmptyPolicy::Deny).await {
-        return resp;
-    }
-    let canonical_target = match uri.selector() {
-        Some(selector) => selector.to_string(),
-        None => "value".to_owned(),
-    };
+
     if in_remotes {
+        // Acquire the driver first: constructing a DB-KDBX driver wrapper
+        // performs no decryption, and `canonicalize_selector` is pure (no
+        // I/O, network, or decryption), so ambiguous KDBX aliases fail
+        // closed with 400 before any policy evaluation or decryption.
         let driver = match remote_store_entry(state, caller, mount_name).await {
             Ok(d) => d,
             Err(resp) => return resp,
         };
+        let canonical = match driver.canonicalize_selector(uri.selector()) {
+            Ok(c) => c,
+            Err(RemoteError::Unsupported) => {
+                return fail(StatusCode::BAD_REQUEST, "unsupported_selector");
+            }
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        };
+        let capability = if matches!(canonical, CanonicalSelector::Attachment(_)) {
+            AccessCapability::DownloadAttachment
+        } else {
+            AccessCapability::RevealField
+        };
+        let mut request = native_request_for_remote(mount_name, uri, capability, caller.scope_id);
+        // NEVER `None`: an omitted selector canonicalizes to `Value`, so a
+        // `field_keys: ["value"]` deny still matches and blocks the reveal.
+        request.selector = Some(canonical.clone());
+        if let CanonicalSelector::CustomField(field_key) = &canonical {
+            request.field_key = Some(field_key.clone());
+        }
+        if let Err(resp) = require_access(state, caller, &request, EmptyPolicy::Deny).await {
+            return resp;
+        }
+        let canonical_target = canonical.to_string();
+        let dispatched = canonical_to_vg_selector(&canonical);
         let bytes = match driver
             .reveal_selector(
                 RemoteKind::Secret,
                 caller.scope_id,
                 uri.key(),
-                uri.selector(),
+                Some(&dispatched),
             )
             .await
         {
@@ -598,14 +635,38 @@ async fn remote_resolve(
         };
         return secret_reply(StatusCode::OK, &dto, 16384);
     }
-    // External backend adapter: primary value or a named field only.
-    if matches!(uri.selector(), Some(VgSelector::Attachment(_))) {
+
+    // Legacy external backend (`ExternalSecretBackend`).
+    let canonical = backend_canonical(uri.selector());
+    let capability = if matches!(canonical, CanonicalSelector::Attachment(_)) {
+        AccessCapability::DownloadAttachment
+    } else {
+        AccessCapability::RevealField
+    };
+    let mut request = native_request_for_remote(mount_name, uri, capability, caller.scope_id);
+    request.selector = Some(canonical.clone());
+    if let CanonicalSelector::CustomField(field_key) = &canonical {
+        request.field_key = Some(field_key.clone());
+    }
+    if let Err(resp) = require_access(state, caller, &request, EmptyPolicy::Deny).await {
+        return resp;
+    }
+    // Attachments are never served by legacy backends; authorization above
+    // still runs first so an ungranted caller sees a generic 403.
+    if matches!(canonical, CanonicalSelector::Attachment(_)) {
         return fail(StatusCode::BAD_REQUEST, "unsupported_selector");
     }
     let Some(backend) = state.backends.get(mount_name) else {
         return not_found();
     };
-    let field = uri.selector().map(|s| s.key_str().to_owned());
+    // Dispatch the exact canonical field. The backend `field` parameter's
+    // `None` is the primary-value representation, so an omitted selector
+    // (canonical `Value`) dispatches as `None`, while an explicit `#value`
+    // dispatches as `"value"` exactly as before.
+    let field: Option<String> = match &canonical {
+        CanonicalSelector::Value => uri.selector().map(|_| CanonicalSelector::Value.to_string()),
+        other => Some(other.to_string()),
+    };
     let value = match backend.resolve(uri.key().as_str(), field.as_deref()).await {
         Ok(v) => v,
         Err(BackendError::NotFound) => return not_found(),
@@ -636,7 +697,7 @@ async fn remote_resolve(
     }
     let dto = VgResolveResponse {
         uri: uri.to_string(),
-        canonical_target,
+        canonical_target: canonical.to_string(),
         key: uri.key().as_str().to_owned(),
         value_text: Some(WireSecretText::from_str_slice(&value)),
         ..Default::default()
@@ -700,6 +761,198 @@ fn facet_add(map: &mut BTreeMap<String, usize>, key: &str) {
     *map.entry(key.to_owned()).or_insert(0) += 1;
 }
 
+fn db_response(err: neotales_dbapi::DbError) -> Response {
+    map_store_error(map_db_error(err))
+}
+
+/// Non-ciphertext `vault_secret` projection for search. Ciphertext columns
+/// (`value_cipher`, `notes_cipher`) are never selected on this surface.
+struct SearchSecretMeta {
+    id: Id,
+    vault_id: Id,
+    group_id: Option<Id>,
+    leaf_key: PathSegment,
+    secret_type: String,
+    template_revision: i64,
+    url: Option<String>,
+    url_origin: Option<vaelguard_core::UrlOrigin>,
+    username: Option<String>,
+    icon_id: Option<String>,
+    sort_order: i64,
+    disabled: bool,
+    expires_at: Option<Timestamp>,
+    deleted_at: Option<Timestamp>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    row_version: u64,
+    has_notes: bool,
+}
+
+impl SearchSecretMeta {
+    /// Authz-only projection: cipher fields are empty placeholders and are
+    /// never persisted, decrypted, or serialized from search.
+    fn authz_secret(&self) -> VaultSecret {
+        VaultSecret {
+            id: self.id,
+            vault_id: self.vault_id,
+            group_id: self.group_id,
+            group_slot: self.group_id.unwrap_or(ROOT_UUID),
+            leaf_key: self.leaf_key.clone(),
+            secret_type: self.secret_type.clone(),
+            template_revision: self.template_revision,
+            url: self.url.clone(),
+            url_origin: self.url_origin.clone(),
+            username: self.username.clone(),
+            sort_order: self.sort_order,
+            icon_id: self.icon_id.clone(),
+            row_version: self.row_version,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            deleted_at: self.deleted_at,
+            expires_at: self.expires_at,
+            disabled: self.disabled,
+            created_by_kind: ActorKind::System,
+            created_by_id: None,
+            updated_by_kind: ActorKind::System,
+            updated_by_id: None,
+            value_cipher: Vec::new(),
+            value_seal_id: ROOT_UUID,
+            value_key_id: ROOT_UUID,
+            value_outer_key_id: None,
+            notes_cipher: self.has_notes.then(Vec::new),
+            notes_seal_id: None,
+            notes_key_id: None,
+            notes_outer_key_id: None,
+        }
+    }
+}
+
+/// Metadata-only secret rows for one vault via `state.ext.pool` (never reads
+/// `value_cipher` or `notes_cipher`).
+async fn list_search_secret_metas(
+    state: &VaultServerState,
+    vault_id: Id,
+    include_trashed: bool,
+) -> Result<Vec<SearchSecretMeta>, Response> {
+    let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)
+        .ok_or_else(|| map_store_error(StoreError::Unsupported))?;
+    let mut session = state.ext.pool.acquire_async().await.map_err(db_response)?;
+    let transaction = session
+        .begin_async(TxOptions::new().with_isolation(
+            (state.ext.dialect == Dialect::Postgres).then_some(IsolationLevel::RepeatableRead),
+        ))
+        .await
+        .map_err(db_response)?;
+    let mut tx = vaelguard_store::DialectTx::from_transaction(dialect, transaction);
+    let sql = if include_trashed {
+        "SELECT id, vault_id, group_id, leaf_key, secret_type, template_revision, url, url_origin, username, icon_id, sort_order, disabled, expires_at, deleted_at, created_at, updated_at, row_version, CASE WHEN notes_seal_id IS NOT NULL THEN 1 ELSE 0 END AS has_notes FROM vault_secret WHERE vault_id = ?1 ORDER BY group_slot ASC, sort_order ASC, id ASC"
+    } else {
+        "SELECT id, vault_id, group_id, leaf_key, secret_type, template_revision, url, url_origin, username, icon_id, sort_order, disabled, expires_at, deleted_at, created_at, updated_at, row_version, CASE WHEN notes_seal_id IS NOT NULL THEN 1 ELSE 0 END AS has_notes FROM vault_secret WHERE vault_id = ?1 AND deleted_at IS NULL ORDER BY group_slot ASC, sort_order ASC, id ASC"
+    };
+    let limit = RowLimit::new(16384, 16 * 1024 * 1024).map_err(db_response)?;
+    let options = QueryOptions::new()
+        .bind_all(&[id_param(vault_id)])
+        .indexed([])
+        .limit(limit);
+    let rows = tx
+        .fetch_all_async(sql, options)
+        .await
+        .map_err(db_response)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let leaf_raw = read_varbinary(row, "leaf_key").map_err(map_store_error)?;
+        let leaf_key =
+            PathSegment::parse(&leaf_raw).map_err(|_| map_store_error(StoreError::Corrupt))?;
+        let url_origin = match vaelguard_store::params::read_opt_varbinary(row, "url_origin")
+            .map_err(map_store_error)?
+        {
+            Some(raw) => Some(
+                validate_plaintext_url(&raw)
+                    .map_err(|_| map_store_error(StoreError::Corrupt))?
+                    .ok_or_else(|| map_store_error(StoreError::Corrupt))?,
+            ),
+            None => None,
+        };
+        out.push(SearchSecretMeta {
+            id: read_id(row, "id").map_err(map_store_error)?,
+            vault_id: read_id(row, "vault_id").map_err(map_store_error)?,
+            group_id: read_opt_id(row, "group_id").map_err(map_store_error)?,
+            leaf_key,
+            secret_type: row.read("secret_type").map_err(db_response)?,
+            template_revision: read_i64(row, "template_revision").map_err(map_store_error)?,
+            url: row.read("url").map_err(db_response)?,
+            url_origin,
+            username: row.read("username").map_err(db_response)?,
+            icon_id: row.read("icon_id").map_err(db_response)?,
+            sort_order: read_i64(row, "sort_order").map_err(map_store_error)?,
+            disabled: read_bool(row, "disabled").map_err(map_store_error)?,
+            expires_at: read_opt_ts(row, "expires_at").map_err(map_store_error)?,
+            deleted_at: read_opt_ts(row, "deleted_at").map_err(map_store_error)?,
+            created_at: read_ts(row, "created_at").map_err(map_store_error)?,
+            updated_at: read_ts(row, "updated_at").map_err(map_store_error)?,
+            row_version: read_u64(row, "row_version").map_err(map_store_error)?,
+            has_notes: read_i64(row, "has_notes").map_err(map_store_error)? != 0,
+        });
+    }
+    tx.commit_async().await.map_err(db_response)?;
+    Ok(out)
+}
+
+/// Non-ciphertext `vault_secret_field` metadata for one secret's `passkey`
+/// field (never reads `plain_value` or `sealed_value`).
+struct SearchFieldMeta {
+    field_id: Id,
+    field_key: FieldKey,
+}
+
+async fn passkey_field_meta(
+    state: &VaultServerState,
+    vault_id: Id,
+    secret_id: Id,
+) -> Result<Option<SearchFieldMeta>, Response> {
+    let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)
+        .ok_or_else(|| map_store_error(StoreError::Unsupported))?;
+    let mut session = state.ext.pool.acquire_async().await.map_err(db_response)?;
+    let transaction = session
+        .begin_async(TxOptions::new().with_isolation(
+            (state.ext.dialect == Dialect::Postgres).then_some(IsolationLevel::RepeatableRead),
+        ))
+        .await
+        .map_err(db_response)?;
+    let mut tx = vaelguard_store::DialectTx::from_transaction(dialect, transaction);
+    let sql = "SELECT secret_id, field_id, field_key, type_hint FROM vault_secret_field WHERE vault_id = ?1 AND secret_id = ?2 AND field_key = ?3";
+    let limit = RowLimit::new(4, 64 * 1024).map_err(db_response)?;
+    let options = QueryOptions::new()
+        .bind_all(&[
+            id_param(vault_id),
+            id_param(secret_id),
+            varbinary("passkey"),
+        ])
+        .indexed([])
+        .limit(limit);
+    let rows = tx
+        .fetch_all_async(sql, options)
+        .await
+        .map_err(db_response)?;
+    let mut found = None;
+    if let Some(row) = rows.first() {
+        let _secret_id = read_id(row, "secret_id").map_err(map_store_error)?;
+        let field_id = read_id(row, "field_id").map_err(map_store_error)?;
+        let key_raw = read_varbinary(row, "field_key").map_err(map_store_error)?;
+        let field_key =
+            FieldKey::parse(&key_raw).map_err(|_| map_store_error(StoreError::Corrupt))?;
+        let hint_raw: String = row.read("type_hint").map_err(db_response)?;
+        let _type_hint =
+            FieldTypeHint::parse(&hint_raw).map_err(|_| map_store_error(StoreError::Corrupt))?;
+        found = Some(SearchFieldMeta {
+            field_id,
+            field_key,
+        });
+    }
+    tx.commit_async().await.map_err(db_response)?;
+    Ok(found)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn search_handler(
     State(state): State<VaultServerState>,
@@ -753,14 +1006,11 @@ pub(super) async fn search_handler(
                 Some(AccessKind::Cert | AccessKind::Key | AccessKind::Pki | AccessKind::Jit)
             );
             if kind_allows_secrets {
-                let secrets = match state
-                    .vault_store
-                    .list_secrets(caller.scope_id, vault.id, include_trashed)
-                    .await
-                {
-                    Ok(s) => s,
-                    Err(err) => return map_store_error(err),
-                };
+                let secrets =
+                    match list_search_secret_metas(&state, vault.id, include_trashed).await {
+                        Ok(s) => s,
+                        Err(resp) => return resp,
+                    };
                 for secret in &secrets {
                     if let Some(status) = &query.status
                         && secret_status(
@@ -813,28 +1063,6 @@ pub(super) async fn search_handler(
                             }
                         }
                     }
-                    match query.kind {
-                        Some(AccessKind::Login) if secret.secret_type != "login" => continue,
-                        Some(AccessKind::Note)
-                            if secret.secret_type != "login" || secret.notes_cipher.is_none() =>
-                        {
-                            continue;
-                        }
-                        Some(AccessKind::Passkey) => {
-                            let fields = match state
-                                .vault_store
-                                .list_secret_fields(caller.scope_id, vault.id, secret.id)
-                                .await
-                            {
-                                Ok(f) => f,
-                                Err(err) => return map_store_error(err),
-                            };
-                            if !fields.iter().any(|f| f.field_key.as_str() == "passkey") {
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
                     let tags = match state
                         .vault_store
                         .list_secret_tags(caller.scope_id, vault.id, secret.id)
@@ -852,7 +1080,55 @@ pub(super) async fn search_handler(
                             continue;
                         }
                     }
-                    let key_str = key_string_for(secret, &prefixes);
+                    match query.kind {
+                        Some(AccessKind::Login) if secret.secret_type != "login" => continue,
+                        Some(AccessKind::Note)
+                            if secret.secret_type != "login" || !secret.has_notes =>
+                        {
+                            continue;
+                        }
+                        Some(AccessKind::Passkey) => {
+                            let passkey_field =
+                                match passkey_field_meta(&state, vault.id, secret.id).await {
+                                    Ok(f) => f,
+                                    Err(resp) => return resp,
+                                };
+                            let Some(passkey_field) = passkey_field else {
+                                continue;
+                            };
+                            // Authorize the canonical passkey field target
+                            // BEFORE it can affect hits/total/facets, so a
+                            // field-level deny excludes this secret entirely.
+                            let authz_secret = secret.authz_secret();
+                            let field_allowed = match secret_cap_allowed(
+                                &state,
+                                &caller,
+                                vault,
+                                Some(&authz_secret),
+                                secret_key_for(&authz_secret, &prefixes),
+                                &tags,
+                                AccessCapability::ReadMetadata,
+                                VaultCapability::ReadMetadata,
+                                Some(CanonicalSelector::CustomField(
+                                    passkey_field.field_key.clone(),
+                                )),
+                                Some(passkey_field.field_id),
+                                &snapshot,
+                                now,
+                            )
+                            .await
+                            {
+                                Ok(a) => a,
+                                Err(resp) => return resp,
+                            };
+                            if !field_allowed {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let authz_secret = secret.authz_secret();
+                    let key_str = key_string_for(&authz_secret, &prefixes);
                     let mut matched: Vec<String> = Vec::new();
                     for (label, hay) in [
                         ("key", key_str.as_str()),
@@ -874,8 +1150,8 @@ pub(super) async fn search_handler(
                         &state,
                         &caller,
                         vault,
-                        Some(secret),
-                        secret_key_for(secret, &prefixes),
+                        Some(&authz_secret),
+                        secret_key_for(&authz_secret, &prefixes),
                         &tags,
                         AccessCapability::ReadMetadata,
                         VaultCapability::ReadMetadata,
@@ -1577,7 +1853,7 @@ pub(super) async fn delete_agent_policy_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -1824,6 +2100,6 @@ pub(super) async fn delete_agent_token_handler(
         .await
     {
         Ok(()) => Json(serde_json::json!({ "revoked": true })).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }

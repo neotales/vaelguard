@@ -756,3 +756,128 @@ async fn authorized_facets_and_backend_hits_never_count_unauthorized_items() {
     assert_eq!(total(&bob.search("?backend=remote1").await), 0);
     assert_eq!(total(&bob.search("").await), 0);
 }
+
+#[tokio::test]
+async fn passkey_search_excludes_secret_whose_passkey_field_is_denied() {
+    let (_dir, built) = boot("search-passkey.sqlite", Vec::new()).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+
+    // Root policy bound to the admin caller first.
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"root","bind_caller":true,
+                "document":{"version":1,"rules":[
+                    policy_rule("allow", json!(["*"]), &["admin","read_metadata","reveal_field","write","delete","download_attachment","read_history","ssh_sign","manage_access_tags","share"])
+                ]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            Some(json!({"slug":"alpha","name":"Alpha"})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"passkey-item","secret_type":"login","username":"pk-user",
+            "value":b64_text("pk-secret-value"),
+            "fields":[{"name":"passkey","type_hint":"passkey","encrypted":true,"value":"passkey-credential-fixture"}]
+        }),
+    )
+    .await;
+    let secret_id = secret["secret"]["id"].as_str().unwrap().to_owned();
+
+    // Admin (root allow) sees the passkey hit.
+    let admin_pk = admin.search("?kind=passkey").await;
+    assert_eq!(total(&admin_pk), 1, "{admin_pk}");
+    assert_eq!(hit_keys(&admin_pk), ["passkey-item"]);
+
+    // Alice: general read_metadata on the secret, but an explicit
+    // field-level deny on the canonical `passkey` custom field.
+    let alice_id = create_user(&mut admin, "alice@example.test").await;
+    let allow_policy = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"alice-read",
+                "document":{"version":1,"rules":[
+                    {
+                        "effect":"allow","targets":["*"],"entry_ids":[secret_id],
+                        "path_patterns":[],"kinds":["secret"],
+                        "capabilities":["read_metadata"],"secret_ids":[],"secret_types":[],
+                        "all_tags":[],"field_keys":[],"field_ids":[]
+                    }
+                ]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/v1/policies/{}/bindings",
+                allow_policy["id"].as_str().unwrap()
+            ),
+            Some(json!({"principal_kind":"user","principal_id":alice_id})),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut deny_rule = policy_rule("deny", json!(["*"]), &["read_metadata"]);
+    deny_rule["entry_ids"] = json!([secret_id]);
+    deny_rule["field_keys"] = json!(["passkey"]);
+    let deny_policy = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"alice-passkey-deny",
+                "document":{"version":1,"rules":[deny_rule]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/v1/policies/{}/bindings",
+                deny_policy["id"].as_str().unwrap()
+            ),
+            Some(json!({"principal_kind":"user","principal_id":alice_id})),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    let mut alice = Client::new(built.router.clone());
+    alice.login("alice@example.test").await;
+    // General metadata search still sees the secret...
+    let general = alice.search("?vault=alpha").await;
+    assert_eq!(total(&general), 1, "{general}");
+    // ...but kind=passkey must authorize the passkey field target first:
+    // zero hits, zero total, and empty facets.
+    let pk = alice.search("?kind=passkey").await;
+    assert_eq!(total(&pk), 0, "{pk}");
+    assert_eq!(pk["hits"].as_array().unwrap().as_slice(), &[] as &[Value]);
+    for facet_name in ["secret_types", "tags", "vaults", "kinds"] {
+        assert_eq!(
+            pk["facets"][facet_name].as_object().unwrap().len(),
+            0,
+            "{facet_name}: {pk}"
+        );
+    }
+    assert!(!pk.to_string().contains("passkey-item"));
+}

@@ -49,9 +49,9 @@ use crate::vault_state::VaultServerState;
 use super::authz::{PolicySnapshot, load_snapshot, native_request, require_tag_mutation_access};
 use super::common::{
     eval_grant_request, fail, fmt_ts, get_cached_key, is_vault_owner, make_audit_input,
-    map_cas_error, map_store_error, not_found, now_micros, parse_json_bytes,
-    parse_optional_row_version, record_denied_audit, require_scope, resolve_expected_row_version,
-    resolve_if_match_row_version, secret_reply,
+    map_store_error, not_found, now_micros, parse_json_bytes, parse_optional_row_version,
+    record_denied_audit, require_scope, resolve_expected_row_version, resolve_if_match_row_version,
+    secret_reply,
 };
 use vaelguard_core::SecretBytes;
 
@@ -1482,18 +1482,18 @@ pub(super) async fn create_secret_handler(
                     Ok(v) => v,
                     Err(resp) => return resp,
                 };
-            let plain: Vec<u8> = req
+            let plain: &[u8] = req
                 .value
                 .as_ref()
-                .map_or_else(Vec::new, |v| v.as_secret().expose().to_vec());
+                .map_or(&[][..], |v| v.as_secret().expose());
             if plain.len() > MAX_PAYLOAD_BYTES {
                 return fail(StatusCode::BAD_REQUEST, "invalid_input");
             }
-            if let Err(resp) = check_primary_value(&template, &plain) {
+            if let Err(resp) = check_primary_value(&template, plain) {
                 return resp;
             }
             let encoded =
-                match Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(&plain))) {
+                match Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(plain))) {
                     Ok(e) => e,
                     Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
                 };
@@ -1668,10 +1668,10 @@ pub(super) async fn create_secret_handler(
 
     // SSH public-key parity (server-sealed only).
     if is_ssh && vault.encryption_mode == EncryptionMode::ServerSealed {
-        let plain_value: Vec<u8> = req
+        let plain_value: &[u8] = req
             .value
             .as_ref()
-            .map_or_else(Vec::new, |v| v.as_secret().expose().to_vec());
+            .map_or(&[][..], |v| v.as_secret().expose());
         let passphrase = ssh_passphrase_text(&req.fields);
         let passphrase_bytes: Option<&[u8]> =
             passphrase.map(str::as_bytes).filter(|b| !b.is_empty());
@@ -1681,7 +1681,7 @@ pub(super) async fn create_secret_handler(
             .find(|f| f.name == "public_key")
             .and_then(|f| f.value.as_ref())
             .map(|v| v.as_secret().as_str().to_owned());
-        match derive_ssh_wire(&plain_value, passphrase_bytes) {
+        match derive_ssh_wire(plain_value, passphrase_bytes) {
             Ok((line, wire)) => {
                 if let Some(supplied_line) = &supplied {
                     let matches = vaelguard_seal::openssh_public_key_matches(supplied_line, &wire)
@@ -2457,15 +2457,15 @@ pub(super) async fn update_secret_handler(
                 SecretFieldUpdateDto::Set(dto) if dto.name == "passphrase" => dto
                     .value
                     .as_ref()
-                    .map(|v| v.as_secret().as_str().to_owned()),
+                    .map(|v| Zeroizing::new(v.as_secret().as_str().to_owned())),
                 _ => None,
             });
             let value_changed = req.value.is_some();
             let has_public = rows.iter().any(|r| r.field_key.as_str() == "public_key");
             if public_set.is_some() || !has_public || value_changed || passphrase_set.is_some() {
                 // Effective private key bytes.
-                let effective_value: Vec<u8> = if let Some(v) = req.value.as_ref() {
-                    v.as_secret().expose().to_vec()
+                let effective_value: Zeroizing<Vec<u8>> = if let Some(v) = req.value.as_ref() {
+                    Zeroizing::new(v.as_secret().expose().to_vec())
                 } else {
                     match decrypt_value_cell(
                         &state,
@@ -2481,64 +2481,67 @@ pub(super) async fn update_secret_handler(
                     )
                     .await
                     {
-                        Ok(b) => b.expose().to_vec(),
+                        Ok(b) => Zeroizing::new(b.expose().to_vec()),
                         Err(resp) => return resp,
                     }
                 };
                 // Effective passphrase (plaintext only on server-sealed).
-                let effective_passphrase: Option<Vec<u8>> = if let Some(p) = &passphrase_set {
-                    if p.is_empty() {
-                        None
-                    } else {
-                        Some(p.as_bytes().to_vec())
-                    }
-                } else if let Some(f) = existing_fields
-                    .iter()
-                    .find(|f| f.field_key.as_str() == "passphrase")
-                {
-                    if f.storage == FieldStorage::Plain {
-                        f.plain_value
-                            .as_ref()
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.as_bytes().to_vec())
-                    } else if let (Some(cipher), Some(seal), Some(kid)) =
-                        (&f.sealed_value, f.seal_id, f.key_id)
+                let effective_passphrase: Option<Zeroizing<Vec<u8>>> =
+                    if let Some(p) = &passphrase_set {
+                        if p.is_empty() {
+                            None
+                        } else {
+                            Some(Zeroizing::new(p.as_bytes().to_vec()))
+                        }
+                    } else if let Some(f) = existing_fields
+                        .iter()
+                        .find(|f| f.field_key.as_str() == "passphrase")
                     {
-                        match decrypt_field_cell(
-                            &state,
-                            caller.scope_id,
-                            &vault,
-                            &kek,
-                            &mut cache,
-                            secret_id,
-                            f.field_id,
-                            cipher,
-                            seal,
-                            kid,
-                            f.outer_key_id,
-                        )
-                        .await
+                        if f.storage == FieldStorage::Plain {
+                            f.plain_value
+                                .as_ref()
+                                .filter(|s| !s.is_empty())
+                                .map(|s| Zeroizing::new(s.as_bytes().to_vec()))
+                        } else if let (Some(cipher), Some(seal), Some(kid)) =
+                            (&f.sealed_value, f.seal_id, f.key_id)
                         {
-                            Ok(b) => {
-                                if b.is_empty() {
-                                    None
-                                } else {
-                                    Some(b.expose().to_vec())
+                            match decrypt_field_cell(
+                                &state,
+                                caller.scope_id,
+                                &vault,
+                                &kek,
+                                &mut cache,
+                                secret_id,
+                                f.field_id,
+                                cipher,
+                                seal,
+                                kid,
+                                f.outer_key_id,
+                            )
+                            .await
+                            {
+                                Ok(b) => {
+                                    if b.is_empty() {
+                                        None
+                                    } else {
+                                        Some(Zeroizing::new(b.expose().to_vec()))
+                                    }
                                 }
+                                Err(resp) => return resp,
                             }
-                            Err(resp) => return resp,
+                        } else {
+                            None
                         }
                     } else {
                         None
-                    }
-                } else {
-                    None
-                };
-                let (line, wire) =
-                    match derive_ssh_wire(&effective_value, effective_passphrase.as_deref()) {
-                        Ok(v) => v,
-                        Err(resp) => return resp,
                     };
+                let (line, wire) = match derive_ssh_wire(
+                    &effective_value,
+                    effective_passphrase.as_deref().map(|v| &**v),
+                ) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
                 if let Some(supplied_line) = &public_set {
                     let matches = vaelguard_seal::openssh_public_key_matches(supplied_line, &wire)
                         .unwrap_or(false);
@@ -2564,15 +2567,25 @@ pub(super) async fn update_secret_handler(
                         line,
                     );
                 } else {
-                    let (label, sort_order) = match template.field("public_key") {
-                        Some(def) => (Some(def.label.clone()), def.sort_order),
-                        None => (Some("Public Key".to_owned()), 0),
+                    // No public_key row in the replacement set: preserve the
+                    // existing row's immutable field_id when one exists.
+                    let existing_public = existing_fields
+                        .iter()
+                        .find(|f| f.field_key.as_str() == "public_key");
+                    let (label, sort_order, field_id) = if let Some(old) = existing_public {
+                        (old.label.clone(), old.sort_order, old.field_id)
+                    } else {
+                        let (label, sort_order) = match template.field("public_key") {
+                            Some(def) => (Some(def.label.clone()), def.sort_order),
+                            None => (Some("Public Key".to_owned()), 0),
+                        };
+                        (label, sort_order, Id::now_v7())
                     };
                     aggregate += line.len();
                     rows.push(VaultSecretField::plain(
                         vault_id,
                         secret_id,
-                        Id::now_v7(),
+                        field_id,
                         FieldKey::parse("public_key").expect("valid"),
                         label,
                         FieldTypeHint::SshPublicKey,
@@ -2581,6 +2594,119 @@ pub(super) async fn update_secret_handler(
                     ));
                 }
             }
+        }
+        if let Err(resp) = check_field_counts(&rows) {
+            return resp;
+        }
+        if let Err(resp) = check_aggregate_fields(aggregate) {
+            return resp;
+        }
+        if let Err(resp) = check_required_custom_fields(&template, &rows) {
+            return resp;
+        }
+        final_fields = Some(rows);
+    } else if new_type == "ssh"
+        && vault.encryption_mode == EncryptionMode::ServerSealed
+        && req.value.is_some()
+    {
+        // SSH rotation with `fields: None`: the field list is otherwise
+        // untouched by the store, so public_key would go stale. Re-derive it
+        // from the new value + effective passphrase and replace the whole
+        // field set, preserving the existing public_key row's field_id.
+        let mut rows: Vec<VaultSecretField> = existing_fields.clone();
+        let mut aggregate: usize = 0;
+        for f in &rows {
+            if let Some(plain) = &f.plain_value {
+                aggregate += plain.len();
+            }
+        }
+        let effective_value: Zeroizing<Vec<u8>> = Zeroizing::new(
+            req.value
+                .as_ref()
+                .map_or_else(Vec::new, |v| v.as_secret().expose().to_vec()),
+        );
+        let effective_passphrase: Option<Zeroizing<Vec<u8>>> = if let Some(f) = existing_fields
+            .iter()
+            .find(|f| f.field_key.as_str() == "passphrase")
+        {
+            if f.storage == FieldStorage::Plain {
+                f.plain_value
+                    .as_ref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Zeroizing::new(s.as_bytes().to_vec()))
+            } else if let (Some(cipher), Some(seal), Some(kid)) =
+                (&f.sealed_value, f.seal_id, f.key_id)
+            {
+                match decrypt_field_cell(
+                    &state,
+                    caller.scope_id,
+                    &vault,
+                    &kek,
+                    &mut cache,
+                    secret_id,
+                    f.field_id,
+                    cipher,
+                    seal,
+                    kid,
+                    f.outer_key_id,
+                )
+                .await
+                {
+                    Ok(b) => {
+                        if b.is_empty() {
+                            None
+                        } else {
+                            Some(Zeroizing::new(b.expose().to_vec()))
+                        }
+                    }
+                    Err(resp) => return resp,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (line, _wire) = match derive_ssh_wire(
+            &effective_value,
+            effective_passphrase.as_deref().map(|v| &**v),
+        ) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| r.field_key.as_str() == "public_key")
+        {
+            let old = &rows[pos];
+            aggregate = aggregate.saturating_sub(old.plain_value.as_ref().map_or(0, String::len));
+            aggregate += line.len();
+            rows[pos] = VaultSecretField::plain(
+                vault_id,
+                secret_id,
+                old.field_id,
+                old.field_key.clone(),
+                old.label.clone(),
+                FieldTypeHint::SshPublicKey,
+                old.sort_order,
+                line,
+            );
+        } else {
+            let (label, sort_order) = match template.field("public_key") {
+                Some(def) => (Some(def.label.clone()), def.sort_order),
+                None => (Some("Public Key".to_owned()), 0),
+            };
+            aggregate += line.len();
+            rows.push(VaultSecretField::plain(
+                vault_id,
+                secret_id,
+                Id::now_v7(),
+                FieldKey::parse("public_key").expect("valid"),
+                label,
+                FieldTypeHint::SshPublicKey,
+                sort_order,
+                line,
+            ));
         }
         if let Err(resp) = check_field_counts(&rows) {
             return resp;
@@ -2790,7 +2916,7 @@ pub(super) async fn delete_secret_handler(
     };
     match result {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -2878,7 +3004,7 @@ pub(super) async fn restore_secret_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -3462,6 +3588,18 @@ pub(super) async fn ssh_sign_handler(
         Ok(f) => f,
         Err(err) => return map_store_error(err),
     };
+    // Mandatory stored plaintext `public_key` parity: signing is refused
+    // unless the secret carries a non-empty plaintext public_key field, and
+    // that exact stored line is passed to `sign_ssh_message` as the expected
+    // public key (never derived silently here, never optional).
+    let stored_public_key: String =
+        match fields.iter().find(|f| f.field_key.as_str() == "public_key") {
+            Some(f) if f.storage == FieldStorage::Plain => match &f.plain_value {
+                Some(v) if !v.trim().is_empty() => v.clone(),
+                _ => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
+            },
+            _ => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        };
     let mut cache: DekCache = HashMap::new();
     let private_bytes = match decrypt_value_cell(
         &state,
@@ -3521,49 +3659,11 @@ pub(super) async fn ssh_sign_handler(
             }
         }
     }
-    let mut public_key_opt: Option<String> = None;
-    if let Some(f) = fields.iter().find(|f| f.field_key.as_str() == "public_key") {
-        if f.storage == FieldStorage::Plain {
-            public_key_opt = f.plain_value.clone();
-        } else if let (Some(cipher), Some(fseal), Some(fkey)) =
-            (&f.sealed_value, f.seal_id, f.key_id)
-        {
-            match decrypt_field_cell(
-                &state,
-                caller.scope_id,
-                &vault,
-                &kek,
-                &mut cache,
-                secret_id,
-                f.field_id,
-                cipher,
-                fseal,
-                fkey,
-                f.outer_key_id,
-            )
-            .await
-            {
-                Ok(b) => {
-                    if let Ok(s) = String::from_utf8(b.expose().to_vec()) {
-                        public_key_opt = Some(s);
-                    } else {
-                        private_pem.zeroize();
-                        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                    }
-                }
-                Err(resp) => {
-                    private_pem.zeroize();
-                    return resp;
-                }
-            }
-        }
-    }
-
     let passphrase_ref: Option<&[u8]> = passphrase_buf.as_deref().map(|v| &**v);
     let sign_result = vaelguard_seal::sign_ssh_message(
         &private_pem,
         passphrase_ref,
-        public_key_opt.as_deref(),
+        &stored_public_key,
         &req.data.0,
         fips_mode(),
     );
@@ -3680,7 +3780,7 @@ pub(super) async fn get_icon_handler(
                     .status(StatusCode::OK)
                     .header(header::CONTENT_TYPE, "image/png")
                     .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-                    .header(header::CACHE_CONTROL, "public, max-age=300")
+                    .header(header::CACHE_CONTROL, "private, no-store")
                     .body(axum::body::Body::from(png))
                     .expect("icon response");
                 response.headers_mut().insert(

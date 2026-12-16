@@ -33,8 +33,8 @@ use crate::vault_state::VaultServerState;
 
 use super::authz::load_snapshot;
 use super::common::{
-    check_if_match, fail, fmt_ts, make_audit_input, map_cas_error, map_store_error, not_found,
-    now_micros, parse_json_bytes, record_denied_audit, require_scope, resolve_expected_row_version,
+    check_if_match, fail, fmt_ts, make_audit_input, map_store_error, not_found, now_micros,
+    parse_json_bytes, record_denied_audit, require_scope, resolve_expected_row_version,
     resolve_if_match_row_version, secret_reply,
 };
 use super::secrets::{
@@ -258,7 +258,7 @@ pub(super) async fn put_field_handler(
         )
         .await
     {
-        return map_cas_error(err);
+        return map_store_error(err);
     }
     let reloaded = match load_secret_row(&state, &caller, vault_id, secret_id).await {
         Ok(s) => s,
@@ -357,7 +357,10 @@ pub(super) async fn delete_field_handler(
         return not_found();
     };
     let field_id = existing.field_id;
-    let body_expected = super::common::parse_optional_row_version(&body).unwrap_or(None);
+    let body_expected = match super::common::parse_optional_row_version(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let expected = match resolve_if_match_row_version(&headers, body_expected, secret.row_version) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -386,7 +389,7 @@ pub(super) async fn delete_field_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -545,9 +548,6 @@ pub(super) async fn reveal_field_handler(
     if secret.deleted_at.is_some() {
         return not_found();
     }
-    if secret.disabled {
-        return fail(StatusCode::FORBIDDEN, "forbidden");
-    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -655,6 +655,12 @@ pub(super) async fn reveal_field_handler(
     .await
     {
         return resp;
+    }
+
+    // Disabled check AFTER authorization: unauthorized callers already
+    // received a uniform 404 above, so this 403 leaks nothing to them.
+    if secret.disabled {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
     let mut cache: DekCache = std::collections::HashMap::new();
@@ -838,7 +844,7 @@ pub(super) async fn reveal_field_handler(
                     })
                     .await
                 {
-                    return map_cas_error(err);
+                    return map_store_error(err);
                 }
                 let dto = HotpRevealDto {
                     field_key: raw_key.clone(),
@@ -948,7 +954,7 @@ pub(super) async fn reveal_field_handler(
                     })
                     .await
                 {
-                    return map_cas_error(err);
+                    return map_store_error(err);
                 }
                 let dto = RecoveryRevealDto {
                     field_key: raw_key.clone(),
@@ -1265,7 +1271,7 @@ pub(super) async fn create_attachment_handler(
         String,
         Option<String>,
         Option<String>,
-        Vec<u8>,
+        Zeroizing<Vec<u8>>,
         Option<u64>,
         Option<i64>,
         Option<Id>,
@@ -1311,7 +1317,15 @@ pub(super) async fn create_attachment_handler(
                     .and_then(|v| v.as_str())
                     .and_then(|s| Id::parse_str(s).ok())
             });
-        (name, filename, media, decoded, expected, sort, aid)
+        (
+            name,
+            filename,
+            media,
+            Zeroizing::new(decoded),
+            expected,
+            sort,
+            aid,
+        )
     } else {
         let name = match header_str(&headers, "x-attachment-name") {
             Some(n) => n.to_owned(),
@@ -1328,7 +1342,15 @@ pub(super) async fn create_attachment_handler(
         };
         let sort =
             header_str(&headers, "x-attachment-sort-order").and_then(|s| s.parse::<i64>().ok());
-        (name, filename, media, body_bytes.to_vec(), None, sort, None)
+        (
+            name,
+            filename,
+            media,
+            Zeroizing::new(body_bytes.to_vec()),
+            None,
+            sort,
+            None,
+        )
     };
 
     let name_key = match AttachmentKey::parse(&name_raw) {
@@ -1601,7 +1623,10 @@ pub(super) async fn delete_attachment_handler(
     {
         return resp;
     }
-    let body_expected = super::common::parse_optional_row_version(&body).unwrap_or(None);
+    let body_expected = match super::common::parse_optional_row_version(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let expected = match resolve_if_match_row_version(&headers, body_expected, secret.row_version) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1630,7 +1655,7 @@ pub(super) async fn delete_attachment_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -2115,6 +2140,6 @@ pub(super) async fn restore_version_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }

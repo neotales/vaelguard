@@ -113,6 +113,8 @@ pub struct Settings {
     instance_flavor: InstanceFlavor,
     instance_flavor_explicit: bool,
     cert_key_ui_enabled: Option<bool>,
+    instance_flavor_env_invalid: bool,
+    cert_key_ui_env_invalid: bool,
 }
 
 impl fmt::Debug for Settings {
@@ -225,25 +227,52 @@ impl Settings {
             instance_flavor: InstanceFlavor::Business,
             instance_flavor_explicit: false,
             cert_key_ui_enabled: None,
+            instance_flavor_env_invalid: false,
+            cert_key_ui_env_invalid: false,
         };
         settings.apply_flavor_env();
         settings
     }
 
     fn apply_flavor_env(&mut self) {
-        if let Ok(val) = std::env::var("VAELGUARD_INSTANCE_FLAVOR")
-            && let Ok(flavor) = InstanceFlavor::parse(val.trim())
-        {
-            self.instance_flavor = flavor;
-            self.instance_flavor_explicit = true;
+        // Fail closed on invalid values (tracked and surfaced as
+        // `StartupError::Key` at startup) instead of silently falling back.
+        match std::env::var("VAELGUARD_INSTANCE_FLAVOR") {
+            Ok(val) if !val.trim().is_empty() => match InstanceFlavor::parse(val.trim()) {
+                Ok(flavor) => {
+                    self.instance_flavor = flavor;
+                    self.instance_flavor_explicit = true;
+                }
+                Err(_) => self.instance_flavor_env_invalid = true,
+            },
+            Ok(_) | Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                self.instance_flavor_env_invalid = true;
+            }
         }
-        if let Ok(val) = std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED") {
-            self.cert_key_ui_enabled = match val.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => Some(true),
-                "false" | "0" => Some(false),
-                _ => self.cert_key_ui_enabled,
-            };
+        match std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED") {
+            Ok(val) if !val.trim().is_empty() => match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => self.cert_key_ui_enabled = Some(true),
+                "false" | "0" => self.cert_key_ui_enabled = Some(false),
+                _ => self.cert_key_ui_env_invalid = true,
+            },
+            Ok(_) | Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                self.cert_key_ui_env_invalid = true;
+            }
         }
+    }
+
+    /// Whether `VAELGUARD_INSTANCE_FLAVOR` was present but invalid.
+    #[must_use]
+    pub(crate) const fn instance_flavor_env_invalid(&self) -> bool {
+        self.instance_flavor_env_invalid
+    }
+
+    /// Whether `VAELGUARD_CERT_KEY_UI_ENABLED` was present but invalid.
+    #[must_use]
+    pub(crate) const fn cert_key_ui_env_invalid(&self) -> bool {
+        self.cert_key_ui_env_invalid
     }
 
     /// Apply non-secret configuration loaded via `neotales-config` ([`ServerConfig`]).
@@ -272,6 +301,7 @@ impl Settings {
     pub const fn with_instance_flavor(mut self, flavor: InstanceFlavor) -> Self {
         self.instance_flavor = flavor;
         self.instance_flavor_explicit = true;
+        self.instance_flavor_env_invalid = false;
         self
     }
 
@@ -279,6 +309,7 @@ impl Settings {
     #[must_use]
     pub const fn with_cert_key_ui_enabled(mut self, enabled: bool) -> Self {
         self.cert_key_ui_enabled = Some(enabled);
+        self.cert_key_ui_env_invalid = false;
         self
     }
 

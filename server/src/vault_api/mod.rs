@@ -22,7 +22,7 @@ use crate::vault_state::VaultServerState;
 use common::{
     authorize_vault, check_if_match, eval_grant_request, fail, fmt_ts, get_cached_key,
     has_effective_capability, id_param, is_role_owner, is_vault_owner, make_audit_input,
-    map_auth_error, map_cas_error, map_store_error, not_found, now_micros, parse_json_bytes,
+    map_auth_error, map_store_error, not_found, now_micros, parse_json_bytes,
     parse_optional_row_version, precondition_failed, read_id_col, read_opt_id_col,
     record_denied_audit, require_scope, resolve_expected_row_version, resolve_if_match_row_version,
     secret_reply, text_param,

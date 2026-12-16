@@ -3,9 +3,10 @@
 //!
 //! Grants are managed behind `ManageVault` authorization. Member-share
 //! issuance mints a high-entropy `vgs_<urlsafe>` bearer token once (only its
-//! SHA-256 digest is persisted) and redemption runs the serialized consume
-//! transaction in the store before re-verifying live recipient/issuer policy
-//! and decrypting exactly the granted projection.
+//! SHA-256 digest is persisted) and redemption peeks (read-only), verifies
+//! live recipient/issuer policy before consuming so a denial burns zero
+//! views, then runs the serialized consume transaction and re-verifies the
+//! live policy once more before decrypting exactly the granted projection.
 #![allow(clippy::manual_let_else)]
 
 use std::collections::HashMap;
@@ -45,9 +46,9 @@ use crate::vault_state::VaultServerState;
 
 use super::authz::{PolicySnapshot, load_snapshot, native_request};
 use super::common::{
-    authorize_vault, eval_grant_request, fail, fmt_ts, make_audit_input, map_cas_error,
-    map_store_error, not_found, now_micros, parse_json_bytes, parse_optional_row_version,
-    record_denied_audit, require_scope, resolve_if_match_row_version, secret_reply,
+    authorize_vault, eval_grant_request, fail, fmt_ts, id_param, make_audit_input, map_store_error,
+    not_found, now_micros, parse_json_bytes, parse_optional_row_version, record_denied_audit,
+    require_scope, resolve_if_match_row_version, secret_reply,
 };
 use super::secrets::{
     DekCache, decrypt_field_cell, decrypt_notes_cell, decrypt_value_cell, dek_for, epoch_u32,
@@ -344,7 +345,7 @@ pub(super) async fn delete_grant_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -373,14 +374,14 @@ async fn member_group_ids(
         .vault_store
         .list_member_groups(scope_id)
         .await
-        .map_err(map_store_error)?;
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let mut out = Vec::new();
     for group in &groups {
         let members = state
             .vault_store
             .list_member_group_members(scope_id, group.id)
             .await
-            .map_err(map_store_error)?;
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
         if members.contains(&principal_id) && !out.contains(&group.id) {
             out.push(group.id);
         }
@@ -690,12 +691,15 @@ fn canonicalize_secret_projection(
 }
 
 fn canonicalize_cert_projection(entries: &[String]) -> Result<Vec<String>, Response> {
+    // Only `leaf` is supported: `MemberShareRedeemResponseDto` carries only
+    // the leaf, so `"chain"` (and anything else) is rejected fail-closed at
+    // both issuance and redemption.
     if entries.is_empty() {
         return Ok(vec!["leaf".to_owned()]);
     }
     let mut out: Vec<String> = Vec::new();
     for entry in entries {
-        if entry != "leaf" && entry != "chain" {
+        if entry != "leaf" {
             return Err(fail(StatusCode::BAD_REQUEST, "invalid_projection"));
         }
         if !out.contains(entry) {
@@ -1202,6 +1206,354 @@ fn stored_projection_entries(share: &VaultMemberShare) -> Result<Vec<String>, Re
     serde_json::from_str::<Vec<String>>(&share.projection_json).map_err(|_| not_found())
 }
 
+/// Target data loaded and authorized by [`verify_live_share_target`], reused
+/// for decryption after the serialized consume.
+enum VerifiedShareTarget {
+    Secret {
+        secret: vaelguard_core::VaultSecret,
+        fields: Vec<vaelguard_core::VaultSecretField>,
+        canonicals: Vec<(CanonicalSelector, Option<Id>)>,
+    },
+    Cert {
+        cert: vaelguard_core::VaultCert,
+    },
+    Key {
+        meta: vaelguard_core::VaultKeyMeta,
+    },
+}
+
+/// Rebuild the issuer's live principal for redemption-time re-verification,
+/// plus its policy snapshot.
+///
+/// Group membership is authoritative: `vault_member_group` IDs (DB errors
+/// propagate as `500 internal_error`, never swallowed) merged with the
+/// issuer's active standalone `auth_group_member` group IDs. External
+/// (Vaelspire) group names cannot be re-verified offline for another
+/// principal, so any active external-name binding in scope fails closed
+/// with `403` instead of evaluating with empty `external_group_names`.
+async fn load_issuer_principal(
+    state: &VaultServerState,
+    recipient: &CallerContext,
+    share: &VaultMemberShare,
+) -> Result<(CallerContext, PolicySnapshot), Response> {
+    let issuer_member = match state
+        .vault_store
+        .get_member(recipient.scope_id, share.issuer_principal_id)
+        .await
+    {
+        Ok(m) if m.state == MemberState::Active => m,
+        Ok(_) | Err(StoreError::NotFound) => return Err(fail(StatusCode::FORBIDDEN, "forbidden")),
+        Err(err) => return Err(map_store_error(err)),
+    };
+    let mut group_ids =
+        member_group_ids(state, recipient.scope_id, share.issuer_principal_id).await?;
+    let auth_rows = state
+        .auth_fetch_all(
+            "SELECT gm.group_id AS group_id FROM auth_group_member gm \
+             JOIN auth_membership m ON m.id = gm.membership_id \
+             JOIN auth_group g ON g.id = gm.group_id \
+              WHERE m.tenant_id = ?1 AND g.tenant_id = ?2 AND m.user_id = ?3 AND m.status = 'active'",
+            QueryOptions::new()
+                .bind(id_param(state.tenant_id))
+                .bind(id_param(state.tenant_id))
+                .bind(id_param(share.issuer_principal_id)),
+        )
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    for row in &auth_rows {
+        let raw: Vec<u8> = row
+            .read("group_id")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+        let group_id = Id::from_slice(&raw)
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+        if !group_ids.contains(&group_id) {
+            group_ids.push(group_id);
+        }
+    }
+    let mut issuer_caller = recipient.clone();
+    issuer_caller.user_id = share.issuer_principal_id;
+    issuer_caller.principal_kind = ActorKind::User;
+    issuer_caller.group_ids = group_ids;
+    issuer_caller.groups = Vec::new();
+    issuer_caller.member_role = Some(issuer_member.role);
+    issuer_caller.member_state = Some(issuer_member.state);
+    issuer_caller.is_admin = matches!(
+        issuer_member.role,
+        vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin
+    );
+    issuer_caller.token_id = None;
+    issuer_caller.scopes = None;
+    let issuer_snapshot = load_snapshot(state, &issuer_caller).await?;
+    if issuer_snapshot
+        .bindings
+        .iter()
+        .any(|b| !b.revoked && b.external_name.is_some())
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok((issuer_caller, issuer_snapshot))
+}
+
+/// Full live policy verification for one share target: item state at the
+/// pinned row version, issuer still holding `Share` plus every projection
+/// capability, and no explicit recipient deny on any projected target.
+/// Runs BEFORE the serialized consume (so a denial burns zero views and
+/// writes no `Ok` audit row) and again after it (closing the TOCTOU window).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn verify_live_share_target(
+    state: &VaultServerState,
+    recipient: &CallerContext,
+    share: &VaultMemberShare,
+    vault: &Vault,
+    issuer_caller: &CallerContext,
+    recipient_snapshot: &PolicySnapshot,
+    issuer_snapshot: &PolicySnapshot,
+    now: Timestamp,
+) -> Result<VerifiedShareTarget, Response> {
+    let projection_entries = stored_projection_entries(share)?;
+    match share.domain {
+        ShareDomain::Secret => {
+            let secret = match state
+                .vault_store
+                .get_secret(recipient.scope_id, share.vault_id, share.item_id)
+                .await
+            {
+                Ok(s) => s,
+                Err(StoreError::NotFound) => return Err(not_found()),
+                Err(err) => return Err(map_store_error(err)),
+            };
+            if secret.deleted_at.is_some()
+                || secret.disabled
+                || secret.expires_at.is_some_and(|exp| exp <= now)
+                || secret.row_version != share.pinned_row_version
+            {
+                return Err(not_found());
+            }
+            let template =
+                template_for(state, &secret.secret_type, secret.template_revision).await?;
+            let fields = match state
+                .vault_store
+                .list_secret_fields(recipient.scope_id, share.vault_id, secret.id)
+                .await
+            {
+                Ok(f) => f,
+                Err(err) => return Err(map_store_error(err)),
+            };
+            let (canonicals, _projection) =
+                match canonicalize_secret_projection(&projection_entries, &template, &fields) {
+                    Ok(v) => v,
+                    Err(_) => return Err(not_found()),
+                };
+            let prefixes = group_prefix_map(state, recipient.scope_id, share.vault_id).await?;
+            let tags = match state
+                .vault_store
+                .list_secret_tags(recipient.scope_id, share.vault_id, secret.id)
+                .await
+            {
+                Ok(t) => t,
+                Err(err) => return Err(map_store_error(err)),
+            };
+            let secret_key = secret_key_for(&secret, &prefixes);
+            let issuer_share_ok = secret_cap_allowed(
+                state,
+                issuer_caller,
+                vault,
+                Some(&secret),
+                secret_key.clone(),
+                &tags,
+                AccessCapability::Share,
+                VaultCapability::Share,
+                None,
+                None,
+                issuer_snapshot,
+                now,
+            )
+            .await?;
+            if !issuer_share_ok {
+                return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            for (canonical, field_id) in &canonicals {
+                let storage = match canonical {
+                    CanonicalSelector::CustomField(key) => fields
+                        .iter()
+                        .find(|f| &f.field_key == key)
+                        .map(|f| f.storage),
+                    _ => None,
+                };
+                let (cap, vault_cap) = target_caps(canonical, storage);
+                let denied = secret_explicitly_denied(
+                    state,
+                    recipient,
+                    vault,
+                    &secret,
+                    secret_key.clone(),
+                    &tags,
+                    cap,
+                    vault_cap,
+                    Some(canonical.clone()),
+                    *field_id,
+                    recipient_snapshot,
+                    now,
+                )
+                .await?;
+                if denied {
+                    return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+                }
+                let issuer_ok = secret_cap_allowed(
+                    state,
+                    issuer_caller,
+                    vault,
+                    Some(&secret),
+                    secret_key.clone(),
+                    &tags,
+                    cap,
+                    vault_cap,
+                    Some(canonical.clone()),
+                    *field_id,
+                    issuer_snapshot,
+                    now,
+                )
+                .await?;
+                if !issuer_ok {
+                    return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+                }
+            }
+            Ok(VerifiedShareTarget::Secret {
+                secret,
+                fields,
+                canonicals,
+            })
+        }
+        ShareDomain::Cert => {
+            let cert = match state
+                .vault_store
+                .get_cert(recipient.scope_id, share.vault_id, share.item_id)
+                .await
+            {
+                Ok(c) => c,
+                Err(StoreError::NotFound) => return Err(not_found()),
+                Err(err) => return Err(map_store_error(err)),
+            };
+            if cert.disabled
+                || cert.deleted_at.is_some()
+                || cert.expires_at.is_some_and(|exp| exp <= now)
+                || cert.row_version != share.pinned_row_version
+            {
+                return Err(not_found());
+            }
+            // Stored projections are re-canonicalized strictly (only
+            // `["leaf"]`); a legacy `"chain"` entry fails closed with 400.
+            canonicalize_cert_projection(&projection_entries)?;
+            let denied = resource_explicitly_denied(
+                state,
+                recipient,
+                vault,
+                AccessKind::Cert,
+                share.item_id,
+                AccessCapability::ReadMetadata,
+                VaultCapability::ReadMetadata,
+                recipient_snapshot,
+                now,
+            )
+            .await?;
+            if denied {
+                return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            for cap_pair in [
+                (AccessCapability::Share, VaultCapability::Share),
+                (
+                    AccessCapability::ReadMetadata,
+                    VaultCapability::ReadMetadata,
+                ),
+            ] {
+                let ok = resource_cap_allowed(
+                    state,
+                    issuer_caller,
+                    vault,
+                    AccessKind::Cert,
+                    Some(share.item_id),
+                    None,
+                    cap_pair.0,
+                    cap_pair.1,
+                    None,
+                    issuer_snapshot,
+                    now,
+                )
+                .await?;
+                if !ok {
+                    return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+                }
+            }
+            Ok(VerifiedShareTarget::Cert { cert })
+        }
+        ShareDomain::Key => {
+            // Metadata projection only: private_cipher is never loaded here.
+            let meta = match state
+                .vault_store
+                .get_key_meta(recipient.scope_id, share.vault_id, share.item_id)
+                .await
+            {
+                Ok(m) => m,
+                Err(StoreError::NotFound) => return Err(not_found()),
+                Err(err) => return Err(map_store_error(err)),
+            };
+            if meta.visibility != KeyVisibility::Public || meta.public_blob.is_none() {
+                return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            if meta.disabled
+                || meta.deleted_at.is_some()
+                || meta.revoked_at.is_some()
+                || meta.expires_at.is_some_and(|exp| exp <= now)
+                || meta.row_version != share.pinned_row_version
+            {
+                return Err(not_found());
+            }
+            canonicalize_key_projection(&projection_entries)?;
+            let denied = resource_explicitly_denied(
+                state,
+                recipient,
+                vault,
+                AccessKind::Key,
+                share.item_id,
+                AccessCapability::ReadMetadata,
+                VaultCapability::ReadMetadata,
+                recipient_snapshot,
+                now,
+            )
+            .await?;
+            if denied {
+                return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+            }
+            for cap_pair in [
+                (AccessCapability::Share, VaultCapability::Share),
+                (
+                    AccessCapability::ReadMetadata,
+                    VaultCapability::ReadMetadata,
+                ),
+            ] {
+                let ok = resource_cap_allowed(
+                    state,
+                    issuer_caller,
+                    vault,
+                    AccessKind::Key,
+                    Some(share.item_id),
+                    None,
+                    cap_pair.0,
+                    cap_pair.1,
+                    None,
+                    issuer_snapshot,
+                    now,
+                )
+                .await?;
+                if !ok {
+                    return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+                }
+            }
+            Ok(VerifiedShareTarget::Key { meta })
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn redeem_member_share_handler(
     State(state): State<VaultServerState>,
@@ -1231,6 +1583,66 @@ pub(super) async fn redeem_member_share_handler(
         Ok(t) => t,
         Err(resp) => return resp,
     };
+
+    // Pre-consume peek (read-only: no view_count mutation, no audit row).
+    // Wrong recipient, revoked, expired, or exhausted shares are a uniform
+    // 404 without leaking share state.
+    let peeked = match state
+        .vault_store
+        .peek_member_share_by_digest(caller.scope_id, &token_digest)
+        .await
+    {
+        Ok(s) => s,
+        Err(StoreError::NotFound) => return not_found(),
+        Err(err) => return map_store_error(err),
+    };
+    if peeked.recipient_principal_id != caller.user_id
+        || peeked.revoked_at.is_some()
+        || now >= peeked.expires_at
+        || now < peeked.created_at
+        || peeked.max_views.is_some_and(|max| peeked.view_count >= max)
+    {
+        return not_found();
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.scope_id, peeked.vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) | Err(StoreError::NotFound) => return not_found(),
+        Err(err) => return map_store_error(err),
+    };
+    if vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    // Full live policy evaluation BEFORE consuming: a denial here burns zero
+    // views and writes zero `member_share.redeem` Ok audit rows.
+    let (issuer_caller, issuer_snapshot) =
+        match load_issuer_principal(&state, &caller, &peeked).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let recipient_snapshot = match load_snapshot(&state, &caller).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = verify_live_share_target(
+        &state,
+        &caller,
+        &peeked,
+        &vault,
+        &issuer_caller,
+        &recipient_snapshot,
+        &issuer_snapshot,
+        now,
+    )
+    .await
+    {
+        return resp;
+    }
+
     // Serialized consume transaction (expiry/member/pinned/view budget/audit).
     // Failures map uniformly without leaking share state or the raw token.
     let redemption = match state
@@ -1255,59 +1667,36 @@ pub(super) async fn redeem_member_share_handler(
         Err(err) => return map_store_error(err),
     };
     let share = redemption.share;
-    let vault = match state
-        .vault_store
-        .get_vault(caller.scope_id, share.vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) | Err(StoreError::NotFound) => return not_found(),
-        Err(err) => return map_store_error(err),
-    };
-    if vault.encryption_mode != EncryptionMode::ServerSealed {
-        return fail(StatusCode::FORBIDDEN, "forbidden");
-    }
     let projection_entries = match stored_projection_entries(&share) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
 
-    // Re-verify live policy BEFORE decrypting or returning any bytes: the
-    // share never overrides an explicit deny for the recipient, and a lost
-    // issuer right (Share/read/reveal) fails closed.
-    let issuer_member = match state
-        .vault_store
-        .get_member(caller.scope_id, share.issuer_principal_id)
-        .await
-    {
-        Ok(m) if m.state == MemberState::Active => m,
-        Ok(_) | Err(StoreError::NotFound) => return fail(StatusCode::FORBIDDEN, "forbidden"),
-        Err(err) => return map_store_error(err),
-    };
-    let issuer_groups =
-        match member_group_ids(&state, caller.scope_id, share.issuer_principal_id).await {
-            Ok(g) => g,
+    // Re-verify the live policy snapshot once more after consume (fresh
+    // issuer principal, snapshots, and target loads) before decrypting or
+    // releasing any bytes, closing any TOCTOU window.
+    let (issuer_caller, issuer_snapshot) =
+        match load_issuer_principal(&state, &caller, &share).await {
+            Ok(v) => v,
             Err(resp) => return resp,
         };
-    let mut issuer_caller = caller.clone();
-    issuer_caller.user_id = share.issuer_principal_id;
-    issuer_caller.principal_kind = ActorKind::User;
-    issuer_caller.group_ids = issuer_groups;
-    issuer_caller.groups = Vec::new();
-    issuer_caller.member_role = Some(issuer_member.role);
-    issuer_caller.member_state = Some(issuer_member.state);
-    issuer_caller.is_admin = matches!(
-        issuer_member.role,
-        vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin
-    );
-    issuer_caller.token_id = None;
-    issuer_caller.scopes = None;
     let recipient_snapshot = match load_snapshot(&state, &caller).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
-    let issuer_snapshot = match load_snapshot(&state, &issuer_caller).await {
-        Ok(s) => s,
+    let verified = match verify_live_share_target(
+        &state,
+        &caller,
+        &share,
+        &vault,
+        &issuer_caller,
+        &recipient_snapshot,
+        &issuer_snapshot,
+        now,
+    )
+    .await
+    {
+        Ok(v) => v,
         Err(resp) => return resp,
     };
 
@@ -1317,132 +1706,12 @@ pub(super) async fn redeem_member_share_handler(
     };
     let mut cache: DekCache = HashMap::new();
 
-    match share.domain {
-        ShareDomain::Secret => {
-            let secret = match state
-                .vault_store
-                .get_secret(caller.scope_id, share.vault_id, share.item_id)
-                .await
-            {
-                Ok(s) => s,
-                Err(StoreError::NotFound) => return not_found(),
-                Err(err) => return map_store_error(err),
-            };
-            if secret.deleted_at.is_some()
-                || secret.disabled
-                || secret.expires_at.is_some_and(|exp| exp <= now)
-                || secret.row_version != share.pinned_row_version
-            {
-                return not_found();
-            }
-            let template =
-                match template_for(&state, &secret.secret_type, secret.template_revision).await {
-                    Ok(t) => t,
-                    Err(resp) => return resp,
-                };
-            let fields = match state
-                .vault_store
-                .list_secret_fields(caller.scope_id, share.vault_id, secret.id)
-                .await
-            {
-                Ok(f) => f,
-                Err(err) => return map_store_error(err),
-            };
-            let (canonicals, _projection) =
-                match canonicalize_secret_projection(&projection_entries, &template, &fields) {
-                    Ok(v) => v,
-                    Err(_) => return not_found(),
-                };
-            let prefixes = match group_prefix_map(&state, caller.scope_id, share.vault_id).await {
-                Ok(p) => p,
-                Err(resp) => return resp,
-            };
-            let tags = match state
-                .vault_store
-                .list_secret_tags(caller.scope_id, share.vault_id, secret.id)
-                .await
-            {
-                Ok(t) => t,
-                Err(err) => return map_store_error(err),
-            };
-            let secret_key = secret_key_for(&secret, &prefixes);
-            // Issuer must still hold Share on the item.
-            let issuer_share_ok = match secret_cap_allowed(
-                &state,
-                &issuer_caller,
-                &vault,
-                Some(&secret),
-                secret_key.clone(),
-                &tags,
-                AccessCapability::Share,
-                VaultCapability::Share,
-                None,
-                None,
-                &issuer_snapshot,
-                now,
-            )
-            .await
-            {
-                Ok(ok) => ok,
-                Err(resp) => return resp,
-            };
-            if !issuer_share_ok {
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-            for (canonical, field_id) in &canonicals {
-                let storage = match canonical {
-                    CanonicalSelector::CustomField(key) => fields
-                        .iter()
-                        .find(|f| &f.field_key == key)
-                        .map(|f| f.storage),
-                    _ => None,
-                };
-                let (cap, vault_cap) = target_caps(canonical, storage);
-                let denied = match secret_explicitly_denied(
-                    &state,
-                    &caller,
-                    &vault,
-                    &secret,
-                    secret_key.clone(),
-                    &tags,
-                    cap,
-                    vault_cap,
-                    Some(canonical.clone()),
-                    *field_id,
-                    &recipient_snapshot,
-                    now,
-                )
-                .await
-                {
-                    Ok(d) => d,
-                    Err(resp) => return resp,
-                };
-                if denied {
-                    return fail(StatusCode::FORBIDDEN, "forbidden");
-                }
-                let issuer_ok = match secret_cap_allowed(
-                    &state,
-                    &issuer_caller,
-                    &vault,
-                    Some(&secret),
-                    secret_key.clone(),
-                    &tags,
-                    cap,
-                    vault_cap,
-                    Some(canonical.clone()),
-                    *field_id,
-                    &issuer_snapshot,
-                    now,
-                )
-                .await
-                {
-                    Ok(ok) => ok,
-                    Err(resp) => return resp,
-                };
-                if !issuer_ok {
-                    return fail(StatusCode::FORBIDDEN, "forbidden");
-                }
-            }
+    match verified {
+        VerifiedShareTarget::Secret {
+            secret,
+            fields,
+            canonicals,
+        } => {
             // Decrypt ONLY the granted projection.
             let mut dto = MemberShareRedeemResponseDto {
                 share_id: share.id,
@@ -1633,71 +1902,7 @@ pub(super) async fn redeem_member_share_handler(
             }
             secret_reply(StatusCode::OK, &dto, 16384)
         }
-        ShareDomain::Cert => {
-            let cert = match state
-                .vault_store
-                .get_cert(caller.scope_id, share.vault_id, share.item_id)
-                .await
-            {
-                Ok(c) => c,
-                Err(StoreError::NotFound) => return not_found(),
-                Err(err) => return map_store_error(err),
-            };
-            if cert.disabled
-                || cert.deleted_at.is_some()
-                || cert.expires_at.is_some_and(|exp| exp <= now)
-                || cert.row_version != share.pinned_row_version
-            {
-                return not_found();
-            }
-            let denied = match resource_explicitly_denied(
-                &state,
-                &caller,
-                &vault,
-                AccessKind::Cert,
-                share.item_id,
-                AccessCapability::ReadMetadata,
-                VaultCapability::ReadMetadata,
-                &recipient_snapshot,
-                now,
-            )
-            .await
-            {
-                Ok(d) => d,
-                Err(resp) => return resp,
-            };
-            if denied {
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-            for cap_pair in [
-                (AccessCapability::Share, VaultCapability::Share),
-                (
-                    AccessCapability::ReadMetadata,
-                    VaultCapability::ReadMetadata,
-                ),
-            ] {
-                let ok = match resource_cap_allowed(
-                    &state,
-                    &issuer_caller,
-                    &vault,
-                    AccessKind::Cert,
-                    Some(share.item_id),
-                    None,
-                    cap_pair.0,
-                    cap_pair.1,
-                    None,
-                    &issuer_snapshot,
-                    now,
-                )
-                .await
-                {
-                    Ok(ok) => ok,
-                    Err(resp) => return resp,
-                };
-                if !ok {
-                    return fail(StatusCode::FORBIDDEN, "forbidden");
-                }
-            }
+        VerifiedShareTarget::Cert { cert } => {
             let leaf =
                 match decrypt_cert_leaf(&state, caller.scope_id, &vault, &kek, &mut cache, &cert)
                     .await
@@ -1719,76 +1924,7 @@ pub(super) async fn redeem_member_share_handler(
             };
             secret_reply(StatusCode::OK, &dto, 16384)
         }
-        ShareDomain::Key => {
-            // Metadata projection only: private_cipher is never loaded here.
-            let meta = match state
-                .vault_store
-                .get_key_meta(caller.scope_id, share.vault_id, share.item_id)
-                .await
-            {
-                Ok(m) => m,
-                Err(StoreError::NotFound) => return not_found(),
-                Err(err) => return map_store_error(err),
-            };
-            if meta.visibility != KeyVisibility::Public || meta.public_blob.is_none() {
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-            if meta.disabled
-                || meta.deleted_at.is_some()
-                || meta.revoked_at.is_some()
-                || meta.expires_at.is_some_and(|exp| exp <= now)
-                || meta.row_version != share.pinned_row_version
-            {
-                return not_found();
-            }
-            let denied = match resource_explicitly_denied(
-                &state,
-                &caller,
-                &vault,
-                AccessKind::Key,
-                share.item_id,
-                AccessCapability::ReadMetadata,
-                VaultCapability::ReadMetadata,
-                &recipient_snapshot,
-                now,
-            )
-            .await
-            {
-                Ok(d) => d,
-                Err(resp) => return resp,
-            };
-            if denied {
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-            for cap_pair in [
-                (AccessCapability::Share, VaultCapability::Share),
-                (
-                    AccessCapability::ReadMetadata,
-                    VaultCapability::ReadMetadata,
-                ),
-            ] {
-                let ok = match resource_cap_allowed(
-                    &state,
-                    &issuer_caller,
-                    &vault,
-                    AccessKind::Key,
-                    Some(share.item_id),
-                    None,
-                    cap_pair.0,
-                    cap_pair.1,
-                    None,
-                    &issuer_snapshot,
-                    now,
-                )
-                .await
-                {
-                    Ok(ok) => ok,
-                    Err(resp) => return resp,
-                };
-                if !ok {
-                    return fail(StatusCode::FORBIDDEN, "forbidden");
-                }
-            }
+        VerifiedShareTarget::Key { meta } => {
             let public_blob = meta.public_blob.unwrap_or_default();
             let dto = MemberShareRedeemResponseDto {
                 share_id: share.id,

@@ -1085,3 +1085,135 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
         .await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn remote_omitted_selector_blocked_by_value_field_deny() {
+    let dir = canonical_tempdir().unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let built = app_with_handles(
+        Settings::new(dir.path().join("counted-deny.sqlite"))
+            .with_key([51; 32])
+            .with_initial_vault_kek(KeyBytes::new([52; 32]))
+            .with_admin("owner@remote.test", "remote-fixture-passphrase-123")
+            .with_external_backend(std::sync::Arc::new(CountedBackend(calls.clone()))),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(built.router);
+    admin.login("owner@remote.test").await;
+    admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
+        "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal"]))]}}), StatusCode::CREATED).await;
+    // Sanity: omitted selector resolves under the root allow.
+    let resolved = admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri": "vg://~counted/x"}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(resolved["value_text"], "public-test-fixture");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // A `field_keys: ["value"]` deny must match the omitted selector too:
+    // it canonicalizes to Value before authorization, so the request
+    // selector is `Some(Value)`, never `None`.
+    admin.req(Method::POST, "/api/v1/policies", json!({"name":"deny-value","bind_caller":true,
+        "document":{"version":1,"rules":[{"effect":"deny","targets":["backend:counted"],
+            "entry_ids":["x"],"path_patterns":[],"kinds":["secret"],"capabilities":["reveal"],
+            "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":["value"],"field_ids":[]}]}}),
+        StatusCode::CREATED).await;
+    for uri in ["vg://~counted/x", "vg://~counted/x#value"] {
+        let denied = admin
+            .req(
+                Method::POST,
+                "/api/v1/vg/resolve",
+                json!({"uri": uri}),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        assert_eq!(denied["error"], "forbidden", "{uri}");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "denied resolve must not dispatch: {uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kdbx_ambiguous_aliases_rejected_pre_dispatch() {
+    let dir = canonical_tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    config.backends.push(ExternalBackendSettings {
+        name: "database".into(),
+        kind: "kdbx_db".into(),
+        allow_writes: true,
+        ..Default::default()
+    });
+    let built = app_with_handles(
+        Settings::new(dir.path().join("kdbx-alias.sqlite"))
+            .with_key([19; 32])
+            .with_admin("owner@remote.test", "remote-fixture-passphrase-123")
+            .with_initial_vault_kek(KeyBytes::new([23; 32]))
+            .with_server_config(config),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(built.router);
+    admin.login("owner@remote.test").await;
+    admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
+        "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal","write"]))]}}), StatusCode::CREATED).await;
+    let bytes = fixture("fixture-password");
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/backends/database/kdbx",
+            json!({"bytes": STANDARD.encode(&bytes), "password": "fixture-password"}),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    // Ambiguous entry-type-dependent aliases are rejected with 400
+    // `unsupported_selector` from pure canonicalization, pre-dispatch.
+    for uri in [
+        "vg://~database/x#password",
+        "vg://~database/x#csv",
+        "vg://~database/x#private_key",
+        "vg://~database/x#user",
+    ] {
+        let rejected = admin
+            .req(
+                Method::POST,
+                "/api/v1/vg/resolve",
+                json!({"uri": uri}),
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        assert_eq!(
+            rejected["error"], "unsupported_selector",
+            "{uri}: {rejected}"
+        );
+    }
+    // Canonical selectors resolve through the exact authorized target.
+    let resolved = admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri": "vg://~database/x#value"}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(resolved["canonical_target"], "value");
+    assert_eq!(resolved["value_text"], "fixture-value");
+    let omitted = admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri": "vg://~database/x"}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(omitted["canonical_target"], "value");
+    assert_eq!(omitted["value_text"], "fixture-value");
+}

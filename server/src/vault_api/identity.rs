@@ -932,9 +932,11 @@ pub(super) async fn list_vault_members(
     if let Err(resp) = require_member_admin(&state, &caller, "vault_member.list", None).await {
         return resp;
     }
-    let include_revoked = raw
-        .as_deref()
-        .is_some_and(|q| q.contains("include_revoked=true"));
+    let Ok(include_revoked) =
+        crate::vault_query::parse_include_revoked_query(raw.as_deref().unwrap_or(""))
+    else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
     let members = match state
         .vault_store
         .list_members(state.scope_id, include_revoked)

@@ -964,7 +964,7 @@ impl VaultServerState {
                 self.quorum.lock().await.reset();
                 return Err(RotateKekError::Internal);
             }
-            Err(KekRewrapError::Store(StoreError::Conflict)) => {
+            Err(KekRewrapError::Store(StoreError::Conflict | StoreError::PreconditionFailed)) => {
                 return Err(RotateKekError::Conflict);
             }
             Err(KekRewrapError::Store(_)) => return Err(RotateKekError::Internal),

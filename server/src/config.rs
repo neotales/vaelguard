@@ -360,6 +360,14 @@ const fn default_business_flavor() -> InstanceFlavor {
     InstanceFlavor::Business
 }
 
+/// Typed probe for detecting an explicitly configured `instance_flavor`
+/// during TOML deserialization (no raw text scanning).
+#[derive(Debug, Deserialize, Default)]
+struct InstanceFlavorProbe {
+    #[serde(default)]
+    instance_flavor: Option<InstanceFlavor>,
+}
+
 /// Validated non-secret server configuration loaded from `neotales-config`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -463,31 +471,34 @@ impl ServerConfig {
                     .filter(|s| !s.is_empty())
             });
 
-        let file_path_for_detect = file_path.clone();
         let mut cfg = if let Some(path) = file_path {
             builder = builder.toml_file("vaelguard-toml", TomlFile::new(path));
             let snapshot = builder
                 .build()
                 .map_err(|e| format!("failed to load VAELGUARD_CONFIG: {e}"))?;
+            // Typed explicit-flavor detection mirroring the load below:
+            // nested `[vaelguard]` table wins when present, else top level.
+            let flavor_explicit_toml = match snapshot.get::<InstanceFlavorProbe>("vaelguard") {
+                Ok(probe) => probe.instance_flavor.is_some(),
+                Err(_) => snapshot
+                    .load::<InstanceFlavorProbe>()
+                    .is_ok_and(|probe| probe.instance_flavor.is_some()),
+            };
             // Support either top-level keys or nested `[vaelguard]` table.
-            if let Ok(nested) = snapshot.get::<Self>("vaelguard") {
+            let mut loaded = if let Ok(nested) = snapshot.get::<Self>("vaelguard") {
                 nested
             } else {
                 snapshot
                     .load::<Self>()
                     .map_err(|e| format!("invalid VAELGUARD_CONFIG schema: {e}"))?
+            };
+            if flavor_explicit_toml {
+                loaded.instance_flavor_explicit = true;
             }
+            loaded
         } else {
             Self::default()
         };
-
-        if !cfg.instance_flavor_explicit
-            && file_path_for_detect
-                .as_deref()
-                .is_some_and(toml_mentions_instance_flavor)
-        {
-            cfg.instance_flavor_explicit = true;
-        }
 
         // Non-secret env overlays
         if let Ok(listen) = std::env::var(LISTEN_ADDR_VARIABLE) {
@@ -642,15 +653,6 @@ fn parse_bool_env(val: &str) -> Result<bool, String> {
         "false" | "0" => Ok(false),
         _ => Err("VAELGUARD_CERT_KEY_UI_ENABLED must be 'true' or 'false'".to_owned()),
     }
-}
-
-fn toml_mentions_instance_flavor(path: &str) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|text| {
-        text.lines().any(|line| {
-            let line = line.trim();
-            !line.starts_with('#') && line.starts_with("instance_flavor")
-        })
-    })
 }
 
 /// Validate an outbound HTTPS URL (allowing plaintext `http://` ONLY on loopback for local testing).

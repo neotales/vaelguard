@@ -364,6 +364,25 @@ pub fn parse_row_version_query(raw: &str) -> Result<Option<u64>, QueryParseError
     Ok(ver)
 }
 
+/// Parse `?include_revoked=true|false` for member listings.
+///
+/// # Errors
+/// Returns [`QueryParseError`] on unknown keys, invalid encoding, or non-boolean value.
+pub fn parse_include_revoked_query(raw: &str) -> Result<bool, QueryParseError> {
+    let mut include_revoked = false;
+    for (k, v) in iter_pairs(raw)? {
+        match k.as_str() {
+            "include_revoked" => {
+                if !v.is_empty() {
+                    include_revoked = parse_strict_bool(&v)?;
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
+        }
+    }
+    Ok(include_revoked)
+}
+
 /// Parse `?purge=true|false&expected_row_version=<u64>` for `DELETE` secret endpoints.
 ///
 /// # Errors

@@ -1688,7 +1688,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
                 )
                 .await
                 .unwrap_err(),
-            vaelguard_store::ext::kek::KekRewrapError::Store(StoreError::Conflict)
+            vaelguard_store::ext::kek::KekRewrapError::Store(StoreError::PreconditionFailed)
         );
         assert_eq!(
             rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,

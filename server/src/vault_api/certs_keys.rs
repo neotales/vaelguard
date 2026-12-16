@@ -40,9 +40,9 @@ use crate::vault_state::VaultServerState;
 
 use super::authz::load_snapshot;
 use super::common::{
-    fail, fmt_ts, make_audit_input, map_cas_error, map_store_error, not_found, now_micros,
-    parse_json_bytes, parse_optional_row_version, record_denied_audit, require_scope,
-    resolve_expected_row_version, resolve_if_match_row_version,
+    fail, fmt_ts, make_audit_input, map_store_error, not_found, now_micros, parse_json_bytes,
+    parse_optional_row_version, record_denied_audit, require_scope, resolve_expected_row_version,
+    resolve_if_match_row_version,
 };
 use super::secrets::{
     DekCache, current_inner, current_outer, dek_for, epoch_u32, load_vault_live, open_inner,
@@ -1139,7 +1139,7 @@ pub(super) async fn update_cert_handler(
         .update_cert(caller.scope_id, &updated, expected, Some(audit))
         .await
     {
-        return map_cas_error(err);
+        return map_store_error(err);
     }
     let reloaded = match state
         .vault_store
@@ -1255,7 +1255,7 @@ pub(super) async fn delete_cert_handler(
     };
     match result {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -1425,14 +1425,14 @@ pub(super) async fn create_key_handler(
                 return fail(StatusCode::BAD_REQUEST, "invalid_input");
             }
             if is_private {
-                let priv_bytes = match req.private_key.as_ref() {
-                    Some(p) if !p.as_secret().is_empty() => p.as_secret().expose().to_vec(),
+                let priv_bytes: &[u8] = match req.private_key.as_ref() {
+                    Some(p) if !p.as_secret().is_empty() => p.as_secret().expose(),
                     _ => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
                 };
                 let body = match build_private_key_body(
                     req.key_usage,
                     &req.algorithm,
-                    &priv_bytes,
+                    priv_bytes,
                     req.comment.as_deref().unwrap_or(""),
                 ) {
                     Ok(b) => b,
@@ -1760,14 +1760,14 @@ pub(super) async fn update_key_handler(
                 updated.key_id_dek = None;
                 updated.outer_key_id = None;
             } else if let Some(priv_key) = req.private_key.as_ref() {
-                let priv_bytes = priv_key.as_secret().expose().to_vec();
+                let priv_bytes: &[u8] = priv_key.as_secret().expose();
                 if priv_bytes.is_empty() {
                     return fail(StatusCode::BAD_REQUEST, "invalid_input");
                 }
                 let body = match build_private_key_body(
                     updated.key_usage,
                     &updated.algorithm,
-                    &priv_bytes,
+                    priv_bytes,
                     updated.comment.as_deref().unwrap_or(""),
                 ) {
                     Ok(b) => b,
@@ -1888,7 +1888,7 @@ pub(super) async fn update_key_handler(
         .update_key(caller.scope_id, &updated, expected, Some(audit))
         .await
     {
-        return map_cas_error(err);
+        return map_store_error(err);
     }
     match key_summary(&updated.meta()) {
         Ok(dto) => Json(dto).into_response(),
@@ -1996,7 +1996,7 @@ pub(super) async fn delete_key_handler(
     };
     match result {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 
@@ -2102,7 +2102,7 @@ pub(super) async fn reveal_key_handler(
                 Ok(b) => b,
                 Err(resp) => return resp,
             };
-            let private_bytes: Vec<u8> = match &body.format {
+            let private_bytes: Zeroizing<Vec<u8>> = Zeroizing::new(match &body.format {
                 KeyBodyFormat::GenericRaw(bytes) => bytes.expose().to_vec(),
                 KeyBodyFormat::Unified(u) => {
                     let Some(priv_bytes) = u.private_key.as_ref() else {
@@ -2126,7 +2126,7 @@ pub(super) async fn reveal_key_handler(
                 KeyBodyFormat::SshParsed { .. } => {
                     return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 }
-            };
+            });
             KeyDetailDto {
                 key: summary.clone(),
                 private_key: Some(WireSecretBytes::new(SecretBytes::from_slice(
@@ -2261,7 +2261,10 @@ pub(super) async fn revoke_key_handler(
         .await;
         return not_found();
     }
-    let body_expected = parse_optional_row_version(&body).unwrap_or(None);
+    let body_expected = match parse_optional_row_version(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let expected = match resolve_if_match_row_version(&headers, body_expected, meta.row_version) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -2289,6 +2292,6 @@ pub(super) async fn revoke_key_handler(
         .await
     {
         Ok(seq) => Json(SyncSeqResponseDto { sync_seq: seq }).into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }

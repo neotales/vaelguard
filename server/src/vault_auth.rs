@@ -501,17 +501,19 @@ async fn apply_member_barrier(
             if matches!(member.role, MemberRole::Owner | MemberRole::Admin) {
                 caller.is_admin = true;
             }
-            if let Ok(groups) = state.vault_store.list_member_groups(state.scope_id).await {
-                for group in groups {
-                    if let Ok(members) = state
-                        .vault_store
-                        .list_member_group_members(state.scope_id, group.id)
-                        .await
-                        && members.contains(&caller.user_id)
-                        && !caller.group_ids.contains(&group.id)
-                    {
-                        caller.group_ids.push(group.id);
-                    }
+            let groups = state
+                .vault_store
+                .list_member_groups(state.scope_id)
+                .await
+                .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            for group in groups {
+                let members = state
+                    .vault_store
+                    .list_member_group_members(state.scope_id, group.id)
+                    .await
+                    .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+                if members.contains(&caller.user_id) && !caller.group_ids.contains(&group.id) {
+                    caller.group_ids.push(group.id);
                 }
             }
             Ok(())

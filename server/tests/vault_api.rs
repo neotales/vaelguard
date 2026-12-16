@@ -2360,9 +2360,22 @@ async fn client_e2ee_vaults_and_split_database() {
         .await;
     let admin_uid = me["principal_id"].as_str().unwrap().to_owned();
     let inner_id = Id::now_v7().to_string();
+    // The server pre-validates the VG01 header of client slots, so the
+    // fixture must carry a real sealed envelope (opaque body bytes).
+    let slot_aad =
+        vaelguard_seal::ContextAad::wrapped_response(built.vault_state.scope_id, Id::now_v7(), 0)
+            .expect("slot aad");
+    let slot_wrapped = vaelguard_seal::VgEnvelope::seal(
+        &vaelguard_seal::SealConfig::symmetric_default(),
+        vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7_u8; 32])),
+        &vaelguard_seal::HeaderExt::default(),
+        &slot_aad,
+        &[9_u8; 32],
+    )
+    .expect("seal client slot fixture");
     let user_slot = json!({
         "principal_kind":"user","principal_id":admin_uid,
-        "recipient_key_id":Id::now_v7(),"wrapped_key":b64_bytes(&[9_u8; 100])
+        "recipient_key_id":Id::now_v7(),"wrapped_key":b64_bytes(&slot_wrapped)
     });
 
     // Client-E2EE double without client inner slots is rejected: the server
@@ -2440,4 +2453,650 @@ async fn client_e2ee_vaults_and_split_database() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
     assert_eq!(value["error"], "e2ee_share_unsupported");
+}
+
+async fn share_view_count(admin: &mut Client, share_id: &str) -> u64 {
+    let shares = admin
+        .ok(Method::GET, "/api/v1/member-shares", None, StatusCode::OK)
+        .await;
+    shares["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["share_id"] == share_id)
+        .unwrap_or_else(|| panic!("share {share_id} not listed: {shares}"))["view_count"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn member_share_policy_denied_redeem_burns_no_view_and_writes_no_ok_audit() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "shares-deny.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    let (recipient_id, _) = create_user(&mut admin, "denied-recipient@example.test").await;
+    add_vault_member(&mut admin, recipient_id).await;
+    let vault = make_vault(&mut admin, "denysharevault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({"leaf_key":"denied-item","secret_type":"login","value":b64_text("denied-secret-value")}),
+    )
+    .await;
+    let sid = secret_id(&secret);
+
+    let (status, _h, issued) = issue_share(
+        &mut admin,
+        recipient_id,
+        &vault_id,
+        "secret",
+        &sid,
+        secret_rv(&secret),
+        json!(["value"]),
+        Some(1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let share_id = issued["share_id"].as_str().unwrap().to_owned();
+    let token = issued["token"].as_str().unwrap().to_owned();
+
+    // Explicit recipient deny on RevealField, applied after issuance.
+    let grant = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/grants"),
+            Some(json!({
+                "grant_scope":"secret","secret_id":sid,
+                "principal_kind":"user","principal_id":recipient_id,
+                "effect":"deny","permissions":["reveal_field"]
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let grant_id = grant["id"].as_str().unwrap().to_owned();
+
+    let mut recipient = Client::new(built.router.clone());
+    recipient.login("denied-recipient@example.test").await;
+    let (status, _h, value) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["error"], "forbidden");
+    // Pre-consume policy enforcement: zero views burned.
+    assert_eq!(share_view_count(&mut admin, &share_id).await, 0);
+    // And no false Ok `member_share.redeem` audit row.
+    let audit = admin
+        .ok(
+            Method::GET,
+            &format!("/api/v1/audit?vault_id={vault_id}&limit=4096"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    assert!(
+        !audit["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "member_share.redeem" && e["outcome"] == "ok"),
+        "policy-denied redeem must not write an Ok audit row: {audit}"
+    );
+
+    // Removing the deny lets the single view redeem successfully.
+    admin
+        .ok(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}/grants/{grant_id}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let (status, _h, redeemed) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::OK, "{redeemed}");
+    assert_eq!(wire_value(&redeemed["value"]), b"denied-secret-value");
+    assert_eq!(share_view_count(&mut admin, &share_id).await, 1);
+    // The one view is now exhausted: a second redeem is a uniform 404.
+    let (status, _h, _v) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn member_share_cert_chain_projection_rejected_at_issuance_and_redemption() {
+    use sha2::{Digest as _, Sha256};
+
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "shares-chain.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    let (recipient_id, _) = create_user(&mut admin, "chain-recipient@example.test").await;
+    add_vault_member(&mut admin, recipient_id).await;
+    let vault = make_vault(&mut admin, "chainvault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let cert = rcgen::generate_simple_self_signed(vec!["chain-cert".into()]).unwrap();
+    let der = cert.cert.der().to_vec();
+    let cert_created = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/certs"),
+            Some(json!({
+                "name":"chain-cert","encoding":"der",
+                "subject":"CN=chain-cert","issuer":"CN=chain-cert","serial":"9001",
+                "not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z",
+                "leaf":b64_bytes(&der)
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let cert_id = cert_created["cert"]["id"].as_str().unwrap().to_owned();
+    let cert_rv = cert_created["cert"]["row_version"].as_u64().unwrap();
+
+    // Issuance rejects `"chain"` (the redeem DTO carries only `leaf`).
+    let (status, _h, value) = issue_share(
+        &mut admin,
+        recipient_id,
+        &vault_id,
+        "cert",
+        &cert_id,
+        cert_rv,
+        json!(["chain"]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"], "invalid_projection");
+
+    // A legacy stored `"chain"` projection also fails closed at redemption,
+    // before consume (view_count stays 0).
+    let me = admin
+        .ok(Method::GET, "/api/v1/me", None, StatusCode::OK)
+        .await;
+    let admin_id: Id = serde_json::from_value(me["principal_id"].clone()).unwrap();
+    let raw_token = "vgs_chainfixturetoken0123456789abcdef";
+    let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
+    let now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
+    let share_id = Id::now_v7();
+    let share = vaelguard_core::VaultMemberShare {
+        scope_id: built.vault_state.scope_id,
+        id: share_id,
+        token_digest: digest,
+        issuer_principal_id: admin_id,
+        recipient_principal_id: recipient_id,
+        vault_id: Id::parse_str(&vault_id).unwrap(),
+        domain: vaelguard_core::ShareDomain::Cert,
+        item_id: Id::parse_str(&cert_id).unwrap(),
+        pinned_row_version: cert_rv,
+        projection_json: "[\"chain\"]".to_owned(),
+        created_at: now,
+        expires_at: now + time::Duration::seconds(600),
+        max_views: None,
+        view_count: 0,
+        revoked_at: None,
+    };
+    built
+        .vault_state
+        .vault_store
+        .create_member_share(&share, None)
+        .await
+        .unwrap();
+    let mut recipient = Client::new(built.router.clone());
+    recipient.login("chain-recipient@example.test").await;
+    let (status, _h, value) = redeem_share(&mut recipient, raw_token).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"], "invalid_projection");
+    assert_eq!(share_view_count(&mut admin, &share_id.to_string()).await, 0);
+}
+
+#[tokio::test]
+async fn member_share_external_binding_fails_closed_on_redeem() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "shares-ext.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    let (recipient_id, _) = create_user(&mut admin, "ext-recipient@example.test").await;
+    add_vault_member(&mut admin, recipient_id).await;
+    let vault = make_vault(&mut admin, "extvault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({"leaf_key":"ext-item","secret_type":"login","value":b64_text("ext-secret-value")}),
+    )
+    .await;
+    let sid = secret_id(&secret);
+    let (status, _h, issued) = issue_share(
+        &mut admin,
+        recipient_id,
+        &vault_id,
+        "secret",
+        &sid,
+        secret_rv(&secret),
+        json!(["value"]),
+        Some(1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let share_id = issued["share_id"].as_str().unwrap().to_owned();
+    let token = issued["token"].as_str().unwrap().to_owned();
+
+    // An active external-group binding in scope cannot be re-verified
+    // offline for the issuer principal: redemption must fail closed (403)
+    // and burn no view.
+    let policy = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"external-operators","bind_caller":true,
+                "document":{"version":1,"rules":[{
+                    "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],
+                    "kinds":["*"],"capabilities":["admin","read","reveal"],
+                    "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]
+                }]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/v1/policies/{}/bindings",
+                policy["id"].as_str().unwrap()
+            ),
+            Some(json!({
+                "principal_kind":"group","principal_id":null,"external_name":"Operators"
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+
+    let mut recipient = Client::new(built.router.clone());
+    recipient.login("ext-recipient@example.test").await;
+    let (status, _h, value) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["error"], "forbidden");
+    assert_eq!(share_view_count(&mut admin, &share_id).await, 0);
+}
+
+#[tokio::test]
+async fn disabled_secret_field_reveal_is_uniform_404_for_unprivileged_caller() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "disabled.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    create_user(&mut admin, "outsider@example.test").await;
+    let vault = make_vault(&mut admin, "disabledvault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({
+            "leaf_key":"disabled-item","secret_type":"login","disabled":true,
+            "value":b64_text("disabled-value"),
+            "fields":[{"name":"pin","type_hint":"text","encrypted":true,"value":"pin-9999"}]
+        }),
+    )
+    .await;
+    let sid = secret_id(&secret);
+
+    // Authorized owner still gets the explicit disabled 403.
+    let (status, _h, value) = admin
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}/fields/pin/reveal"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["error"], "forbidden");
+
+    // Unprivileged caller gets a uniform 404 (no existence leak), because
+    // authorization runs before the disabled check.
+    let mut outsider = Client::new(built.router.clone());
+    outsider.login("outsider@example.test").await;
+    let (status, _h, value) = outsider
+        .call(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}/fields/pin/reveal"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+    assert_eq!(value["error"], "not_found");
+}
+
+#[tokio::test]
+async fn ssh_rotation_without_fields_updates_public_key_preserving_field_id() {
+    use vaelguard_core::SecretBytes;
+    use vaelguard_core::api::{UpdateSecretDto, WireSecretBytes};
+
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "ssh-rotate.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    let vault = make_vault(&mut admin, "sshrotatevault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+
+    let (pem1, line1) = ssh_fixture(vaelguard_core::KeyKind::Ed25519);
+    let (pem2, _line2) = ssh_fixture(vaelguard_core::KeyKind::Ed25519);
+    let (pem3, _line3) = ssh_fixture(vaelguard_core::KeyKind::EcP256);
+
+    let created = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({"leaf_key":"rotate-key","secret_type":"ssh","value":b64_text(&pem1)}),
+    )
+    .await;
+    let sid = secret_id(&created);
+    let public_id = |detail: &Value| -> String {
+        detail["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "public_key")
+            .expect("public_key field present")["field_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let original_field_id = public_id(&get_secret(&mut admin, &vault_id, &sid).await);
+    let line1_blob = line1.split_whitespace().nth(1).unwrap().to_owned();
+
+    // Rotate the value with `fields: None` (omitted entirely).
+    let current = get_secret(&mut admin, &vault_id, &sid).await;
+    admin
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}"),
+            Some(json!({
+                "expected_row_version":secret_rv(&current),
+                "value":b64_text(&pem2)
+            })),
+            StatusCode::OK,
+        )
+        .await;
+    let after = get_secret(&mut admin, &vault_id, &sid).await;
+    assert_eq!(public_id(&after), original_field_id);
+    let resolved = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            Some(json!({"uri":"vg://sshrotatevault/rotate-key#public_key"})),
+            StatusCode::OK,
+        )
+        .await;
+    let line_after = resolved["value_text"].as_str().unwrap().to_owned();
+    assert_ne!(
+        line_after.split_whitespace().nth(1),
+        Some(line1_blob.as_str()),
+        "public_key must be re-derived for the rotated value"
+    );
+    // Subsequent signing succeeds with the new key.
+    let data = b"rotate-sign-data";
+    let (status, _h, signed) = sign_secret(&mut admin, &vault_id, &sid, data).await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    verify_ssh_signature(
+        data,
+        &decode_b64(signed["signature"].as_str().unwrap()),
+        &decode_b64(signed["public_key"].as_str().unwrap()),
+    );
+
+    // Rotate again with an explicit empty field replacement list (which
+    // omits public_key): the existing field_id is still preserved.
+    let current = get_secret(&mut admin, &vault_id, &sid).await;
+    let update = UpdateSecretDto {
+        expected_row_version: secret_rv(&current),
+        value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+            pem3.as_bytes(),
+        ))),
+        fields: Some(Vec::new()),
+        ..UpdateSecretDto::default()
+    };
+    admin
+        .ok(
+            Method::PUT,
+            &format!("/api/v1/vaults/{vault_id}/secrets/{sid}"),
+            Some(serde_json::to_value(&update).unwrap()),
+            StatusCode::OK,
+        )
+        .await;
+    let after2 = get_secret(&mut admin, &vault_id, &sid).await;
+    assert_eq!(public_id(&after2), original_field_id);
+    let (status, _h, signed) = sign_secret(&mut admin, &vault_id, &sid, data).await;
+    assert_eq!(status, StatusCode::OK, "{signed}");
+    verify_ssh_signature(
+        data,
+        &decode_b64(signed["signature"].as_str().unwrap()),
+        &decode_b64(signed["public_key"].as_str().unwrap()),
+    );
+}
+
+#[tokio::test]
+async fn cas_stale_returns_412_and_unique_collision_returns_409() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(dir.path(), "cas.sqlite", InstanceFlavor::Business).await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+
+    // Vaults: stale row_version -> 412; slug collision -> 409.
+    let vault_a = make_vault(&mut admin, "casva").await;
+    let vault_b = make_vault(&mut admin, "casvb").await;
+    let vb_id = vault_b["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{vb_id}"),
+            Some(json!({"expected_row_version":999,"name":"Stale"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{value}");
+    assert_eq!(value["error"], "precondition_failed");
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{vb_id}"),
+            Some(json!({"expected_row_version":1,"slug":"casva"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "conflict");
+    let va_id = vault_a["id"].as_str().unwrap().to_owned();
+
+    // Groups: stale -> 412; slug collision -> 409.
+    let g1 = make_group(&mut admin, &va_id, json!({"name":"One","slug":"g-one"})).await;
+    let g2 = make_group(&mut admin, &va_id, json!({"name":"Two","slug":"g-two"})).await;
+    let g2_id = g2["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/groups/{g2_id}"),
+            Some(json!({"expected_row_version":999,"name":"Stale"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{value}");
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/groups/{g2_id}"),
+            Some(json!({
+                "expected_row_version":g2["row_version"],"slug":"g-one"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "conflict");
+    let _ = g1;
+
+    // Secrets: stale -> 412; leaf-key collision -> 409.
+    let s1 = make_secret(
+        &mut admin,
+        &va_id,
+        json!({"leaf_key":"cas-one","secret_type":"login","value":b64_text("one")}),
+    )
+    .await;
+    let s1_id = secret_id(&s1);
+    make_secret(
+        &mut admin,
+        &va_id,
+        json!({"leaf_key":"cas-two","secret_type":"login","value":b64_text("two")}),
+    )
+    .await;
+    let (status, _h, value) = admin
+        .call(
+            Method::PUT,
+            &format!("/api/v1/vaults/{va_id}/secrets/{s1_id}"),
+            Some(json!({"expected_row_version":999,"value":b64_text("stale")})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{value}");
+    assert_eq!(value["error"], "precondition_failed");
+    let (status, _h, value) = admin
+        .call(
+            Method::PUT,
+            &format!("/api/v1/vaults/{va_id}/secrets/{s1_id}"),
+            Some(json!({"expected_row_version":secret_rv(&s1),"key":"cas-two"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "conflict");
+
+    // Certs: stale -> 412; duplicate name -> 409.
+    let cert1 = rcgen::generate_simple_self_signed(vec!["cas-cert".into()]).unwrap();
+    let c1 = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{va_id}/certs"),
+            Some(json!({
+                "name":"cas-cert","encoding":"der",
+                "subject":"CN=cas-cert","issuer":"CN=cas-cert","serial":"9101",
+                "not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z",
+                "leaf":b64_bytes(cert1.cert.der().as_ref())
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let c1_id = c1["cert"]["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/certs/{c1_id}"),
+            Some(json!({"expected_row_version":999,"name":"Stale"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{value}");
+    let cert2 = rcgen::generate_simple_self_signed(vec!["cas-cert-two".into()]).unwrap();
+    let c2 = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{va_id}/certs"),
+            Some(json!({
+                "name":"cas-cert-two","encoding":"der",
+                "subject":"CN=cas-cert-two","issuer":"CN=cas-cert-two","serial":"9102",
+                "not_before":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z",
+                "leaf":b64_bytes(cert2.cert.der().as_ref())
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let c2_id = c2["cert"]["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/certs/{c2_id}"),
+            Some(json!({
+                "expected_row_version":c2["cert"]["row_version"],"name":"cas-cert"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "conflict");
+
+    // Keys: stale -> 412; duplicate name -> 409.
+    let k1 = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{va_id}/keys"),
+            Some(json!({
+                "name":"cas-key","key_usage":"signing","key_kind":"ed25519",
+                "visibility":"public","algorithm":"ed25519",
+                "public_blob":b64_bytes(b"cas-key-blob")
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let k1_id = k1["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/keys/{k1_id}"),
+            Some(json!({"expected_row_version":999,"name":"Stale"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{value}");
+    let k2 = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{va_id}/keys"),
+            Some(json!({
+                "name":"cas-key-two","key_usage":"signing","key_kind":"ed25519",
+                "visibility":"public","algorithm":"ed25519",
+                "public_blob":b64_bytes(b"cas-key-blob")
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let k2_id = k2["id"].as_str().unwrap().to_owned();
+    let (status, _h, value) = admin
+        .call(
+            Method::PATCH,
+            &format!("/api/v1/vaults/{va_id}/keys/{k2_id}"),
+            Some(json!({
+                "expected_row_version":k2["row_version"],"name":"cas-key"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{value}");
+    assert_eq!(value["error"], "conflict");
+}
+
+#[tokio::test]
+async fn invalid_instance_flavor_env_fails_closed_with_startup_key_error() {
+    // `std::env::set_var` is unsafe in edition 2024 and this crate forbids
+    // unsafe code, so the invalid-env startup is exercised in a child
+    // process (this same test binary) with the env var set only there.
+    const CHILD_MARKER: &str = "VAELGUARD_PHASE3E2_FLAVOR_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let dir = canonical_tempdir().unwrap();
+        // Deliberately no `with_instance_flavor` override: the invalid env
+        // value must be tracked and fail closed at startup.
+        let settings = Settings::new(dir.path().join("envflavor.sqlite"))
+            .with_key([71; 32])
+            .with_admin("owner@example.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([61; 32]))
+            .with_rate_limits(no_rate_limits());
+        match app_with_handles(settings).await {
+            Err(StartupError::Key(message)) => {
+                assert!(message.contains("VAELGUARD_INSTANCE_FLAVOR"), "{message}");
+            }
+            Err(other) => panic!("expected StartupError::Key, got {other:?}"),
+            Ok(_built) => panic!("invalid VAELGUARD_INSTANCE_FLAVOR must fail closed"),
+        }
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let status = std::process::Command::new(exe)
+        .args([
+            "invalid_instance_flavor_env_fails_closed_with_startup_key_error",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("VAELGUARD_INSTANCE_FLAVOR", "not-a-flavor")
+        .env(CHILD_MARKER, "1")
+        .env_remove("VAELGUARD_CERT_KEY_UI_ENABLED")
+        .status()
+        .expect("spawn child test");
+    assert!(
+        status.success(),
+        "child invalid-flavor startup must fail closed"
+    );
 }

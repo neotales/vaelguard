@@ -152,7 +152,7 @@ async fn prepare_import(
             .collect();
         // Primary value bytes: a single attachment is opaque secret material;
         // anything richer would silently drop fields, so it fails closed.
-        let value_bytes: Vec<u8> = if let Some(attachment) = entry.attachments.first() {
+        let value_bytes: &[u8] = if let Some(attachment) = entry.attachments.first() {
             let notes_empty = entry.notes.as_ref().is_none_or(|n| n.as_str().is_empty());
             let password_empty = entry
                 .password
@@ -166,12 +166,9 @@ async fn prepare_import(
             {
                 return Err(unsupported_entry());
             }
-            attachment.bytes.expose().to_vec()
+            attachment.bytes.expose()
         } else {
-            entry
-                .password
-                .as_ref()
-                .map_or_else(Vec::new, |p| p.expose().to_vec())
+            entry.password.as_ref().map_or(&[][..], |p| p.expose())
         };
         let mut fields: Vec<SecretFieldDto> = Vec::with_capacity(entry.custom_fields.len());
         for (index, custom) in entry.custom_fields.iter().enumerate() {
@@ -242,7 +239,7 @@ async fn prepare_import(
             } else {
                 Some(entry.username.clone())
             },
-            value: Some(WireSecretBytes::new(SecretBytes::from_slice(&value_bytes))),
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(value_bytes))),
             notes,
             fields,
             tags,
@@ -253,6 +250,12 @@ async fn prepare_import(
     Ok(dtos)
 }
 
+/// Import KDBX entries with partial-commit semantics: all entries are
+/// shape-validated up front (`prepare_import`), then created one-by-one via
+/// the canonical secret-create handler. If creation of an entry fails, the
+/// handler returns that error immediately and entries already created stay
+/// committed (no rollback); re-running the import may then conflict on the
+/// already-imported keys.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn import_handler(
     State(state): State<VaultServerState>,
@@ -310,14 +313,14 @@ pub(super) async fn import_handler(
     // sealing, authorization, and SSH parity behavior to direct API writes.
     for dto in &dtos {
         let bytes = match serde_json::to_vec(dto) {
-            Ok(b) => b,
+            Ok(b) => Zeroizing::new(b),
             Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         let response = create_secret_handler(
             State(state.clone()),
             Extension(caller.clone()),
             Path(body.vault_id),
-            Bytes::from(bytes),
+            Bytes::from_owner(bytes),
         )
         .await;
         if !response.status().is_success() {
@@ -435,7 +438,7 @@ pub(super) async fn export_handler(
         };
         total += value_bytes.len();
         // Notes export only with per-target RevealField authorization.
-        let mut notes_text: Option<String> = None;
+        let mut notes_text: Option<Zeroizing<String>> = None;
         if secret.notes_cipher.is_some() {
             let notes_ok = match secret_cap_allowed(
                 &state,
@@ -483,7 +486,7 @@ pub(super) async fn export_handler(
                 };
                 total += bytes.len();
                 notes_text = match String::from_utf8(bytes.expose().to_vec()) {
-                    Ok(s) => Some(s),
+                    Ok(s) => Some(Zeroizing::new(s)),
                     Err(_) => return unsupported_entry(),
                 };
             }
@@ -529,9 +532,9 @@ pub(super) async fn export_handler(
             if !allowed {
                 continue;
             }
-            let text = if field.storage == FieldStorage::Plain {
+            let text: Zeroizing<String> = if field.storage == FieldStorage::Plain {
                 match &field.plain_value {
-                    Some(p) => p.clone(),
+                    Some(p) => Zeroizing::new(p.clone()),
                     None => continue,
                 }
             } else {
@@ -559,7 +562,7 @@ pub(super) async fn export_handler(
                     Err(resp) => return resp,
                 };
                 match String::from_utf8(bytes.expose().to_vec()) {
-                    Ok(s) => s,
+                    Ok(s) => Zeroizing::new(s),
                     Err(_) => return unsupported_entry(),
                 }
             };
@@ -569,7 +572,7 @@ pub(super) async fn export_handler(
             }
             custom_fields.push(KdbxCustomField {
                 key: field.field_key.as_str().to_owned(),
-                value: KdbxFieldValue::Text(RemoteSecretText::new(text)),
+                value: KdbxFieldValue::Text(RemoteSecretText::new(text.as_str().to_owned())),
                 protected: field.storage == FieldStorage::Sealed,
             });
         }
@@ -581,7 +584,7 @@ pub(super) async fn export_handler(
         entry.username = secret.username.clone().unwrap_or_default();
         entry.password = Some(RemoteSecretBytes::from_slice(value_bytes.expose()));
         entry.url = secret.url.clone().unwrap_or_default();
-        entry.notes = notes_text.map(RemoteSecretText::new);
+        entry.notes = notes_text.map(|s| RemoteSecretText::new(s.as_str().to_owned()));
         entry.custom_fields = custom_fields;
         entry.tags = tags
             .iter()

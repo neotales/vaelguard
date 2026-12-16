@@ -19,8 +19,8 @@ use crate::vault_auth::CallerContext;
 use crate::vault_state::VaultServerState;
 
 use super::{
-    authorize_vault, fail, fmt_ts, make_audit_input, map_cas_error, map_store_error, now_micros,
-    parse_json_bytes, require_scope, resolve_if_match_row_version,
+    authorize_vault, fail, fmt_ts, make_audit_input, map_store_error, now_micros, parse_json_bytes,
+    require_scope, resolve_if_match_row_version,
 };
 
 pub(super) fn router() -> Router<VaultServerState> {
@@ -297,7 +297,7 @@ pub(super) async fn update_group(
             )
             .await
         {
-            return map_cas_error(err);
+            return map_store_error(err);
         }
         current_at = match state
             .vault_store
@@ -377,7 +377,7 @@ pub(super) async fn update_group(
         .update_group(caller.scope_id, &updated, expected_at, Some(audit))
         .await
     {
-        return map_cas_error(err);
+        return map_store_error(err);
     }
     match state
         .vault_store
@@ -430,7 +430,10 @@ pub(super) async fn delete_group(
     {
         return resp;
     }
-    let body_expected = super::common::parse_optional_row_version(&body).unwrap_or(None);
+    let body_expected = match super::common::parse_optional_row_version(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let expected = match resolve_if_match_row_version(&headers, body_expected, current.row_version)
     {
         Ok(v) => v,
@@ -463,7 +466,7 @@ pub(super) async fn delete_group(
         .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }
 

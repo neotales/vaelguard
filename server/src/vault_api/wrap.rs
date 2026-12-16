@@ -7,7 +7,9 @@
 //! consuming anything. Every response is `Cache-Control: no-store`.
 #![allow(clippy::result_large_err)]
 
-use super::common::{fail, make_audit_input, map_store_error, now_micros, require_scope};
+use super::common::{
+    fail, make_audit_input, map_store_error, now_micros, require_scope, secret_reply,
+};
 use crate::vault_auth::CallerContext;
 use crate::vault_state::VaultServerState;
 use axum::{
@@ -35,31 +37,6 @@ use vaelguard_store::ext::wrap::{
 use zeroize::Zeroizing;
 
 type ApiResult = Result<Response, Response>;
-
-struct SecretBody(Zeroizing<Vec<u8>>);
-impl AsRef<[u8]> for SecretBody {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-fn secret_reply<T: Serialize>(status: StatusCode, value: &T, capacity: usize) -> ApiResult {
-    let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-    serde_json::to_writer(&mut *bytes, value)
-        .map_err(|_| fail_no_store(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    Ok((
-        status,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
-        ],
-        axum::body::Bytes::from_owner(SecretBody(bytes)),
-    )
-        .into_response())
-}
 
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
@@ -269,7 +246,7 @@ async fn create_wrap(
         None,
     )
     .await?;
-    secret_reply(
+    Ok(secret_reply(
         StatusCode::CREATED,
         &WrappedCreated {
             token: WireSecretText::from_str_slice(token),
@@ -278,7 +255,7 @@ async fn create_wrap(
             ttl_secs,
         },
         512,
-    )
+    ))
 }
 
 async fn unwrap(
@@ -355,7 +332,7 @@ async fn unwrap(
         None,
     )
     .await?;
-    secret_reply(
+    Ok(secret_reply(
         StatusCode::OK,
         &Unwrapped {
             payload,
@@ -363,7 +340,7 @@ async fn unwrap(
             expires_at: fmt(row.expires_at)?,
         },
         payload.get().len().saturating_add(256),
-    )
+    ))
 }
 
 async fn lookup(

@@ -37,7 +37,6 @@ pub(super) fn precondition_failed() -> Response {
 }
 
 /// Zeroized secret-bearing JSON reply (`Cache-Control: no-store`, owned zeroizing bytes).
-#[allow(dead_code)]
 pub(super) fn secret_reply<T: Serialize>(
     status: StatusCode,
     value: &T,
@@ -63,6 +62,9 @@ pub(super) fn secret_reply<T: Serialize>(
 pub(super) fn map_store_error(err: StoreError) -> Response {
     match err {
         StoreError::NotFound => fail(StatusCode::NOT_FOUND, "not_found"),
+        StoreError::PreconditionFailed => {
+            fail(StatusCode::PRECONDITION_FAILED, "precondition_failed")
+        }
         StoreError::Conflict => fail(StatusCode::CONFLICT, "conflict"),
         StoreError::Invalid => fail(StatusCode::BAD_REQUEST, "invalid_input"),
         StoreError::PolicyViolation => fail(StatusCode::BAD_REQUEST, "policy_violation"),
@@ -77,15 +79,6 @@ pub(super) fn map_store_error(err: StoreError) -> Response {
         | StoreError::UnsupportedSchemaVersion { .. }
         | StoreError::Store
         | StoreError::Unsupported => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    }
-}
-
-/// Map a CAS `Conflict` (stale `expected_row_version`) to `412`; other errors as [`map_store_error`].
-pub(super) fn map_cas_error(err: StoreError) -> Response {
-    if matches!(err, StoreError::Conflict) {
-        precondition_failed()
-    } else {
-        map_store_error(err)
     }
 }
 

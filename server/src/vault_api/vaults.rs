@@ -24,9 +24,9 @@ use crate::vault_query::parse_row_version_query;
 use crate::vault_state::VaultServerState;
 
 use super::{
-    authorize_vault, fail, fmt_ts, is_vault_owner, make_audit_input, map_cas_error,
-    map_store_error, not_found, now_micros, parse_json_bytes, require_scope,
-    resolve_expected_row_version, resolve_if_match_row_version,
+    authorize_vault, fail, fmt_ts, is_vault_owner, make_audit_input, map_store_error, not_found,
+    now_micros, parse_json_bytes, require_scope, resolve_expected_row_version,
+    resolve_if_match_row_version,
 };
 
 pub(super) fn vault_to_dto(v: &Vault) -> Result<VaultDto, Response> {
@@ -336,6 +336,7 @@ pub(super) async fn get_vault(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn update_vault(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
@@ -402,8 +403,11 @@ pub(super) async fn update_vault(
         }
         updated.name = trimmed.to_owned();
     }
-    if req.description.is_some() {
-        updated.description = req.description.clone();
+    if let Some(description) = &req.description {
+        if description.len() > 512 {
+            return fail(StatusCode::BAD_REQUEST, "invalid_description");
+        }
+        updated.description = Some(description.clone());
     }
     if let Some(kind) = req.vault_kind {
         updated.vault_kind = kind;
@@ -430,7 +434,7 @@ pub(super) async fn update_vault(
         .update_vault(&updated, expected, Some(audit))
         .await
     {
-        return map_cas_error(err);
+        return map_store_error(err);
     }
     match state.vault_store.get_vault(caller.scope_id, vault_id).await {
         Ok(v) => match vault_to_dto(&v) {
@@ -600,6 +604,24 @@ pub(super) async fn create_vault(
                 .is_err()
                 || !intent.is_core_permitted()
             {
+                return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+            }
+            // Pre-validate the untrusted VG01 header (bounds/magic/KDF sanity)
+            // before persisting an opaque client slot. The server never opens
+            // client slots, and the wrapping kind is recipient-dependent
+            // (X25519 recipient, passphrase, or symmetric), so accept a header
+            // that parses under any envelope key kind.
+            let header_ok = [KeyKind::SymmetricKey, KeyKind::Passphrase, KeyKind::X25519]
+                .iter()
+                .any(|kind| {
+                    vaelguard_seal::parse_header(
+                        &client_slot.wrapped_key.0,
+                        *kind,
+                        &OpenLimits::standard(),
+                    )
+                    .is_ok()
+                });
+            if !header_ok {
                 return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
             }
             slots.push(VaultKeySlot {
@@ -794,6 +816,6 @@ pub(super) async fn delete_vault(
         .await
     {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => map_cas_error(err),
+        Err(err) => map_store_error(err),
     }
 }

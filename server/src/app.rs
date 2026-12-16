@@ -714,7 +714,7 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
              JOIN auth_membership_role mr ON mr.membership_id = m.id \
              JOIN auth_role r ON r.id = mr.role_id \
              WHERE m.tenant_id = ?1 AND r.tenant_id = ?2 AND m.status = 'active' \
-             AND r.name IN ('owner', 'admin') ORDER BY m.user_id ASC",
+             AND r.name IN ('owner', 'admin') ORDER BY CASE r.name WHEN 'owner' THEN 0 ELSE 1 END, m.user_id ASC",
             QueryOptions::new()
                 .indexed([])
                 .bind(
@@ -735,14 +735,15 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
         .await
         .map_err(|_| StartupError::Query)?;
     let mut seeded_user_flavor = false;
-    if scope.flavor == InstanceFlavor::User
-        && opened
+    if scope.flavor == InstanceFlavor::User {
+        // Include revoked rows so a revoked sole user cannot be replaced by
+        // another admin; store errors fail closed instead of being swallowed.
+        let members = opened
             .vault_store
-            .list_members(scope.id, false)
+            .list_members(scope.id, true)
             .await
-            .is_ok_and(|members| !members.is_empty())
-    {
-        seeded_user_flavor = true;
+            .map_err(|_| StartupError::Query)?;
+        seeded_user_flavor = !members.is_empty();
     }
     let now = floor_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
     for row in rows {
@@ -800,6 +801,16 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     if settings.vaelspire_client_secret_invalid() {
         return Err(StartupError::Key(
             "VAELGUARD_VAELSPIRE_CLIENT_SECRET is not valid text",
+        ));
+    }
+    if settings.instance_flavor_env_invalid() {
+        return Err(StartupError::Key(
+            "VAELGUARD_INSTANCE_FLAVOR must be 'user', 'family', or 'business'",
+        ));
+    }
+    if settings.cert_key_ui_env_invalid() {
+        return Err(StartupError::Key(
+            "VAELGUARD_CERT_KEY_UI_ENABLED must be 'true' or 'false'",
         ));
     }
     crate::auth::vaelspire::validate_settings(settings.auth()).map_err(StartupError::Key)?;
