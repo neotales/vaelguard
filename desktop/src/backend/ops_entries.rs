@@ -1,192 +1,149 @@
-//! Entry CRUD, derived hierarchical path preview/rename, KV tags, custom fields,
-//! inline Login<->Passkey linking, live TOTP/HOTP, and Version History inspect/restore.
-
-use std::collections::{HashMap, HashSet};
+//! Mark 2 secret CRUD: Tree (`group_id` + `leaf_key`) and Flat K/V
+//! (`key` + `create_missing_groups`) addressing, unified custom fields,
+//! strict `key=value` tags, attachments, versions, TOTP/HOTP, passkeys,
+//! template management, and `vg://` resolution. Local mode operates
+//! strictly on the singleton vault; Remote keeps multi-vault CRUD.
 
 use vaelguard_client::ClientError;
 use vaelguard_core::api::{
-    CertMetaInputDto, CreateSecretLinkRequestDto, CreateSecretRequestDto, FolderDto,
-    KeyMetaInputDto, RevealSecretResponseDto, SecretDetailDto, SecretLinkDto, SecretSummaryDto,
-    SecretVersionMetaDto, UpdateSecretRequestDto,
+    AttachmentMetaDto, CreateSecretDto, RevealSecretRequestDto, SecretFieldDto, SecretTagDto,
+    SecretVersionSummaryDto, TemplateDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    CustomField, Id, MAX_FOLDER_DEPTH, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBytes,
-    SecretLinkKind, SecretText, Timestamp, VaultPath, VaultSecretKind, VaultStore,
-    derive_canonical_path, format_rfc3339_micros, parse_rfc3339_micros, slugify_segment,
+    FieldTypeHint, Id, PatchField, SecretAddressWrite, SecretBytes, SecretText, VaultSecretTag,
+    VgUri, format_rfc3339_micros,
 };
-use vaelguard_daemon::{DaemonRequest, DaemonResponse};
-use vaelguard_seal::TotpCode;
+use vaelguard_daemon::{DaemonRequest, DaemonResponse, SecretWriteInput};
+use vaelguard_seal::{OtpAuthUri, OtpKind, TotpCode};
 
 use super::{
-    BackendMode, DesktopBackend, RevealedSecret, current_unix_secs, generate_passkey_body,
-    map_daemon_err, validate_desktop_payload_fips, validate_desktop_secret_request_fips,
+    BackendMode, DesktopBackend, PasskeyAlg, PasskeyBody, RevealedSecret, VaultSummary,
+    attachment_meta_from_local, group_dto_from_local, map_daemon_err, secret_summary_from_local,
 };
 
+fn tag_dtos_to_pairs(tags: &[SecretTagDto]) -> Vec<String> {
+    tags.iter().map(SecretTagDto::as_pair).collect()
+}
+
+fn version_summary_from_meta(
+    m: &vaelguard_core::VaultSecretVersionMeta,
+) -> Result<SecretVersionSummaryDto, ClientError> {
+    Ok(SecretVersionSummaryDto {
+        secret_id: m.id,
+        row_version: m.row_version,
+        secret_type: m.secret_type.clone(),
+        template_revision: m.template_revision,
+        group_id: m.group_id,
+        leaf_key: m.leaf_key.as_str().to_owned(),
+        disabled: m.disabled,
+        deleted_at: match m.deleted_at {
+            Some(ts) => Some(format_rfc3339_micros(ts)?),
+            None => None,
+        },
+        recorded_at: format_rfc3339_micros(m.recorded_at)?,
+    })
+}
+
+fn field_dto_from_local_row(f: &vaelguard_core::VaultSecretField) -> SecretFieldDto {
+    SecretFieldDto {
+        field_id: Some(f.field_id),
+        name: f.field_key.as_str().to_owned(),
+        label: f.label.clone(),
+        type_hint: f.type_hint,
+        encrypted: f.storage == vaelguard_core::FieldStorage::Sealed,
+        sort_order: f.sort_order,
+        // Detail projections never carry values.
+        value: None,
+        sealed_value: None,
+        seal_id: None,
+        key_id: None,
+        outer_key_id: None,
+    }
+}
+
 impl DesktopBackend {
-    /// Compute a live read-only canonical path preview (`group/child-group/title` or `title` at
-    /// root) from the currently cached `folders` and `title` without mutating any state.
+    /// Preview the full canonical key for Tree addressing (`full_prefix/leaf` or `leaf`).
     #[must_use]
-    pub fn preview_canonical_path(&self, folder_id: Option<Id>, title: &str) -> String {
-        let folder_map: HashMap<Id, &FolderDto> = self.folders.iter().map(|f| (f.id, f)).collect();
-        let mut ancestors = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = folder_id;
-        while let Some(fid) = cur {
-            if ancestors.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
-                break;
-            }
-            let Some(f) = folder_map.get(&fid) else {
-                break;
-            };
-            if let Some(name) = f.name.as_deref().filter(|n| !n.trim().is_empty()) {
-                ancestors.push(name);
-            }
-            cur = f.parent_id;
-        }
-        ancestors.reverse();
-
-        let trimmed_title = title.trim();
-        if trimmed_title.is_empty() {
-            let mut segs = Vec::with_capacity(ancestors.len() + 1);
-            for a in &ancestors {
-                if let Ok(s) = slugify_segment(a) {
-                    segs.push(s);
-                }
-            }
-            segs.push("<title>".to_owned());
-            return segs.join("/");
-        }
-
-        match derive_canonical_path(&ancestors, trimmed_title) {
-            Ok(p) => p.as_str().to_owned(),
-            Err(_) => {
-                let mut segs = Vec::with_capacity(ancestors.len() + 1);
-                for a in &ancestors {
-                    if let Ok(s) = slugify_segment(a) {
-                        segs.push(s);
-                    }
-                }
-                segs.push("<invalid-title>".to_owned());
-                segs.join("/")
-            }
+    pub fn preview_key_path(&self, group_id: Option<Id>, leaf_key: &str) -> String {
+        match group_id {
+            Some(gid) => match self.groups.iter().find(|g| g.id == gid) {
+                Some(g) if !g.full_prefix.is_empty() => format!("{}/{}", g.full_prefix, leaf_key),
+                _ => leaf_key.to_owned(),
+            },
+            None => leaf_key.to_owned(),
         }
     }
 
-    /// Compute a folder's indented display path (`Parent / Child`) for Group Pickers.
+    /// Display path for a group (its `full_prefix`, falling back to name).
     #[must_use]
-    pub fn folder_display_path(&self, folder_id: Id) -> String {
-        let folder_map: HashMap<Id, &FolderDto> = self.folders.iter().map(|f| (f.id, f)).collect();
-        let mut parts = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = Some(folder_id);
-        while let Some(fid) = cur {
-            if parts.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
-                break;
-            }
-            let Some(f) = folder_map.get(&fid) else {
-                break;
-            };
-            parts.push(f.name.as_deref().unwrap_or("Group").to_owned());
-            cur = f.parent_id;
-        }
-        parts.reverse();
-        parts.join(" / ")
-    }
-
-    /// Return the depth (`1..=8`) of `folder_id` in the active vault's folder tree.
-    #[must_use]
-    pub fn folder_depth(&self, folder_id: Id) -> usize {
-        let folder_map: HashMap<Id, &FolderDto> = self.folders.iter().map(|f| (f.id, f)).collect();
-        let mut depth = 0usize;
-        let mut seen = HashSet::new();
-        let mut cur = Some(folder_id);
-        while let Some(fid) = cur {
-            if depth >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
-                break;
-            }
-            let Some(f) = folder_map.get(&fid) else {
-                break;
-            };
-            depth += 1;
-            cur = f.parent_id;
-        }
-        depth
-    }
-
-    /// Derive a collision-free canonical [`VaultPath`] for `(folder_id, kind, title)`.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on invalid title, depth > 8, or lock failure.
-    pub async fn derive_unique_path(
-        &self,
-        vault_id: Id,
-        folder_id: Option<Id>,
-        kind: VaultSecretKind,
-        title: &str,
-    ) -> Result<VaultPath, ClientError> {
-        if self.mode == BackendMode::Local
-            && let Some(ref local) = self.local
-        {
-            return local
-                .derive_unique_path(vault_id, folder_id, kind, title)
-                .await;
-        }
-        let folder_map: HashMap<Id, &FolderDto> = self.folders.iter().map(|f| (f.id, f)).collect();
-        let mut ancestors = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = folder_id;
-        while let Some(fid) = cur {
-            if ancestors.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
-                return Err(ClientError::Conflict);
-            }
-            let f = folder_map.get(&fid).ok_or(ClientError::NotFound)?;
-            let name = f
-                .name
-                .as_deref()
-                .filter(|n| !n.trim().is_empty())
-                .ok_or(ClientError::InvalidInput("folder has empty name"))?;
-            ancestors.push(name);
-            cur = f.parent_id;
-        }
-        ancestors.reverse();
-        let base = derive_canonical_path(&ancestors, title)?;
-        let taken: HashSet<&str> = self
-            .all_vault_secrets
+    pub fn group_display_path(&self, group_id: Id) -> String {
+        self.groups
             .iter()
-            .filter(|s| s.secret_kind == kind)
-            .map(|s| s.path.as_str())
-            .collect();
-        if !taken.contains(base.as_str()) {
-            return Ok(base);
-        }
-        for n in 2..=1000 {
-            let suffixed = format!("{title}-{n}");
-            let cand = derive_canonical_path(&ancestors, &suffixed)?;
-            if !taken.contains(cand.as_str()) {
-                return Ok(cand);
-            }
-        }
-        Err(ClientError::Conflict)
+            .find(|g| g.id == group_id)
+            .map_or_else(String::new, |g| {
+                if g.full_prefix.is_empty() {
+                    g.name.clone()
+                } else {
+                    g.full_prefix.clone()
+                }
+            })
     }
 
-    /// Select an entry and load its non-secret metadata + attachments + tags + version history,
-    /// wiping any revealed secret, inspected historical version, and OTP codes.
+    /// Depth (segment count) of a group by `full_prefix`.
+    #[must_use]
+    pub fn group_depth(&self, group_id: Id) -> usize {
+        self.groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map_or(0, |g| {
+                g.full_prefix.matches('/').count() + usize::from(!g.full_prefix.is_empty())
+            })
+    }
+
+    /// Derive a collision-free variant of `key` against the cached summaries
+    /// by appending ` (2)`, ` (3)`, ... to the leaf segment.
+    #[must_use]
+    pub fn derive_unique_key(&self, key: &str) -> String {
+        if !self.all_vault_secrets.iter().any(|s| s.key == key) {
+            return key.to_owned();
+        }
+        for n in 2..1000 {
+            let candidate = format!("{key} ({n})");
+            if !self.all_vault_secrets.iter().any(|s| s.key == candidate) {
+                return candidate;
+            }
+        }
+        format!("{key} (overflow)")
+    }
+
+    async fn local_groups_raw(&self) -> Result<Vec<vaelguard_core::VaultGroup>, ClientError> {
+        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+        if self.mode == BackendMode::Local
+            && let Some(vault_id) = self.selected_vault_id
+            && local.vault_id() != vault_id
+        {
+            return Err(ClientError::NotFound);
+        }
+        local.list_groups().await
+    }
+
+    /// Select a secret and load its detail/tags/attachments/versions (wiping any reveal).
     ///
     /// # Errors
-    /// Returns [`ClientError`] if missing or locked/sealed.
-    pub async fn select_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-    ) -> Result<&SecretDetailDto, ClientError> {
+    /// Returns [`ClientError`] on lock, missing secret, or transport failure.
+    pub async fn select_secret(&mut self, secret_id: Id) -> Result<(), ClientError> {
         self.hide_revealed();
+        self.selected_detail = None;
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
+        self.selected_attachments.clear();
+        self.selected_versions.clear();
+
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     let vault_slug = self
-                        .vaults
-                        .iter()
-                        .find(|v| v.id == vault_id)
+                        .selected_vault()
                         .map(|v| v.slug.clone())
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
@@ -203,1085 +160,1353 @@ impl DesktopBackend {
                         DaemonResponse::SecretDetail(d) => d,
                         _ => return Err(ClientError::Io("unexpected daemon get secret")),
                     };
-                    self.selected_versions.clear();
-                    self.selected_secret_tags.clear();
-                    self.selected_attachments.clear();
-                    self.selected_secret_icon_id = None;
+                    self.selected_secret_icon_id = detail.secret.icon_id.clone();
+                    self.selected_secret_tags = detail.secret.tags.clone();
+                    self.selected_attachments = detail.attachments.clone();
                     self.selected_detail = Some(detail);
+                    Ok(())
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                    let detail = local.get_secret(vault_id, secret_id).await?;
-                    let versions_raw = local.list_secret_versions(vault_id, secret_id).await?;
-                    self.selected_versions = versions_raw
-                        .into_iter()
-                        .map(|v| {
-                            Ok(SecretVersionMetaDto {
-                                id: v.id,
-                                secret_id: v.secret_id,
-                                version_num: v.version_num,
-                                dek_id: v.dek_id,
-                                dek_epoch: v.dek_epoch,
-                                field_manifest: v.field_manifest,
-                                created_at: format_rfc3339_micros(v.created_at)?,
-                            })
+                    let _ = local.vault_id();
+                    let secret = local.get_secret(secret_id).await?;
+                    let raw_groups = self.local_groups_raw().await?;
+                    self.groups = raw_groups
+                        .iter()
+                        .map(group_dto_from_local)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let tag_rows = local.list_secret_tags(secret_id).await?;
+                    let tags: Vec<SecretTagDto> = tag_rows
+                        .iter()
+                        .map(|t: &VaultSecretTag| SecretTagDto {
+                            key: t.tag_key.clone(),
+                            value: t.tag_value.clone(),
                         })
-                        .collect::<Result<Vec<_>, ClientError>>()?;
-                    self.selected_secret_tags = local.list_secret_tags(vault_id, secret_id).await?;
-                    self.selected_attachments =
-                        local.list_secret_attachments(vault_id, secret_id).await?;
-                    self.selected_secret_icon_id =
-                        self.secret_icon_ids.get(&secret_id).cloned().flatten();
-                    self.selected_detail = Some(detail);
+                        .collect();
+                    let summary = secret_summary_from_local(&secret, &raw_groups, tags.clone())?;
+                    self.selected_secret_icon_id = secret.icon_id.clone();
+                    self.selected_secret_tags = tags;
+                    let fields = local
+                        .list_secret_fields(secret_id)
+                        .await?
+                        .iter()
+                        .map(field_dto_from_local_row)
+                        .collect();
+                    self.selected_attachments = local
+                        .list_secret_attachments(secret_id)
+                        .await?
+                        .iter()
+                        .map(attachment_meta_from_local)
+                        .collect();
+                    self.selected_versions = local
+                        .list_secret_versions(secret_id)
+                        .await?
+                        .iter()
+                        .map(version_summary_from_meta)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    self.selected_detail = Some(vaelguard_core::api::SecretDetailDto {
+                        secret: summary,
+                        fields,
+                        attachments: self.selected_attachments.clone(),
+                    });
+                    Ok(())
                 }
             }
             BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                let detail = remote.get_secret(vault_id, kind, secret_id).await?;
-                let versions = remote
-                    .list_secret_versions(vault_id, kind, secret_id)
-                    .await?;
-                self.selected_versions = versions.versions;
-                self.selected_secret_tags.clear();
-                self.selected_attachments.clear();
-                self.selected_secret_icon_id = None;
+                let detail = remote.get_secret(vault_id, secret_id).await?;
+                self.selected_secret_icon_id = detail.secret.icon_id.clone();
+                self.selected_secret_tags = detail.secret.tags.clone();
+                self.selected_attachments = detail.attachments.clone();
+                self.selected_versions = remote
+                    .list_secret_versions(vault_id, secret_id)
+                    .await
+                    .map(|r| r.versions)
+                    .unwrap_or_default();
                 self.selected_detail = Some(detail);
+                Ok(())
             }
         }
-        Ok(self.selected_detail.as_ref().expect("just set"))
     }
 
-    /// Create a typed entry in `vault_id` and select it.
+    /// Create a secret from a Mark 2 [`CreateSecretDto`] (Tree or Flat addressing).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on validation, conflict, lock, or server failure.
+    /// Returns [`ClientError`] on invalid address/template/fields, conflict, or lock.
     pub async fn create_secret(
         &mut self,
-        vault_id: Id,
-        req: CreateSecretRequestDto,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() {
-            validate_desktop_secret_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
-        }
-        let summary = match self.mode {
-            BackendMode::Local => {
-                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-                    return Err(ClientError::InvalidInput(
-                        "daemon mode secret creation requires create_secret_payload",
-                    ));
-                }
-                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local.create_secret(vault_id, req).await?
-            }
-            BackendMode::Remote => {
-                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                remote.create_secret(vault_id, &req).await?
-            }
-        };
-        self.selected_vault_id = Some(vault_id);
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, summary.id).await?;
-        Ok(summary)
-    }
-
-    /// Create a local entry directly from a domain [`Payload`].
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on validation, lock, or DB/daemon failure.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_secret_payload(
-        &mut self,
-        vault_id: Id,
-        folder_id: Option<Id>,
-        path: &str,
-        title: Option<&str>,
-        tags: Vec<String>,
-        icon_id: Option<&str>,
-        expires_at: Option<Timestamp>,
-        payload: Payload,
-        key_meta_in: Option<&KeyMetaInputDto>,
-        cert_meta_in: Option<&CertMetaInputDto>,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() {
-            validate_desktop_payload_fips(&payload, key_meta_in)?;
-        }
-        let secret_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-            let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
-                .map(|v| v.slug.clone())
-                .ok_or(ClientError::NotFound)?;
-            let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-            let encoded = PayloadCodec::encode(&payload)?;
-            let payload_bytes = SecretBytes::from_slice(encoded.expose());
-            let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-            match daemon
-                .request(&DaemonRequest::PutSecret {
-                    db_path,
-                    vault_slug,
-                    secret_id: None,
-                    folder_id,
-                    path: path.to_owned(),
-                    title: title.map(str::to_owned),
-                    tags,
-                    summary: None,
-                    icon_id: icon_id.map(str::to_owned),
-                    disabled: false,
-                    expires_at,
-                    payload_bytes,
-                    expected_row_version: None,
-                    key_meta: key_meta_in.cloned(),
-                    cert_meta: cert_meta_in.cloned(),
-                })
-                .await
-                .map_err(map_daemon_err)?
-            {
-                DaemonResponse::PutSecretResult(summary) => summary.id,
-                _ => return Err(ClientError::Io("unexpected daemon PutSecret response")),
-            }
-        } else {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local
-                .create_secret_payload(
-                    vault_id,
-                    folder_id,
-                    path,
-                    title,
-                    tags,
-                    None,
-                    icon_id,
-                    false,
-                    expires_at,
-                    payload,
-                    key_meta_in,
-                    cert_meta_in,
-                )
-                .await?
-                .id
-        };
-        self.selected_vault_id = Some(vault_id);
-        self.refresh_active().await?;
-        let detail = self.select_secret(vault_id, secret_id).await?;
-        Ok(detail.secret.clone())
-    }
-
-    /// Update an entry (appending a new encrypted version) and refresh metadata.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on optimistic conflict, validation, lock, or server failure.
-    pub async fn update_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        req: UpdateSecretRequestDto,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() {
-            validate_desktop_secret_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
-        }
-        self.hide_revealed();
-        let summary = match self.mode {
-            BackendMode::Local => {
-                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-                    return Err(ClientError::InvalidInput(
-                        "daemon mode secret updates require update_secret_payload",
-                    ));
-                }
-                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local.update_secret(vault_id, secret_id, req).await?
-            }
-            BackendMode::Remote => {
-                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                remote
-                    .update_secret(vault_id, kind, secret_id, &req)
-                    .await?
-            }
-        };
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, summary.id).await?;
-        Ok(summary)
-    }
-
-    /// Update a local entry directly from a domain [`Payload`], appending a new encrypted version.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, conflict, or DB/daemon failure.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn update_secret_payload(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        folder_id: Option<Id>,
-        path: &str,
-        title: Option<&str>,
-        tags: Vec<String>,
-        payload: Payload,
-        key_meta_in: Option<&KeyMetaInputDto>,
-        cert_meta_in: Option<&CertMetaInputDto>,
-        expected_row_version: u64,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() {
-            validate_desktop_payload_fips(&payload, key_meta_in)?;
-        }
-        self.hide_revealed();
-        let updated_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-            let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
-                .map(|v| v.slug.clone())
-                .ok_or(ClientError::NotFound)?;
-            let existing_detail = self
-                .selected_detail
-                .as_ref()
-                .filter(|d| d.secret.id == secret_id);
-            let existing_icon = self.secret_icon_ids.get(&secret_id).cloned().flatten();
-            let existing_disabled = existing_detail.is_some_and(|d| d.secret.disabled);
-            let existing_expires = existing_detail
-                .and_then(|d| d.secret.expires_at.as_deref())
-                .and_then(|s| parse_rfc3339_micros(s).ok());
-            let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-            let encoded = PayloadCodec::encode(&payload)?;
-            let payload_bytes = SecretBytes::from_slice(encoded.expose());
-            let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-            match daemon
-                .request(&DaemonRequest::PutSecret {
-                    db_path,
-                    vault_slug,
-                    secret_id: Some(secret_id),
-                    folder_id,
-                    path: path.to_owned(),
-                    title: title.map(str::to_owned),
-                    tags,
-                    summary: None,
-                    icon_id: existing_icon,
-                    disabled: existing_disabled,
-                    expires_at: existing_expires,
-                    payload_bytes,
-                    expected_row_version: Some(expected_row_version),
-                    key_meta: key_meta_in.cloned(),
-                    cert_meta: cert_meta_in.cloned(),
-                })
-                .await
-                .map_err(map_daemon_err)?
-            {
-                DaemonResponse::PutSecretResult(summary) => summary.id,
-                _ => return Err(ClientError::Io("unexpected daemon PutSecret response")),
-            }
-        } else {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local
-                .update_secret_payload(
-                    vault_id,
-                    secret_id,
-                    folder_id,
-                    path,
-                    title,
-                    tags,
-                    None,
-                    payload,
-                    key_meta_in,
-                    cert_meta_in,
-                    expected_row_version,
-                )
-                .await?
-                .id
-        };
-        self.refresh_active().await?;
-        let detail = self.select_secret(vault_id, updated_id).await?;
-        Ok(detail.secret.clone())
-    }
-
-    /// Update a local entry's `disabled` flag and `expires_at` timestamp (`set_secret_status`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, optimistic conflict, or DB failure.
-    pub async fn set_secret_expiry(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        disabled: bool,
-        expires_at: Option<Timestamp>,
-        expected_row_version: u64,
-    ) -> Result<u64, ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let next_rv = local
-            .set_secret_status(
-                vault_id,
-                secret_id,
-                disabled,
-                expires_at,
-                expected_row_version,
-            )
-            .await?;
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        Ok(next_rv)
-    }
-
-    /// Move and/or rename an existing secret using canonical path derivation without creating
-    /// a spurious duplicate payload version (`move_or_rename_secret`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, invalid title, conflict, or DB/HTTP failure.
-    pub async fn move_or_rename_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        new_folder_id: Option<Id>,
-        new_title: &str,
-        expected_row_version: u64,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        let _ = slugify_segment(new_title)?;
-        let summary = match self.mode {
-            BackendMode::Local => {
-                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local
-                    .move_or_rename_secret(
-                        vault_id,
-                        secret_id,
-                        new_folder_id,
-                        new_title.trim(),
-                        expected_row_version,
-                    )
-                    .await?
-            }
-            BackendMode::Remote => {
-                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                let detail = remote.get_secret(vault_id, kind, secret_id).await?;
-                let new_path = self
-                    .derive_unique_path(vault_id, new_folder_id, kind, new_title.trim())
-                    .await?;
-                remote
-                    .update_secret(
-                        vault_id,
-                        kind,
-                        secret_id,
-                        &UpdateSecretRequestDto {
-                            expected_row_version,
-                            version_id: None,
-                            path: new_path.as_str().to_owned(),
-                            folder_id: new_folder_id,
-                            title: Some(new_title.trim().to_owned()),
-                            tags: detail.secret.tags,
-                            summary: detail.secret.summary,
-                            payload: None,
-                            inner_ciphertext: None,
-                            inner_metadata_cipher: None,
-                            dek_id: None,
-                            dek_epoch: None,
-                            key_meta: None,
-                            cert_meta: None,
-                            login_index: Vec::new(),
-                        },
-                    )
-                    .await?
-            }
-        };
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        Ok(summary)
-    }
-
-    /// Decrypt and store a secret's payload in zeroizing [`RevealedSecret`].
-    ///
-    /// # Errors
-    /// Returns [`ClientError::KeyRevoked`] for revoked keys, [`ClientError::Locked`], or IO failure.
-    pub async fn reveal_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        version_num: Option<u64>,
-    ) -> Result<&RevealedSecret, ClientError> {
-        let ver = version_num.unwrap_or_else(|| {
-            self.selected_detail
-                .as_ref()
-                .filter(|d| d.secret.id == secret_id)
-                .map_or(1, |d| d.secret.current_version_num)
-        });
-        let revealed = self
-            .fetch_revealed_version(vault_id, secret_id, ver, version_num)
-            .await?;
-        self.revealed = Some(revealed);
-        self.refresh_audit_only().await;
-        Ok(self.revealed.as_ref().expect("just set"))
-    }
-
-    /// Decrypt a specific historical version (`version_num >= 1`) into [`Self::inspected_version`]
-    /// for read-only inspection without mutating the current active version or overwriting [`Self::revealed`].
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, revoked key, missing version, or decryption failure.
-    pub async fn inspect_secret_version(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        version_num: u64,
-    ) -> Result<&RevealedSecret, ClientError> {
-        if version_num == 0 {
-            return Err(ClientError::InvalidInput("version_num must be >= 1"));
-        }
-        let revealed = self
-            .fetch_revealed_version(vault_id, secret_id, version_num, Some(version_num))
-            .await?;
-        self.inspected_version = Some(revealed);
-        self.refresh_audit_only().await;
-        Ok(self.inspected_version.as_ref().expect("just set"))
-    }
-
-    async fn fetch_revealed_version(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        ver_display: u64,
-        version_num: Option<u64>,
-    ) -> Result<RevealedSecret, ClientError> {
-        match self.mode {
+        dto: CreateSecretDto,
+    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        let created = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     let vault_slug = self
-                        .vaults
-                        .iter()
-                        .find(|v| v.id == vault_id)
+                        .selected_vault()
                         .map(|v| v.slug.clone())
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-                    let (secret_kind, payload_bytes) = match daemon
-                        .request(&DaemonRequest::RevealSecret {
+                    match daemon
+                        .request(&DaemonRequest::PutSecret {
                             db_path,
                             vault_slug,
-                            secret_id,
-                            version_num,
+                            write: SecretWriteInput::Create(dto),
                         })
                         .await
                         .map_err(map_daemon_err)?
                     {
-                        DaemonResponse::RevealedPayload {
-                            secret_kind,
-                            payload_bytes,
-                        } => (secret_kind, payload_bytes),
-                        _ => return Err(ClientError::Io("unexpected daemon reveal response")),
-                    };
-                    let payload =
-                        PayloadCodec::decode_for_secret_kind(payload_bytes.expose(), secret_kind)?;
-                    Ok(RevealedSecret::from_payload_with_fips(
-                        secret_id,
-                        ver_display,
-                        payload,
-                        self.has_active_fips_session(),
-                    ))
+                        DaemonResponse::PutSecretResult(s) => s,
+                        _ => return Err(ClientError::Io("unexpected daemon put secret")),
+                    }
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                    let payload = match version_num {
-                        Some(v) => local.reveal_secret_version(vault_id, secret_id, v).await?,
-                        None => {
-                            local
-                                .reveal_secret_payload(vault_id, secret_id, None)
-                                .await?
-                        }
-                    };
-                    Ok(RevealedSecret::from_payload_with_fips(
-                        secret_id,
-                        ver_display,
-                        payload,
-                        self.has_active_fips_session(),
-                    ))
+                    let _ = local.vault_id();
+                    let tags = dto.tags.clone();
+                    let secret = local.create_secret(dto).await?;
+                    let raw_groups = self.local_groups_raw().await?;
+                    secret_summary_from_local(&secret, &raw_groups, tags)?
                 }
             }
             BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                let resp = match version_num {
-                    Some(v) => {
-                        remote
-                            .reveal_version(
-                                &vault_id.to_string(),
-                                kind,
-                                &secret_id.to_string(),
-                                &v.to_string(),
-                            )
-                            .await?
+                remote.create_secret(vault_id, &dto).await?
+            }
+        };
+        self.refresh_secrets().await?;
+        Ok(created)
+    }
+
+    /// Create a secret by full Flat K/V `key`, atomically creating missing groups.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid key/template/fields or conflict.
+    pub async fn create_secret_by_key(
+        &mut self,
+        key: &str,
+        secret_type: impl Into<String>,
+        value: SecretBytes,
+        notes: Option<SecretText>,
+        fields: Vec<SecretFieldDto>,
+        tags: Vec<SecretTagDto>,
+    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        self.create_secret(CreateSecretDto {
+            key: Some(key.to_owned()),
+            create_missing_groups: true,
+            secret_type: secret_type.into(),
+            value: Some(WireSecretBytes::new(value)),
+            notes: notes.map(WireSecretText::new),
+            fields,
+            tags,
+            ..CreateSecretDto::default()
+        })
+        .await
+    }
+
+    /// Create a secret by Tree addressing (`group_id` + `leaf_key`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid address/template/fields or conflict.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_secret_in_group(
+        &mut self,
+        group_id: Option<Id>,
+        leaf_key: &str,
+        secret_type: impl Into<String>,
+        value: SecretBytes,
+        notes: Option<SecretText>,
+        fields: Vec<SecretFieldDto>,
+        tags: Vec<SecretTagDto>,
+    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        self.create_secret(CreateSecretDto {
+            group_id,
+            leaf_key: Some(leaf_key.to_owned()),
+            secret_type: secret_type.into(),
+            value: Some(WireSecretBytes::new(value)),
+            notes: notes.map(WireSecretText::new),
+            fields,
+            tags,
+            ..CreateSecretDto::default()
+        })
+        .await
+    }
+
+    /// Update a secret from an [`UpdateSecretDto`] (CAS on `expected_row_version`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version, invalid input, or lock.
+    pub async fn update_secret(
+        &mut self,
+        secret_id: Id,
+        dto: UpdateSecretDto,
+    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        let updated = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let vault_slug = self
+                        .selected_vault()
+                        .map(|v| v.slug.clone())
+                        .ok_or(ClientError::NotFound)?;
+                    let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
+                    let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
+                    match daemon
+                        .request(&DaemonRequest::PutSecret {
+                            db_path,
+                            vault_slug,
+                            write: SecretWriteInput::Update { secret_id, dto },
+                        })
+                        .await
+                        .map_err(map_daemon_err)?
+                    {
+                        DaemonResponse::PutSecretResult(s) => s,
+                        _ => return Err(ClientError::Io("unexpected daemon put secret")),
                     }
-                    None => {
-                        remote
-                            .reveal_secret(vault_id, kind, secret_id, None)
-                            .await?
-                    }
-                };
-                match resp {
-                    RevealSecretResponseDto::ServerSealed {
-                        version_num: ver,
-                        payload,
-                        ..
-                    } => Ok(RevealedSecret::from_dto_with_fips(
-                        secret_id,
-                        ver,
-                        payload,
-                        self.has_active_fips_session(),
-                    )),
-                    RevealSecretResponseDto::ClientE2eeDouble { .. } => {
-                        Err(ClientError::InvalidInput(
-                            "client_e2ee_double secrets require local DEK unwrap",
-                        ))
-                    }
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    let secret = local.update_secret(secret_id, dto).await?;
+                    let raw_groups = self.local_groups_raw().await?;
+                    let tag_rows = local.list_secret_tags(secret_id).await?;
+                    let tags = tag_rows
+                        .iter()
+                        .map(|t: &VaultSecretTag| SecretTagDto {
+                            key: t.tag_key.clone(),
+                            value: t.tag_value.clone(),
+                        })
+                        .collect();
+                    secret_summary_from_local(&secret, &raw_groups, tags)?
                 }
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.update_secret(vault_id, secret_id, &dto).await?
+            }
+        };
+        self.refresh_secrets().await?;
+        Ok(updated)
+    }
+
+    async fn current_row_version(&self, secret_id: Id) -> Result<u64, ClientError> {
+        if let Some(detail) = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.secret.id == secret_id)
+        {
+            return Ok(detail.secret.row_version);
+        }
+        if let Some(s) = self.all_vault_secrets.iter().find(|s| s.id == secret_id) {
+            return Ok(s.row_version);
+        }
+        match self.mode {
+            BackendMode::Local => {
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                Ok(local.get_secret(secret_id).await?.row_version)
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                Ok(remote
+                    .get_secret(vault_id, secret_id)
+                    .await?
+                    .secret
+                    .row_version)
             }
         }
     }
 
-    /// Restore an older payload version (`version_num >= 1`) by creating a new latest version
-    /// (`current_version_num + 1`) while preserving the full immutable version chain.
+    /// Patch only expiry (`None` clears) via a metadata CAS update.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, revoked key, conflict, or DB/HTTP failure.
-    pub async fn restore_secret_version(
+    /// Returns [`ClientError`] on stale version or invalid timestamp.
+    pub async fn set_secret_expiry(
         &mut self,
-        vault_id: Id,
         secret_id: Id,
-        version_num: u64,
-        expected_row_version: u64,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        self.hide_revealed();
-        let summary = match self.mode {
+        expires_at: Option<String>,
+    ) -> Result<(), ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
+        match self.mode {
             BackendMode::Local => {
-                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local
-                    .restore_secret_version(vault_id, secret_id, version_num, expected_row_version)
-                    .await?
-            }
-            BackendMode::Remote => {
-                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                let detail = remote.get_secret(vault_id, kind, secret_id).await?;
-                let revealed = remote
-                    .reveal_version(
-                        &vault_id.to_string(),
-                        kind,
-                        &secret_id.to_string(),
-                        &version_num.to_string(),
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    self.update_secret(
+                        secret_id,
+                        UpdateSecretDto {
+                            expected_row_version: expected,
+                            expires_at: match expires_at {
+                                Some(v) => PatchField::Set(v),
+                                None => PatchField::Clear,
+                            },
+                            ..UpdateSecretDto::default()
+                        },
                     )
                     .await?;
-                let payload = match revealed {
-                    RevealSecretResponseDto::ServerSealed { payload, .. } => payload,
-                    RevealSecretResponseDto::ClientE2eeDouble { .. } => {
-                        return Err(ClientError::InvalidInput(
-                            "client_e2ee_double restore requires local DEK unwrap",
-                        ));
-                    }
-                };
-                if self.has_active_fips_session() {
-                    validate_desktop_secret_request_fips(Some(&payload), None)?;
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    let ts = match &expires_at {
+                        Some(raw) => Some(
+                            vaelguard_core::parse_rfc3339_micros(raw)
+                                .map_err(|_| ClientError::InvalidInput("invalid expires_at"))?,
+                        ),
+                        None => None,
+                    };
+                    local
+                        .update_secret_metadata(
+                            secret_id,
+                            vaelguard_client::LocalSecretMetadataPatch {
+                                expires_at: match ts {
+                                    Some(v) => PatchField::Set(v),
+                                    None => PatchField::Clear,
+                                },
+                                ..Default::default()
+                            },
+                            expected,
+                        )
+                        .await?;
                 }
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 remote
                     .update_secret(
                         vault_id,
-                        kind,
                         secret_id,
-                        &UpdateSecretRequestDto {
-                            expected_row_version,
-                            version_id: None,
-                            path: detail.secret.path,
-                            folder_id: detail.secret.folder_id,
-                            title: detail.secret.title,
-                            tags: detail.secret.tags,
-                            summary: detail.secret.summary,
-                            payload: Some(payload),
-                            inner_ciphertext: None,
-                            inner_metadata_cipher: None,
-                            dek_id: None,
-                            dek_epoch: None,
-                            key_meta: None,
-                            cert_meta: None,
-                            login_index: Vec::new(),
+                        &UpdateSecretDto {
+                            expected_row_version: expected,
+                            expires_at: match expires_at {
+                                Some(v) => PatchField::Set(v),
+                                None => PatchField::Clear,
+                            },
+                            ..UpdateSecretDto::default()
                         },
+                    )
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    /// Move/rename a secret to a new [`SecretAddressWrite`] address (CAS).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version, key collision, or lock.
+    pub async fn move_or_rename_secret(
+        &mut self,
+        secret_id: Id,
+        address: SecretAddressWrite,
+    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
+        let mut dto = UpdateSecretDto {
+            expected_row_version: expected,
+            ..UpdateSecretDto::default()
+        };
+        match address {
+            SecretAddressWrite::ByGroup { group_id, leaf_key } => {
+                dto.group_id = group_id;
+                dto.leaf_key = Some(leaf_key.as_str().to_owned());
+            }
+            SecretAddressWrite::ByKey {
+                key,
+                create_missing_groups,
+            } => {
+                dto.key = Some(key.as_str().to_owned());
+                dto.create_missing_groups = create_missing_groups;
+            }
+        }
+        self.update_secret(secret_id, dto).await
+    }
+
+    /// Reveal a secret (value + notes + all unified fields) into zeroizing state.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, trashed/disabled/expired secret, or transport failure.
+    pub async fn reveal_secret(&mut self, secret_id: Id) -> Result<RevealedSecret, ClientError> {
+        self.hide_revealed();
+        let revealed = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let vault_slug = self
+                        .selected_vault()
+                        .map(|v| v.slug.clone())
+                        .ok_or(ClientError::NotFound)?;
+                    let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
+                    let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
+                    match daemon
+                        .request(&DaemonRequest::RevealSecret {
+                            db_path,
+                            vault_slug,
+                            secret_id,
+                            version_num: None,
+                        })
+                        .await
+                        .map_err(map_daemon_err)?
+                    {
+                        DaemonResponse::RevealedSecret(r) => {
+                            let (ty, rev) = self
+                                .lookup_cached_secret_type(secret_id)
+                                .map(|t| (t, 1_i64))
+                                .unwrap_or_else(|| ("login".to_owned(), 1));
+                            let fields = r.fields.clone();
+                            RevealedSecret::from_local(
+                                r.secret_id,
+                                r.row_version,
+                                r.value,
+                                r.notes,
+                                fields,
+                                ty,
+                                rev,
+                            )
+                        }
+                        _ => return Err(ClientError::Io("unexpected daemon reveal")),
+                    }
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    let header = local.get_secret(secret_id).await?;
+                    let (ty, rev) = (header.secret_type.clone(), header.template_revision);
+                    let r = local.reveal_secret(secret_id).await?;
+                    RevealedSecret::from_local(
+                        r.secret_id,
+                        r.row_version,
+                        r.value,
+                        r.notes,
+                        r.fields,
+                        ty,
+                        rev,
+                    )
+                }
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let detail = remote.get_secret(vault_id, secret_id).await?;
+                let (ty, rev) = (
+                    detail.secret.secret_type.clone(),
+                    detail.secret.template_revision,
+                );
+                let dto = remote
+                    .reveal_secret(vault_id, secret_id, &RevealSecretRequestDto::default())
+                    .await?;
+                RevealedSecret::from_dto(dto, ty, rev)
+            }
+        };
+        self.revealed = Some(revealed.duplicate());
+        Ok(revealed)
+    }
+
+    /// Inspect a historical version (revealed into a separate zeroizing buffer).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, missing version, or transport failure.
+    pub async fn inspect_secret_version(
+        &mut self,
+        secret_id: Id,
+        row_version: u64,
+    ) -> Result<RevealedSecret, ClientError> {
+        self.inspected_version = None;
+        let revealed = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let vault_slug = self
+                        .selected_vault()
+                        .map(|v| v.slug.clone())
+                        .ok_or(ClientError::NotFound)?;
+                    let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
+                    let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
+                    match daemon
+                        .request(&DaemonRequest::RevealSecret {
+                            db_path,
+                            vault_slug,
+                            secret_id,
+                            version_num: Some(row_version),
+                        })
+                        .await
+                        .map_err(map_daemon_err)?
+                    {
+                        DaemonResponse::RevealedSecret(r) => {
+                            let (ty, rev) = self
+                                .lookup_cached_secret_type(secret_id)
+                                .map(|t| (t, 1_i64))
+                                .unwrap_or_else(|| ("login".to_owned(), 1));
+                            RevealedSecret::from_local(
+                                r.secret_id,
+                                r.row_version,
+                                r.value,
+                                r.notes,
+                                r.fields,
+                                ty,
+                                rev,
+                            )
+                        }
+                        _ => return Err(ClientError::Io("unexpected daemon reveal")),
+                    }
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    let header = local.get_secret(secret_id).await?;
+                    let (ty, rev) = (header.secret_type.clone(), header.template_revision);
+                    let r = local.reveal_secret_version(secret_id, row_version).await?;
+                    RevealedSecret::from_local(
+                        r.secret_id,
+                        r.row_version,
+                        r.value,
+                        r.notes,
+                        r.fields,
+                        ty,
+                        rev,
+                    )
+                }
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let detail = remote.get_secret(vault_id, secret_id).await?;
+                let (ty, rev) = (
+                    detail.secret.secret_type.clone(),
+                    detail.secret.template_revision,
+                );
+                let dto = remote
+                    .reveal_secret(
+                        vault_id,
+                        secret_id,
+                        &RevealSecretRequestDto {
+                            row_version: Some(row_version),
+                        },
+                    )
+                    .await?;
+                RevealedSecret::from_dto(dto, ty, rev)
+            }
+        };
+        self.inspected_version = Some(revealed.duplicate());
+        Ok(revealed)
+    }
+
+    /// Restore a historical version as a new live version (CAS). Stateful
+    /// counters (HOTP/recovery codes) are never rewound by the store.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version, missing version, or lock.
+    pub async fn restore_secret_version(
+        &mut self,
+        secret_id: Id,
+        row_version: u64,
+    ) -> Result<(), ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    // Daemon has no version-restore opcode; fail closed.
+                    return Err(ClientError::Unsupported(
+                        "version restore requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .restore_secret_version(secret_id, row_version, expected)
+                    .await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .restore_secret_version(vault_id, secret_id, row_version, Some(expected))
+                    .await?;
+            }
+        }
+        self.hide_revealed();
+        self.refresh_secrets().await
+    }
+
+    /// Replace a secret's strict `key=value` tags.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid tag, stale version, or lock.
+    pub async fn set_secret_tags(
+        &mut self,
+        secret_id: Id,
+        tags: &[SecretTagDto],
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "tag writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let pairs = tag_dtos_to_pairs(tags);
+                local.set_secret_tags(secret_id, &pairs).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.set_secret_tags(vault_id, secret_id, tags).await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    /// Set or clear a secret's icon without resealing payloads.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version, invalid icon, or lock.
+    pub async fn set_secret_icon(
+        &mut self,
+        secret_id: Id,
+        icon_id: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "icon writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .update_secret_metadata(
+                        secret_id,
+                        vaelguard_client::LocalSecretMetadataPatch {
+                            icon_id: match icon_id {
+                                Some(i) => PatchField::Set(i.to_owned()),
+                                None => PatchField::Clear,
+                            },
+                            ..Default::default()
+                        },
+                        expected,
+                    )
+                    .await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .set_secret_icon(vault_id, secret_id, icon_id, expected)
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    /// Insert or replace one unified custom field.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid/reserved key, sealed-downgrade attempt, or lock.
+    pub async fn put_secret_field(
+        &mut self,
+        secret_id: Id,
+        dto: SecretFieldDto,
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "field writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.put_secret_field(secret_id, dto).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .put_secret_field(vault_id, secret_id, &dto.name, &dto)
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await?;
+        self.select_secret(secret_id).await
+    }
+
+    /// Delete one unified custom field by canonical `field_key`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing field, stale version, or lock.
+    pub async fn delete_secret_field(
+        &mut self,
+        secret_id: Id,
+        field_key: &str,
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "field writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let fields = local.list_secret_fields(secret_id).await?;
+                let field = fields
+                    .iter()
+                    .find(|f| f.field_key.as_str() == field_key)
+                    .ok_or(ClientError::NotFound)?;
+                local.delete_secret_field(secret_id, field.field_id).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let expected = self.current_row_version(secret_id).await?;
+                remote
+                    .delete_secret_field(vault_id, secret_id, field_key, Some(expected))
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await?;
+        self.select_secret(secret_id).await
+    }
+
+    /// Reveal one custom field's decrypted text (zeroizing).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing field or lock.
+    pub async fn reveal_secret_field(
+        &mut self,
+        secret_id: Id,
+        field_key: &str,
+    ) -> Result<SecretText, ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let revealed = self.reveal_secret(secret_id).await?;
+                    return revealed
+                        .field_text(field_key)
+                        .map(SecretText::new)
+                        .ok_or(ClientError::NotFound);
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let row = local.get_secret_field(secret_id, field_key).await?;
+                if let Some(plain) = &row.plain_value {
+                    return Ok(SecretText::new(plain.clone()));
+                }
+                let revealed = local.reveal_secret(secret_id).await?;
+                revealed
+                    .fields
+                    .iter()
+                    .find(|f| f.field_key == field_key)
+                    .map(|f| f.value.clone())
+                    .ok_or(ClientError::NotFound)
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let value = remote
+                    .reveal_secret_field(vault_id, secret_id, field_key)
+                    .await?;
+                otp_value_to_text(&value).ok_or(ClientError::Decode)
+            }
+        }
+    }
+
+    /// Store an encrypted attachment (plaintext sealed by the active store).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid name, oversize plaintext, or lock.
+    pub async fn put_secret_attachment(
+        &mut self,
+        secret_id: Id,
+        name: &str,
+        filename: Option<String>,
+        media_type: Option<String>,
+        data: &[u8],
+    ) -> Result<AttachmentMetaDto, ClientError> {
+        let meta = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "attachment writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let m = local
+                    .put_secret_attachment(secret_id, name, filename, media_type, 0, data)
+                    .await?;
+                attachment_meta_from_local(&m)
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .put_secret_attachment(
+                        vault_id,
+                        secret_id,
+                        name,
+                        filename.as_deref(),
+                        media_type.as_deref(),
+                        &SecretBytes::from_slice(data),
                     )
                     .await?
             }
         };
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        Ok(summary)
-    }
-
-    /// Replace KV/plain tags on a secret (`vault_secret_tags`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, validation failure, or DB failure.
-    pub async fn set_secret_tags(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        tags: &[(&str, Option<&str>)],
-    ) -> Result<(), ClientError> {
-        {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            let _ = local.set_secret_tags(vault_id, secret_id, tags).await?;
-        }
         self.refresh_secrets().await?;
-        if self
-            .selected_detail
-            .as_ref()
-            .is_some_and(|d| d.secret.id == secret_id)
-        {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            self.selected_secret_tags = local.list_secret_tags(vault_id, secret_id).await?;
-        }
-        Ok(())
+        Ok(meta)
     }
 
-    /// Assign or clear an icon (`BUILTIN_ICONS` slug or custom `VaultIcon.id`) on a secret.
+    /// Reveal (decrypt) one attachment's plaintext bytes (zeroizing).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, invalid icon ID, or conflict.
-    pub async fn set_secret_icon(
+    /// Returns [`ClientError`] on missing attachment or lock.
+    pub async fn reveal_secret_attachment(
         &mut self,
-        vault_id: Id,
         secret_id: Id,
-        icon_id: Option<&str>,
-    ) -> Result<(), ClientError> {
-        let expected_rv = {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            let secret = local
-                .store()
-                .get_secret(local.tenant_id(), vault_id, secret_id)
-                .await?;
-            secret.row_version
-        };
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .set_secret_icon(vault_id, secret_id, icon_id, expected_rv)
-            .await?;
-        self.refresh_secrets().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        Ok(())
-    }
-
-    /// Replace encrypted custom fields on any of the 6 secret kinds (`Secret`, `Login`, `Cert`,
-    /// `Key`, `Note`, `Passkey`) and refresh metadata + revealed view if open.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock, conflict, codec violation, or DB failure.
-    pub async fn set_secret_custom_fields(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        fields: Vec<CustomField>,
-    ) -> Result<(), ClientError> {
-        let was_revealed = self
-            .revealed
-            .as_ref()
-            .is_some_and(|r| r.secret_id == secret_id);
-        let expected_rv = {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local
-                .store()
-                .get_secret(local.tenant_id(), vault_id, secret_id)
-                .await?
-                .row_version
-        };
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .set_secret_custom_fields(vault_id, secret_id, fields, expected_rv)
-            .await?;
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        if was_revealed {
-            let _ = self.reveal_secret(vault_id, secret_id, None).await?;
+        attachment_id: Id,
+    ) -> Result<SecretBytes, ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "attachment reveal requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .reveal_secret_attachment(secret_id, attachment_id)
+                    .await
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .download_secret_attachment(vault_id, secret_id, attachment_id)
+                    .await
+            }
         }
+    }
+
+    /// Delete one attachment manifest.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing attachment, stale version, or lock.
+    pub async fn delete_secret_attachment(
+        &mut self,
+        secret_id: Id,
+        attachment_id: Id,
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "attachment writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .delete_secret_attachment(secret_id, attachment_id)
+                    .await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let expected = self.current_row_version(secret_id).await?;
+                remote
+                    .delete_secret_attachment(vault_id, secret_id, attachment_id, Some(expected))
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    // -- Templates ---------------------------------------------------------------
+
+    /// Refresh the template cache (9 built-ins plus custom revisions).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock/transport failure.
+    pub async fn list_templates(
+        &mut self,
+        include_retired: bool,
+    ) -> Result<Vec<TemplateDto>, ClientError> {
+        let templates = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "template listing requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .list_templates(include_retired)
+                    .await?
+                    .iter()
+                    .map(TemplateDto::from_manifest)
+                    .collect()
+            }
+            BackendMode::Remote => {
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.list_templates(include_retired).await?
+            }
+        };
+        self.templates = templates.clone();
+        Ok(templates)
+    }
+
+    /// Publish one immutable custom template revision.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid manifest, wrong owner scope, or lock.
+    pub async fn publish_template(
+        &mut self,
+        dto: &TemplateDto,
+    ) -> Result<TemplateDto, ClientError> {
+        let published = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "template publishing requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let manifest = dto
+                    .to_manifest()
+                    .map_err(|_| ClientError::InvalidInput("invalid template manifest"))?;
+                local.publish_template(&manifest).await?;
+                dto.clone()
+            }
+            BackendMode::Remote => {
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.publish_template(dto).await?
+            }
+        };
+        let _ = self.list_templates(false).await;
+        Ok(published)
+    }
+
+    /// Retire a published template revision (`published -> retired` only).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing/conflicting revision or lock.
+    pub async fn retire_template(
+        &mut self,
+        secret_type: &str,
+        revision: i64,
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "template retirement requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.retire_template(secret_type, revision).await?;
+            }
+            BackendMode::Remote => {
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.retire_template(secret_type, revision).await?;
+            }
+        }
+        let _ = self.list_templates(true).await;
         Ok(())
     }
 
-    /// Create a WebAuthn/FIDO2 passkey secret directly via [`vaelguard_client::LocalVaultClient::create_secret_payload`].
+    /// Look up a cached template by `(secret_type, revision)`.
+    #[must_use]
+    pub fn template_for(&self, secret_type: &str, revision: i64) -> Option<&TemplateDto> {
+        self.templates
+            .iter()
+            .find(|t| t.secret_type == secret_type && t.revision == revision)
+            .or_else(|| self.templates.iter().find(|t| t.secret_type == secret_type))
+    }
+
+    // -- Passkeys ------------------------------------------------------------------
+
+    /// Generate a fresh passkey and create it as a `login` secret carrying a
+    /// sealed `passkey` field (primary value mirrors the field JSON).
     ///
     /// # Errors
-    /// Returns [`ClientError::FipsDisallowed`] for `Ed25519` passkeys when `is_fips_mode()`, or
-    /// [`ClientError`] on lock, validation, or DB failure.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns [`ClientError`] on invalid RP id, conflict, or lock.
     pub async fn create_passkey_secret(
         &mut self,
-        vault_id: Id,
-        folder_id: Option<Id>,
-        path: &str,
-        title: Option<&str>,
-        tags: Vec<String>,
-        icon_id: Option<&str>,
-        body: PasskeyBody,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() && body.alg == PasskeyAlg::Ed25519 {
-            return Err(ClientError::FipsDisallowed(
-                "Ed25519 passkeys are disallowed in FIPS mode",
-            ));
-        }
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let created = local
-            .create_secret_payload(
-                vault_id,
-                folder_id,
-                path,
-                title,
-                tags,
-                None,
-                icon_id,
-                false,
-                None,
-                Payload::Passkey(body),
-                None,
-                None,
-            )
-            .await?;
-        self.selected_vault_id = Some(vault_id);
-        self.refresh_active().await?;
-        let detail = self.select_secret(vault_id, created.id).await?;
-        Ok(detail.secret.clone())
-    }
-
-    /// Create a new Passkey record and link it directly to `login_id` via
-    /// `SecretLinkKind::LoginPasskey`, keeping `login_id` selected afterwards.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on FIPS violation, invalid RP ID, lock, or DB error.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_and_link_passkey_to_login(
-        &mut self,
-        vault_id: Id,
-        login_id: Id,
-        folder_id: Option<Id>,
+        key: &str,
         rp_id: &str,
         rp_name: &str,
         user_name: &str,
         alg: PasskeyAlg,
-    ) -> Result<SecretSummaryDto, ClientError> {
-        if self.has_active_fips_session() && alg == PasskeyAlg::Ed25519 {
-            return Err(ClientError::FipsDisallowed(
-                "Ed25519 passkeys are disallowed in FIPS mode",
-            ));
-        }
-        let rp_clean = rp_id.trim();
-        let user_clean = user_name.trim();
-        if rp_clean.is_empty() {
-            return Err(ClientError::InvalidInput("RP ID is required"));
-        }
-        let body = generate_passkey_body(rp_clean, rp_name.trim(), user_clean, alg)?;
-        let title = if user_clean.is_empty() {
-            format!("{rp_clean} passkey")
-        } else {
-            format!("{rp_clean}-{user_clean}")
-        };
-        let path = self
-            .derive_unique_path(vault_id, folder_id, VaultSecretKind::Passkey, &title)
-            .await?;
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let pk_secret = local
-            .create_secret_payload(
-                vault_id,
-                folder_id,
-                path.as_str(),
-                Some(&title),
+    ) -> Result<(vaelguard_core::api::SecretSummaryDto, PasskeyBody), ClientError> {
+        vaelguard_core::validate_rp_id(rp_id)
+            .map_err(|_| ClientError::InvalidInput("invalid rp_id"))?;
+        let body = super::generate_passkey_body(rp_id, rp_name, user_name, alg)?;
+        let field_text = body.to_field_text();
+        let summary = self
+            .create_secret_by_key(
+                key,
+                "login",
+                SecretBytes::from_slice(field_text.as_bytes()),
+                None,
+                vec![SecretFieldDto {
+                    field_id: None,
+                    name: "passkey".to_owned(),
+                    label: None,
+                    type_hint: FieldTypeHint::Passkey,
+                    encrypted: true,
+                    sort_order: 0,
+                    value: Some(WireSecretText::new(field_text)),
+                    sealed_value: None,
+                    seal_id: None,
+                    key_id: None,
+                    outer_key_id: None,
+                }],
                 Vec::new(),
-                None,
-                Some("passkey"),
-                false,
-                None,
-                Payload::Passkey(body),
-                None,
-                None,
             )
             .await?;
-        let _ = local
-            .create_link(
-                vault_id,
-                SecretLinkKind::LoginPasskey,
-                login_id,
-                VaultSecretKind::Login,
-                pk_secret.id,
-                VaultSecretKind::Passkey,
-            )
-            .await?;
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, login_id).await?;
-        let pk_summary = self
-            .all_vault_secrets
-            .iter()
-            .find(|s| s.id == pk_secret.id)
-            .cloned()
-            .ok_or(ClientError::NotFound)?;
-        Ok(pk_summary)
+        Ok((summary, body))
     }
 
-    /// Link an existing `Passkey` item to a `Login` item via `SecretLinkKind::LoginPasskey`.
+    /// List passkey-carrying secrets for a relying-party id.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, mismatched kinds, or DB/HTTP failure.
-    pub async fn link_existing_passkey_to_login(
+    /// Returns [`ClientError`] on invalid RP id, lock, or transport failure.
+    pub async fn list_passkey_secrets_by_rp(
         &mut self,
-        vault_id: Id,
-        login_id: Id,
-        passkey_id: Id,
-    ) -> Result<(), ClientError> {
+        rp_id: &str,
+    ) -> Result<Vec<vaelguard_core::api::SecretSummaryDto>, ClientError> {
+        vaelguard_core::validate_rp_id(rp_id)
+            .map_err(|_| ClientError::InvalidInput("invalid rp_id"))?;
         match self.mode {
             BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "passkey listing requires a direct local client",
+                    ));
+                }
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                let _ = local
-                    .create_link(
-                        vault_id,
-                        SecretLinkKind::LoginPasskey,
-                        login_id,
-                        VaultSecretKind::Login,
-                        passkey_id,
-                        VaultSecretKind::Passkey,
-                    )
-                    .await?;
+                let raw_groups = self.local_groups_raw().await?;
+                let mut out = Vec::new();
+                for secret in local.list_passkey_secrets_by_rp(rp_id).await? {
+                    out.push(secret_summary_from_local(&secret, &raw_groups, Vec::new())?);
+                }
+                Ok(out)
             }
             BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let _ = remote
-                    .create_link(
-                        vault_id,
-                        &CreateSecretLinkRequestDto {
-                            link_kind: SecretLinkKind::LoginPasskey,
-                            source_id: login_id,
-                            source_kind: VaultSecretKind::Login,
-                            target_id: passkey_id,
-                            target_kind: VaultSecretKind::Passkey,
+                let mut out = Vec::new();
+                for summary in remote.list_secrets(vault_id, false).await? {
+                    if summary.secret_type != "login" {
+                        continue;
+                    }
+                    let revealed = remote
+                        .reveal_secret(vault_id, summary.id, &RevealSecretRequestDto::default())
+                        .await?;
+                    let passkey = revealed
+                        .fields
+                        .iter()
+                        .find(|f| f.name == "passkey")
+                        .and_then(|f| f.value.as_ref().map(|v| v.as_secret().as_str().to_owned()));
+                    if let Some(text) = passkey
+                        && passkey_rp_matches(&text, rp_id)
+                    {
+                        out.push(summary);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    // -- OTP -------------------------------------------------------------------------
+
+    /// Compute the current TOTP code from the secret's `totp` field.
+    /// Local computes in-process; Remote uses the server stateful field
+    /// reveal (falling back to local computation from a revealed seed).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing/invalid TOTP field or FIPS refusal.
+    pub async fn compute_secret_totp(&mut self, secret_id: Id) -> Result<TotpCode, ClientError> {
+        let code = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let vault_slug = self
+                        .selected_vault()
+                        .map(|v| v.slug.clone())
+                        .ok_or(ClientError::NotFound)?;
+                    let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
+                    let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
+                    match daemon
+                        .request(&DaemonRequest::ComputeOtp {
+                            db_path,
+                            vault_slug,
+                            secret_id,
+                            is_hotp: false,
+                            unix_secs: super::current_unix_secs(),
+                        })
+                        .await
+                        .map_err(map_daemon_err)?
+                    {
+                        DaemonResponse::Otp {
+                            code,
+                            remaining_secs,
+                            period_secs,
+                        } => TotpCode {
+                            code,
+                            remaining_secs: remaining_secs.unwrap_or(30),
+                            period_secs: period_secs.unwrap_or(30),
                         },
-                    )
-                    .await?;
-            }
-        }
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, login_id).await?;
-        Ok(())
-    }
-
-    /// Delete a link (`LoginPasskey`, `Passphrase`, etc.) and re-select `refresh_secret_id`.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on lock or DB/HTTP failure.
-    pub async fn unlink_secret_link(
-        &mut self,
-        vault_id: Id,
-        link_kind: SecretLinkKind,
-        source_id: Id,
-        target_id: Id,
-        refresh_secret_id: Id,
-    ) -> Result<(), ClientError> {
-        match self.mode {
-            BackendMode::Local => {
-                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                let _ = local
-                    .delete_link(vault_id, link_kind, source_id, target_id)
-                    .await?;
+                        _ => return Err(ClientError::Io("unexpected daemon otp")),
+                    }
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    local
+                        .compute_secret_totp(secret_id, super::current_unix_secs())
+                        .await?
+                }
             }
             BackendMode::Remote => {
-                let source_kind = self
-                    .lookup_cached_secret_kind(source_id)
-                    .unwrap_or(VaultSecretKind::Secret);
-                let target_kind = self
-                    .lookup_cached_secret_kind(target_id)
-                    .unwrap_or(VaultSecretKind::Secret);
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let dto = SecretLinkDto {
-                    link_kind,
-                    source_id,
-                    source_kind,
-                    target_id,
-                    target_kind,
-                    created_at: String::new(),
-                };
-                let _ = remote.delete_link(vault_id, &dto).await?;
+                let value = remote
+                    .reveal_secret_field(vault_id, secret_id, "totp")
+                    .await?;
+                totp_code_from_value(&value, super::current_unix_secs(), self.is_fips_mode())?
             }
-        }
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, refresh_secret_id).await?;
-        Ok(())
+        };
+        let remaining = u64::from(code.remaining_secs);
+        self.totp_expires_at = Some(super::current_unix_secs() + remaining);
+        self.totp_code = Some(code.clone());
+        self.totp_ttl_label = format!("{}s", code.remaining_secs);
+        Ok(code)
     }
 
-    /// Compute the live RFC 6238 TOTP code for a `Login` secret and store it in [`SecretText`].
+    /// Compute HOTP and atomically advance the counter before returning.
     ///
     /// # Errors
-    /// Returns [`ClientError`] if locked, missing TOTP config, or computation fails.
-    pub async fn compute_totp(
+    /// Returns [`ClientError`] on missing/invalid HOTP field, overflow, or FIPS refusal.
+    pub async fn compute_and_advance_secret_hotp(
         &mut self,
-        vault_id: Id,
         secret_id: Id,
-    ) -> Result<&TotpCode, ClientError> {
-        let now_secs = current_unix_secs();
-        let totp = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-            let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
-                .map(|v| v.slug.clone())
-                .ok_or(ClientError::NotFound)?;
-            let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-            let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-            match daemon
-                .request(&DaemonRequest::ComputeOtp {
-                    db_path,
-                    vault_slug,
-                    secret_id,
-                    is_hotp: false,
-                    unix_secs: now_secs,
-                })
-                .await
-                .map_err(map_daemon_err)?
-            {
-                DaemonResponse::Otp {
-                    code,
-                    remaining_secs,
-                    period_secs,
-                } => TotpCode {
-                    code,
-                    remaining_secs: remaining_secs.unwrap_or(30),
-                    period_secs: period_secs.unwrap_or(30),
-                },
-                _ => return Err(ClientError::Io("unexpected daemon otp response")),
+    ) -> Result<SecretText, ClientError> {
+        let code = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    let vault_slug = self
+                        .selected_vault()
+                        .map(|v| v.slug.clone())
+                        .ok_or(ClientError::NotFound)?;
+                    let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
+                    let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
+                    match daemon
+                        .request(&DaemonRequest::ComputeOtp {
+                            db_path,
+                            vault_slug,
+                            secret_id,
+                            is_hotp: true,
+                            unix_secs: 0,
+                        })
+                        .await
+                        .map_err(map_daemon_err)?
+                    {
+                        DaemonResponse::Otp { code, .. } => code,
+                        _ => return Err(ClientError::Io("unexpected daemon otp")),
+                    }
+                } else {
+                    let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                    local.compute_and_advance_secret_hotp(secret_id).await?
+                }
             }
-        } else {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local
-                .compute_secret_totp(vault_id, secret_id, now_secs)
-                .await?
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let value = remote
+                    .reveal_secret_field(vault_id, secret_id, "hotp")
+                    .await?;
+                otp_value_to_text(&value).ok_or(ClientError::Decode)?
+            }
         };
-        self.totp_ttl_label = format!("{}s / {}s", totp.remaining_secs, totp.period_secs);
-        self.totp_expires_at = Some(now_secs.saturating_add(u64::from(totp.remaining_secs.max(1))));
-        self.totp_code = Some(totp);
-        Ok(self.totp_code.as_ref().expect("just set"))
+        self.hotp_code = Some(code.clone());
+        Ok(code)
     }
 
-    /// Return the Unix epoch second when the cached TOTP code expires, if one is cached.
+    /// Alias for [`Self::compute_secret_totp`].
+    pub async fn compute_totp(&mut self, secret_id: Id) -> Result<TotpCode, ClientError> {
+        self.compute_secret_totp(secret_id).await
+    }
+
+    /// Alias for [`Self::compute_and_advance_secret_hotp`].
+    pub async fn advance_hotp(&mut self, secret_id: Id) -> Result<SecretText, ClientError> {
+        self.compute_and_advance_secret_hotp(secret_id).await
+    }
+
+    /// Expiry (unix secs) of the cached TOTP code, if any.
     #[must_use]
     pub const fn totp_expires_at(&self) -> Option<u64> {
         self.totp_expires_at
     }
 
-    /// Atomically increment the HOTP counter via `compute_and_advance_secret_hotp` and store the
-    /// resulting code in [`SecretText`].
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] if locked, missing HOTP config, or persistence fails.
-    pub async fn advance_hotp(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-    ) -> Result<&SecretText, ClientError> {
-        let code = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-            let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
-                .map(|v| v.slug.clone())
-                .ok_or(ClientError::NotFound)?;
-            let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-            let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-            match daemon
-                .request(&DaemonRequest::ComputeOtp {
-                    db_path,
-                    vault_slug,
-                    secret_id,
-                    is_hotp: true,
-                    unix_secs: current_unix_secs(),
-                })
-                .await
-                .map_err(map_daemon_err)?
-            {
-                DaemonResponse::Otp { code, .. } => code,
-                _ => return Err(ClientError::Io("unexpected daemon hotp response")),
-            }
-        } else {
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local
-                .compute_and_advance_secret_hotp(vault_id, secret_id)
-                .await?
-        };
-        let was_revealed = self
-            .revealed
-            .as_ref()
-            .is_some_and(|r| r.secret_id == secret_id);
-        self.hotp_code = Some(code);
-        let preserved_hotp = self.hotp_code.clone();
-        let preserved_totp = self.totp_code.clone();
-        let preserved_totp_exp = self.totp_expires_at;
-        let preserved_ttl = self.totp_ttl_label.clone();
-        self.refresh_active().await?;
-        let _ = self.select_secret(vault_id, secret_id).await?;
-        if was_revealed {
-            let _ = self.reveal_secret(vault_id, secret_id, None).await?;
-        }
-        self.hotp_code = preserved_hotp;
-        self.totp_code = preserved_totp;
-        self.totp_expires_at = preserved_totp_exp;
-        self.totp_ttl_label = preserved_ttl;
-        Ok(self.hotp_code.as_ref().expect("just set"))
-    }
+    // -- Trash / restore / resolve -----------------------------------------------------
 
-    /// Soft-delete (trash) a secret.
+    /// Soft-trash a secret (retains its address slot until purge).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on conflict, lock, or HTTP failure.
-    pub async fn trash_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        expected_row_version: u64,
-    ) -> Result<(), ClientError> {
-        self.hide_revealed();
+    /// Returns [`ClientError`] on stale version or lock.
+    pub async fn trash_secret(&mut self, secret_id: Id) -> Result<(), ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     let vault_slug = self
-                        .vaults
-                        .iter()
-                        .find(|v| v.id == vault_id)
+                        .selected_vault()
                         .map(|v| v.slug.clone())
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-                    let _ = daemon
+                    daemon
                         .request(&DaemonRequest::DeleteSecret {
                             db_path,
                             vault_slug,
                             secret_id,
-                            expected_row_version,
+                            expected_row_version: expected,
                             purge: false,
                         })
                         .await
                         .map_err(map_daemon_err)?;
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                    let _ = local
-                        .trash_secret(vault_id, secret_id, expected_row_version)
-                        .await?;
+                    local.trash_secret(secret_id, expected).await?;
                 }
             }
             BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let kind = self
-                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
-                    .await?;
-                let _ = remote
-                    .delete_secret(vault_id, kind, secret_id, false, Some(expected_row_version))
+                remote
+                    .delete_secret(vault_id, secret_id, false, Some(expected))
                     .await?;
             }
         }
-        self.selected_detail = None;
-        self.selected_secret_icon_id = None;
-        self.selected_secret_tags.clear();
-        self.selected_attachments.clear();
-        self.selected_versions.clear();
-        self.refresh_active().await
+        self.hide_revealed();
+        self.refresh_secrets().await
+    }
+
+    /// Restore a trashed secret.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version or lock.
+    pub async fn restore_secret(&mut self, secret_id: Id) -> Result<(), ClientError> {
+        let expected = self.current_row_version(secret_id).await?;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "restore requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.restore_secret(secret_id, expected).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .restore_secret(vault_id, secret_id, Some(expected))
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    /// Resolve a `vg://` URI to zeroizing bytes (primary value or canonical field).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on parse failure, slug mismatch, mount authority
+    /// (Local), missing/denied target, or lock.
+    pub async fn resolve_vg_uri(&mut self, uri: &str) -> Result<SecretBytes, ClientError> {
+        let parsed = VgUri::parse(uri)?;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "vg:// resolution requires a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.resolve_vg_uri(&parsed).await
+            }
+            BackendMode::Remote => {
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.resolve_vg_uri(&parsed).await
+            }
+        }
     }
 }
+
+fn passkey_rp_matches(text: &str, rp_id: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        for key in ["rp_id", "rpId", "relying_party_id", "rpID"] {
+            if value.get(key).and_then(serde_json::Value::as_str) == Some(rp_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+    text.lines().any(|line| {
+        line.trim()
+            .strip_prefix("rp_id=")
+            .is_some_and(|v| v.trim() == rp_id)
+    })
+}
+
+/// Extract text from a field-reveal JSON value (`"text"`, `{value}`, `{code}`, `{text}`).
+fn otp_value_to_text(value: &serde_json::Value) -> Option<SecretText> {
+    match value {
+        serde_json::Value::String(s) => Some(SecretText::new(s.clone())),
+        serde_json::Value::Object(map) => {
+            for key in ["value", "code", "text", "otp"] {
+                if let Some(s) = map.get(key).and_then(serde_json::Value::as_str) {
+                    return Some(SecretText::new(s.to_owned()));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn totp_code_from_value(
+    value: &serde_json::Value,
+    unix_secs: u64,
+    fips_mode: bool,
+) -> Result<TotpCode, ClientError> {
+    // Server OTP projection: {code, remaining_secs, period_secs}
+    if let serde_json::Value::Object(map) = value
+        && let Some(code) = map
+            .get("code")
+            .or_else(|| map.get("value"))
+            .and_then(serde_json::Value::as_str)
+    {
+        let period_secs = map
+            .get("period_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(30) as u16;
+        let remaining_secs = map
+            .get("remaining_secs")
+            .and_then(serde_json::Value::as_u64)
+            .map_or_else(
+                || period_secs - ((unix_secs % u64::from(period_secs)) as u16),
+                |r| r as u16,
+            );
+        return Ok(TotpCode {
+            code: SecretText::new(code.to_owned()),
+            remaining_secs,
+            period_secs,
+        });
+    }
+    // Fallback: revealed seed text (otpauth URI) -> compute locally.
+    let text = otp_value_to_text(value).ok_or(ClientError::Decode)?;
+    if text.as_str().starts_with("otpauth://") {
+        let uri = OtpAuthUri::parse(text.as_str()).map_err(ClientError::from)?;
+        if uri.kind != OtpKind::Totp {
+            return Err(ClientError::InvalidInput("field is not a totp uri"));
+        }
+        return vaelguard_seal::compute_totp_fips(
+            uri.alg,
+            &uri.secret,
+            unix_secs,
+            uri.period_secs.unwrap_or(30),
+            uri.digits,
+            fips_mode,
+        )
+        .map_err(ClientError::from);
+    }
+    Err(ClientError::Decode)
+}
+
+// Keep VaultSummary referenced for select helpers in sibling modules.
+#[allow(dead_code)]
+fn _vault_summary_anchor(_: &VaultSummary) {}

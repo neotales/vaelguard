@@ -1,6 +1,7 @@
-//! Multi-`.vgdb` profiles, shared daemon, multi-factor init/unlock, atomic folder
-//! rename/move cascade, icons, attachments, password generator, `age`/`.vgdb` merge,
-//! agent policies/tokens, backup/Litestream, remote server, and cloud sync.
+//! Multi-`.vgdb` profiles, shared daemon + dedicated `ssh-agent` controls,
+//! multi-factor init/unlock, Mark 2 groups/icons/attachments, password
+//! generator, `VGA2` age export/import, `.vgdb` merge, agent policies/tokens,
+//! backup/Litestream, remote server, and cloud sync.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -8,36 +9,37 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use vaelguard_client::{
-    AgeExportTarget, AgeImportIdentity, AttachmentMetaSummary, ClientError, DbProfile,
-    Fido2PrfProvider, Fido2TokenCliProvider, InitVgdbOptions, KeyringPurpose, LocalVaultClient,
-    MergeReport, MergeStrategy, OsKeyringProvider, ProviderUnlockInputs, RemoteClient, SyncReport,
+    AgeExportTarget, AgeImportIdentity, ClientError, DbProfile, Fido2PrfProvider,
+    Fido2TokenCliProvider, InitVgdbOptions, KeyringPurpose, LocalVaultClient, MergeReport,
+    MergeStrategy, OsKeyringProvider, ProviderUnlockInputs, RemoteClient, SyncReport,
     SystemKeyringProvider, UnlockSlotHint, VgdbContainerMode, YkmanCliProvider, YubiKeyProvider,
     check_password_offline_for_mode, export_vault_age as client_export_vault_age,
     generate_litestream_config, import_vault_age as client_import_vault_age,
-    list_unlock_slot_hints, list_unlock_slot_hints_with_options, merge_vgdb as client_merge_vgdb,
+    list_unlock_slot_hints, list_unlock_slot_hints_with_options, merge_vgdb_with_options,
     sidecar_lock_path, store_unlock_password_in_keyring, sync_vault,
     unlock_with_required_providers_with_options, upsert_slot_factor_hint, validate_config_path,
 };
-use vaelguard_core::api::{CreateApiKeyRequestDto, FolderDto, SystemStatusDto};
+use vaelguard_core::api::{
+    AttachmentMetaDto, CreateApiKeyRequestDto, CreateGroupDto, ParentIdPatch, SystemStatusDto,
+    UpdateGroupDto,
+};
 use vaelguard_core::{
-    ActorKind, AuditOutcome, GrantEffect, Id, KeyBytes, LocalFactorKind, MAX_ATTACHMENT_BYTES,
-    MAX_ICON_BYTES, SecretBytes, SecretText, StoreKind, Timestamp, VaultAgentPolicy, VaultIcon,
-    VaultKind, VaultLocalUnlockSlot, VaultSlug, VaultStore, floor_micros, validate_agent_policy,
+    GrantEffect, Id, KeyBytes, LocalFactorKind, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, SecretBytes,
+    SecretText, Timestamp, VaultAgentPolicy, VaultIcon, VaultLocalUnlockSlot, VaultSlug,
+    floor_micros, validate_agent_policy,
 };
 use vaelguard_daemon::{
-    DaemonClient, DaemonRequest, DaemonResponse, PingStatus, PolicyUpsertInput, WireFactorInput,
+    DaemonClient, DaemonRequest, DaemonResponse, PingStatus, PolicyUpsertInput, SshAgentStatus,
+    WireFactorInput,
 };
 use vaelguard_seal::{
-    BreachResult, CipherId, FactorManifest, GeneratedSecret, LocalFactorDescriptor,
-    LocalFactorInput, LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig,
-    Vgdb1CipherSuite, generate_passphrase, generate_password, seal_local_mk_with_manifest,
-    yubikey_domain_challenge,
+    BreachResult, GeneratedSecret, LocalFactorInput, LocalPasswordParams, PassphraseGenConfig,
+    PasswordGenConfig, Vgdb1CipherSuite, generate_passphrase, generate_password,
 };
-use vaelguard_store::sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
 
 use super::{
-    AgentPolicySummary, AgentTokenSummary, AuditSummary, BackendMode, CreatedApiKey,
-    DesktopBackend, IssuedAgentToken, MAX_MERGE_VGDB_BYTES, VaultSummary, map_daemon_err,
+    AuditSummary, BackendMode, CreatedApiKey, DesktopBackend, DesktopSshIdentity, IssuedAgentToken,
+    MAX_MERGE_VGDB_BYTES, VaultSummary, group_dto_from_local, map_daemon_err,
     read_bounded_zeroizing, validate_litestream_replica_url, validate_regular_nonsymlink_file,
     write_secret_file_0600,
 };
@@ -47,10 +49,6 @@ impl DesktopBackend {
     // Multi-.vgdb Configuration Profiles (`config.json`)
     // -----------------------------------------------------------------------
 
-    /// Attach an existing `.vgdb` file under `alias` in [`vaelguard_client::VaelguardConfig`] and persist `config.json`.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] if alias/path is invalid or saving fails.
     pub fn attach_vgdb(
         &mut self,
         alias: &str,
@@ -272,7 +270,7 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Local Single-User 1-File / Multi-.vgdb Init & Multi-Factor Unlock
+    // Local Single-Vault `.vgdb` Init & Multi-Factor Unlock
     // -----------------------------------------------------------------------
 
     /// Initialize a brand-new `local_single_user` SQLite vault file with 1..=8 AND-combined factors.
@@ -425,6 +423,12 @@ impl DesktopBackend {
     /// Initialize a brand-new `.vgdb` database with explicit [`VgdbContainerMode`] and optional
     /// hardware enrollment.
     ///
+    /// Mark 2 note: hardware YubiKey enrollment at init is unsupported (the
+    /// domain-bound challenge depends on the sealed slot manifest; existing
+    /// YubiKey slots still unlock via provider discovery). Hardware FIDO2
+    /// enrollment likewise requires pre-evaluated PRF factor bytes
+    /// (`fido2_prf_factor`), mirroring the CLI.
+    ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] on disallowed FIPS options/factors, or [`ClientError`].
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -463,10 +467,26 @@ impl DesktopBackend {
                 "litestream requires PlainSqlite container mode",
             ));
         }
-
-        let mut kr_secret = Zeroizing::new([0u8; 32]);
-        if use_os_keyring_factor && cache_password_in_keyring {
-            return Err(ClientError::Forbidden);
+        if use_yubikey_factor {
+            return Err(ClientError::InvalidInput(
+                "YubiKey enrollment at init is not supported in Mark 2; initialize with software factors and add hardware unlock through an existing slot",
+            ));
+        }
+        if use_yubikey_factor && !matches!(yubikey_slot, 1 | 2) {
+            return Err(ClientError::InvalidInput("yubikey slot must be 1 or 2"));
+        }
+        let _ = yubikey_slot;
+        if let Some(cred_id) = fido2_credential_id
+            && (cred_id.is_empty() || cred_id.len() > 256)
+        {
+            return Err(ClientError::InvalidInput(
+                "FIDO2 credential ID must be 1..=256 bytes",
+            ));
+        }
+        if use_fido2_factor && fido2_prf_factor.is_none() {
+            return Err(ClientError::InvalidInput(
+                "FIDO2 enrollment at init requires pre-evaluated PRF factor bytes (fido2_prf_factor)",
+            ));
         }
 
         let slot_label_trimmed = slot_label.trim();
@@ -490,20 +510,8 @@ impl DesktopBackend {
             return Err(ClientError::Conflict);
         }
 
-        if use_yubikey_factor && !matches!(yubikey_slot, 1 | 2) {
-            return Err(ClientError::InvalidInput("yubikey slot must be 1 or 2"));
-        }
-        if let Some(cred_id) = fido2_credential_id
-            && (cred_id.is_empty() || cred_id.len() > 256)
-        {
-            return Err(ClientError::InvalidInput(
-                "FIDO2 credential ID must be 1..=256 bytes",
-            ));
-        }
-        if use_fido2_factor && fido2_prf_factor.is_none() && fido2_credential_id.is_none() {
-            return Err(ClientError::InvalidInput(
-                "FIDO2 credential ID is required to enroll FIDO2 PRF",
-            ));
+        if use_os_keyring_factor && cache_password_in_keyring {
+            return Err(ClientError::Forbidden);
         }
 
         let needs_keyring = use_os_keyring_factor
@@ -522,6 +530,7 @@ impl DesktopBackend {
             }
         }
 
+        let mut kr_secret = Zeroizing::new([0u8; 32]);
         let kr_key = if use_os_keyring_factor {
             getrandom::fill(&mut *kr_secret).map_err(|_| ClientError::Io("rng failure"))?;
             Some(KeyBytes::new(*kr_secret))
@@ -529,120 +538,10 @@ impl DesktopBackend {
             None
         };
 
-        let slot_id = Id::now_v7();
-        let db_id = *slot_id.as_bytes();
-        let mut mk_raw = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *mk_raw).map_err(|_| ClientError::Io("rng failure"))?;
-        let local_mk = KeyBytes::from_zeroizing(mk_raw);
-
-        let mut yk_response = None;
-        let mut enrolled_fido_prf: Option<KeyBytes> = None;
-        let mut descriptors = Vec::new();
-        let mut factor_count: usize = 0;
-
-        let push_salt = || -> Result<[u8; 32], ClientError> {
-            let mut salt = [0u8; 32];
-            getrandom::fill(&mut salt).map_err(|_| ClientError::Io("rng failure"))?;
-            Ok(salt)
-        };
-
-        if let Some(pw) = passphrase
-            && !pw.is_empty()
-        {
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::Password {
-                    mem_kib: password_params.mem_kib,
-                    time: password_params.time,
-                    parallelism: password_params.parallelism,
-                    salt: push_salt()?,
-                });
-            }
-            factor_count += 1;
-        }
-        if keyfile_path.is_some() {
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::KeyFile { salt: push_salt()? });
-            }
-            factor_count += 1;
-        }
-        if recovery_key.is_some() {
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::Recovery { salt: push_salt()? });
-            }
-            factor_count += 1;
-        }
-        if kr_key.is_some() {
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::OsKeyring { salt: push_salt()? });
-            }
-            factor_count += 1;
-        }
-
-        let fido_factor_idx: Option<u8> = if let Some(fido) = fido2_prf_factor {
-            let idx = u8::try_from(factor_count)
-                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
-            let _ = fido;
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt: push_salt()? });
-            }
-            factor_count += 1;
-            Some(idx)
-        } else if use_fido2_factor {
-            let idx = u8::try_from(factor_count)
-                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
-            let cred_id = fido2_credential_id.ok_or(ClientError::InvalidInput(
-                "FIDO2 credential ID is required to enroll FIDO2 PRF",
-            ))?;
-            let salt = push_salt()?;
-            let cli_fido = if self.fido2_provider.is_none() {
-                Some(Fido2TokenCliProvider::new(
-                    "vaelguard.local",
-                    "/dev/hidraw0",
-                )?)
-            } else {
-                None
-            };
-            let fido_provider: &dyn Fido2PrfProvider = self
-                .fido2_provider
-                .as_deref()
-                .or(cli_fido.as_ref().map(|p| p as &dyn Fido2PrfProvider))
-                .ok_or(ClientError::Unavailable("FIDO2 PRF provider unavailable"))?;
-            let prf = fido_provider.evaluate_prf(cred_id, &salt).await?;
-            enrolled_fido_prf = Some(prf);
-            if use_yubikey_factor {
-                descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt });
-            }
-            factor_count += 1;
-            Some(idx)
-        } else {
-            None
-        };
-
-        let yk_factor_idx: Option<u8> = if use_yubikey_factor {
-            let idx = factor_count;
-            let idx_u8 = u8::try_from(idx)
-                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
-            let challenge = push_salt()?;
-            let domain_chal = yubikey_domain_challenge(&db_id, slot_id, idx, &challenge)?;
-            let cli_yk = YkmanCliProvider::new();
-            let yk_provider: &dyn YubiKeyProvider = self
-                .yubikey_provider
-                .as_deref()
-                .unwrap_or(&cli_yk as &dyn YubiKeyProvider);
-            let resp = yk_provider
-                .challenge_response(yubikey_slot, &domain_chal)
-                .await?;
-            yk_response = Some(resp);
-            descriptors.push(LocalFactorDescriptor::YubiKeyChallenge {
-                slot: yubikey_slot,
-                challenge,
-            });
-            Some(idx_u8)
-        } else {
-            None
-        };
-
-        let mut factors = Vec::new();
+        // Factor order (indices matter for factor hints): password, keyfile,
+        // recovery, keyring, FIDO2 PRF.
+        let mut factors: Vec<LocalFactorInput<'_>> = Vec::new();
+        let mut fido_factor_idx: Option<u8> = None;
         if let Some(pw) = passphrase
             && !pw.is_empty()
         {
@@ -658,12 +557,10 @@ impl DesktopBackend {
             factors.push(LocalFactorInput::OsKeyring(kr));
         }
         if let Some(fido) = fido2_prf_factor {
+            fido_factor_idx = u8::try_from(factors.len())
+                .ok()
+                .filter(|_| factors.len() <= u8::MAX as usize);
             factors.push(LocalFactorInput::Fido2HmacSecret(fido));
-        } else if let Some(ref prf) = enrolled_fido_prf {
-            factors.push(LocalFactorInput::Fido2HmacSecret(prf));
-        }
-        if let Some(ref yk_resp) = yk_response {
-            factors.push(LocalFactorInput::YubiKeyResponse(yk_resp));
         }
         if factors.is_empty() {
             return Err(ClientError::InvalidInput(
@@ -671,158 +568,43 @@ impl DesktopBackend {
             ));
         }
 
-        let yk_sealed = if use_yubikey_factor {
-            let manifest = FactorManifest { descriptors };
-            let sealed = seal_local_mk_with_manifest(
-                &db_id,
-                slot_id,
-                1,
-                &local_mk,
-                &manifest,
-                &factors,
-                CipherId::XChaCha20Poly1305,
-            )?;
-            Some(sealed)
-        } else {
-            None
-        };
-        drop(local_mk);
-
         let existed_before = std::fs::symlink_metadata(path_ref).is_ok();
         let lock_path = sidecar_lock_path(path_ref).ok();
         let lock_existed_before = lock_path
             .as_ref()
             .is_some_and(|lp| std::fs::symlink_metadata(lp).is_ok());
-        let init_res: Result<LocalVaultClient, ClientError> = async {
-            let client = if let Some((factor_manifest, wrapped_local_mk)) = yk_sealed {
-                let store = open_with_options(
-                    path_ref,
-                    SqliteOpenOptions {
-                        store_kind: StoreKind::LocalSingleUser,
-                        litestream_managed,
-                        ..SqliteOpenOptions::default()
-                    },
-                )
-                .await?;
-                if !store.list_local_unlock_slots().await?.is_empty() {
-                    return Err(ClientError::Conflict);
-                }
-                let now = floor_micros(Timestamp::now_utc())?;
-                store
-                    .create_local_unlock_slot(&VaultLocalUnlockSlot {
-                        id: slot_id,
-                        slot_label: slot_label_trimmed.to_owned(),
-                        factor_manifest,
-                        wrapped_local_mk,
-                        status: vaelguard_core::KeyStatus::Active,
-                        created_at: now,
-                        updated_at: now,
-                        revoked_at: None,
-                        row_version: 1,
-                    })
-                    .await?;
-                store
-                    .append_audit(vaelguard_core::VaultAuditInput {
-                        id: Id::now_v7(),
-                        tenant_id: Some(slot_id),
-                        vault_id: None,
-                        actor_kind: ActorKind::User,
-                        actor_id: Some(slot_id),
-                        token_id: None,
-                        action: "local.init".to_owned(),
-                        subject_kind: Some("local_unlock_slot".to_owned()),
-                        subject_id: Some(slot_id),
-                        outcome: AuditOutcome::Ok,
-                        ip: None,
-                        user_agent: None,
-                        detail_code: None,
-                        created_at: now,
-                    })
-                    .await?;
-                drop(store);
+        let init_res = async {
+            let client = LocalVaultClient::init_vgdb_with_options(
+                path_ref,
+                slot_label_trimmed,
+                &factors,
+                password_params,
+                InitVgdbOptions {
+                    container,
+                    litestream_managed,
+                    ..InitVgdbOptions::default()
+                },
+            )
+            .await?;
 
-                let mut client =
-                    LocalVaultClient::unlock(path_ref, Some(slot_id), &factors, litestream_managed)
-                        .await?;
-                if let Some(yk_idx) = yk_factor_idx {
-                    upsert_slot_factor_hint(
-                        &client,
-                        slot_id,
-                        yk_idx,
-                        LocalFactorKind::YubiKeyChallenge,
-                        &format!(r#"{{"slot":{yubikey_slot}}}"#),
-                    )
-                    .await?;
+            if let Some(f_idx) = fido_factor_idx
+                && let Some(cred_id) = fido2_credential_id
+                && container.is_encrypted_vgdb1()
+                && let Some(slot_id) = client.active_slot_id()
+            {
+                let mut cred_hex = String::with_capacity(cred_id.len() * 2);
+                for b in cred_id {
+                    let _ = write!(&mut cred_hex, "{b:02x}");
                 }
-                if let Some(f_idx) = fido_factor_idx
-                    && let Some(cred_id) = fido2_credential_id
-                {
-                    let mut cred_hex = String::with_capacity(cred_id.len() * 2);
-                    for b in cred_id {
-                        let _ = write!(&mut cred_hex, "{b:02x}");
-                    }
-                    upsert_slot_factor_hint(
-                        &client,
-                        slot_id,
-                        f_idx,
-                        LocalFactorKind::Fido2HmacSecret,
-                        &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
-                    )
-                    .await?;
-                }
-                let _ = client
-                    .create_vault("default", "Default", None, VaultKind::Personal)
-                    .await?;
-                if container == VgdbContainerMode::Vgdb1Default {
-                    client.lock();
-                    drop(client);
-                    LocalVaultClient::seal_plaintext_vgdb_with_options(
-                        path_ref,
-                        Some(slot_id),
-                        &factors,
-                        false,
-                        None,
-                        password_params,
-                    )
-                    .await?
-                } else {
-                    client
-                }
-            } else {
-                let client = LocalVaultClient::init_vgdb_with_options(
-                    path_ref,
-                    slot_label_trimmed,
-                    &factors,
-                    password_params,
-                    InitVgdbOptions {
-                        container,
-                        litestream_managed,
-                        ..InitVgdbOptions::default()
-                    },
+                let _ = upsert_slot_factor_hint(
+                    &client,
+                    slot_id,
+                    f_idx,
+                    LocalFactorKind::Fido2HmacSecret,
+                    &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
                 )
-                .await?;
-                if let Some(f_idx) = fido_factor_idx
-                    && let Some(cred_id) = fido2_credential_id
-                {
-                    let mut cred_hex = String::with_capacity(cred_id.len() * 2);
-                    for b in cred_id {
-                        let _ = write!(&mut cred_hex, "{b:02x}");
-                    }
-                    if let Err(err) = upsert_slot_factor_hint(
-                        &client,
-                        client.active_slot_id(),
-                        f_idx,
-                        LocalFactorKind::Fido2HmacSecret,
-                        &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
-                    )
-                    .await
-                    {
-                        drop(client);
-                        return Err(err);
-                    }
-                }
-                client
-            };
+                .await;
+            }
 
             if let Some(ref kr_val) = kr_key {
                 let sys_kr;
@@ -833,10 +615,11 @@ impl DesktopBackend {
                         &sys_kr
                     }
                 };
+                let active_slot = client.active_slot_id().ok_or(ClientError::Locked)?;
                 kr_provider
                     .store_secret(
                         *client.db_id(),
-                        client.active_slot_id(),
+                        active_slot,
                         KeyringPurpose::Factor,
                         &SecretBytes::from_slice(kr_val.expose()),
                     )
@@ -846,6 +629,7 @@ impl DesktopBackend {
             if cache_password_in_keyring
                 && let Some(pw) = passphrase
                 && !pw.is_empty()
+                && let Some(slot_id) = client.active_slot_id()
             {
                 let sys_kr;
                 let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
@@ -855,11 +639,10 @@ impl DesktopBackend {
                         &sys_kr
                     }
                 };
-                store_unlock_password_in_keyring(&client, client.active_slot_id(), kr_provider, pw)
-                    .await?;
+                store_unlock_password_in_keyring(&client, slot_id, kr_provider, pw).await?;
             }
 
-            Ok(client)
+            Ok::<LocalVaultClient, ClientError>(client)
         }
         .await;
 
@@ -891,7 +674,8 @@ impl DesktopBackend {
         self.refresh_active().await?;
 
         if let Some(al) = clean_alias {
-            self.attach_vgdb(al, path_ref, Some("default"), litestream_managed)?;
+            let default_slug = self.selected_vault().map(|v| v.slug.clone());
+            self.attach_vgdb(al, path_ref, default_slug.as_deref(), litestream_managed)?;
             self.active_db_alias = Some(al.to_owned());
             self.config.active_db = Some(al.to_owned());
             if self.config_path.is_some() {
@@ -1029,7 +813,7 @@ impl DesktopBackend {
         self.sync_local_clipboard_digest_mode().await;
         self.refresh_active().await?;
         if let Some(al) = alias.map(str::trim).filter(|s| !s.is_empty()) {
-            self.attach_vgdb(al, &path, Some("default"), litestream_managed)?;
+            self.attach_vgdb(al, &path, None, litestream_managed)?;
             self.active_db_alias = Some(al.to_owned());
             self.config.active_db = Some(al.to_owned());
             if self.config_path.is_some() {
@@ -1460,212 +1244,307 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Nested Groups (Atomic Path Cascade), Icons & Attachments
+    // Mark 2 Groups, Icons & Attachments (O(subgroups) moves, no resealing)
     // -----------------------------------------------------------------------
 
-    /// Create an encrypted nested group (folder) inside `vault_id`.
+    /// Create a group in the active vault (Local singleton or Remote).
     ///
     /// # Errors
-    /// Returns [`ClientError`] if locked, invalid name, depth > 8, or DB error.
+    /// Returns [`ClientError`] on lock, invalid name/slug/icon, depth > 8, or DB error.
     pub async fn create_group(
         &mut self,
-        vault_id: Id,
         parent_id: Option<Id>,
         name: &str,
-        icon: Option<&str>,
-        notes: Option<&str>,
-    ) -> Result<FolderDto, ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let mut created = local
-            .create_group(vault_id, parent_id, name, icon, notes)
-            .await?;
-        if let Some(icon_id) = icon
-            && vaelguard_core::validate_icon_id(icon_id).is_ok()
-            && local
-                .set_group_icon(vault_id, created.id, Some(icon_id), created.row_version)
-                .await
-                .is_ok()
-        {
-            created.row_version = created.row_version.saturating_add(1);
-        }
+        slug: Option<&str>,
+        icon_id: Option<&str>,
+        sort_order: i64,
+    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        let dto = CreateGroupDto {
+            id: None,
+            parent_id,
+            name: name.trim().to_owned(),
+            slug: slug.map(str::to_owned),
+            icon_id: icon_id.map(str::to_owned),
+            sort_order,
+        };
+        let created = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "group writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let _ = local.vault_id();
+                group_dto_from_local(&local.create_group(dto).await?)?
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.create_group(vault_id, &dto).await?
+            }
+        };
         self.refresh_secrets().await?;
         Ok(created)
     }
 
-    /// Rename and/or move a group atomically via [`LocalVaultClient::rename_or_move_folder`],
-    /// cascading canonical derived paths across all descendant folders and items in a single transaction.
+    /// Update a group (rename/move/reorder/icon) in O(subgroups) with zero
+    /// secret reseals. Editing `name` alone preserves slug/full_prefix.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, cycle/depth violation, conflict, or DB error.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn rename_or_move_folder(
+    /// Returns [`ClientError`] on stale version, cycle/depth violation, or lock.
+    pub async fn update_group(
         &mut self,
-        vault_id: Id,
-        folder_id: Id,
-        new_parent_id: Option<Id>,
-        new_name: &str,
-        new_icon_id: Option<&str>,
-        new_notes: Option<&str>,
-        expected_row_version: u64,
-    ) -> Result<FolderDto, ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .rename_or_move_folder(
-                vault_id,
-                folder_id,
-                new_parent_id,
-                new_name.trim(),
-                new_icon_id,
-                new_notes,
-                expected_row_version,
-            )
-            .await?;
+        group_id: Id,
+        dto: UpdateGroupDto,
+    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        let updated = match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "group writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                group_dto_from_local(&local.update_group(group_id, dto).await?)?
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote.update_group(vault_id, group_id, &dto).await?
+            }
+        };
         self.refresh_secrets().await?;
-        if let Some(detail) = self.selected_detail.as_ref() {
-            let sid = detail.secret.id;
-            let _ = self.select_secret(vault_id, sid).await;
-        }
-        self.folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .cloned()
-            .ok_or(ClientError::NotFound)
+        Ok(updated)
     }
 
-    /// Rename a group in-place using [`LocalVaultClient::rename_or_move_folder`] (atomic cascade).
+    /// Move a group to a new parent (`None` = root), O(subgroups), no resealing.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, conflict, or DB failure.
+    /// Returns [`ClientError`] on stale version, cycle/depth violation, or lock.
+    pub async fn move_group(
+        &mut self,
+        group_id: Id,
+        new_parent_id: Option<Id>,
+        expected_row_version: u64,
+    ) -> Result<(), ClientError> {
+        self.update_group(
+            group_id,
+            UpdateGroupDto {
+                expected_row_version,
+                parent_id: ParentIdPatch::Set(new_parent_id),
+                name: None,
+                slug: None,
+                icon_id: None,
+                sort_order: None,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Rename a group display label (slug/full_prefix preserved).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on stale version or lock.
     pub async fn rename_group(
         &mut self,
-        vault_id: Id,
-        folder_id: Id,
+        group_id: Id,
         new_name: &str,
         expected_row_version: u64,
-    ) -> Result<FolderDto, ClientError> {
-        let dto = self
-            .folders
-            .iter()
-            .find(|f| f.id == folder_id)
-            .cloned()
-            .ok_or(ClientError::NotFound)?;
-        let icon_id = self
-            .folder_icon_id(folder_id)
-            .map(str::to_owned)
-            .or_else(|| dto.icon.clone().filter(|s| !s.is_empty()));
-        self.rename_or_move_folder(
-            vault_id,
-            folder_id,
-            dto.parent_id,
-            new_name,
-            icon_id.as_deref(),
-            dto.notes.as_deref(),
-            expected_row_version,
+    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        self.update_group(
+            group_id,
+            UpdateGroupDto {
+                expected_row_version,
+                parent_id: ParentIdPatch::Keep,
+                name: Some(new_name.trim().to_owned()),
+                slug: None,
+                icon_id: None,
+                sort_order: None,
+            },
         )
         .await
     }
 
-    /// Move a group to a new parent group (`None` for root) and cascade descendant item paths.
+    /// Rename a group's slug segment (rewrites descendant prefixes only).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, cycle/depth violation, or conflict.
-    pub async fn move_group(
+    /// Returns [`ClientError`] on stale version, invalid slug, or lock.
+    pub async fn rename_group_slug(
         &mut self,
-        vault_id: Id,
-        folder_id: Id,
-        new_parent_id: Option<Id>,
+        group_id: Id,
+        new_slug: &str,
         expected_row_version: u64,
-    ) -> Result<(), ClientError> {
-        if let Some(dto) = self.folders.iter().find(|f| f.id == folder_id).cloned()
-            && let Some(ref name) = dto.name
-            && !name.trim().is_empty()
-        {
-            let icon_id = self
-                .folder_icon_id(folder_id)
-                .map(str::to_owned)
-                .or_else(|| dto.icon.clone().filter(|s| !s.is_empty()));
-            let _ = self
-                .rename_or_move_folder(
-                    vault_id,
-                    folder_id,
-                    new_parent_id,
-                    name,
-                    icon_id.as_deref(),
-                    dto.notes.as_deref(),
-                    expected_row_version,
-                )
-                .await?;
-            return Ok(());
-        }
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .move_group(vault_id, folder_id, new_parent_id, expected_row_version)
-            .await?;
-        self.refresh_secrets().await
+    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+        self.update_group(
+            group_id,
+            UpdateGroupDto {
+                expected_row_version,
+                parent_id: ParentIdPatch::Keep,
+                name: None,
+                slug: Some(new_slug.trim().to_owned()),
+                icon_id: None,
+                sort_order: None,
+            },
+        )
+        .await
     }
 
-    /// Soft-delete (trash) an empty group.
+    /// Delete an empty group (fails while it contains children/secrets).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, non-empty conflict, or DB error.
-    pub async fn trash_group(
+    /// Returns [`ClientError`] on non-empty conflict, stale version, or lock.
+    pub async fn delete_group(
         &mut self,
-        vault_id: Id,
-        folder_id: Id,
+        group_id: Id,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .trash_group(vault_id, folder_id, expected_row_version)
-            .await?;
-        if self.folder_scope.folder_id() == Some(folder_id) {
-            self.folder_scope = super::FolderScope::All;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "group writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.delete_group(group_id, expected_row_version).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .delete_group(vault_id, group_id, Some(expected_row_version))
+                    .await?;
+            }
+        }
+        if self.group_scope.group_id() == Some(group_id) {
+            self.group_scope = super::GroupScope::All;
         }
         self.refresh_secrets().await
     }
 
-    /// Assign or clear a built-in or custom icon on a group.
+    /// Reorder sibling groups under `parent_id` (`None` = root).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock or transport failure.
+    pub async fn reorder_groups(
+        &mut self,
+        parent_id: Option<Id>,
+        ordered_ids: &[Id],
+    ) -> Result<(), ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "group writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local.reorder_groups(parent_id, ordered_ids).await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                remote
+                    .reorder_groups(
+                        vault_id,
+                        parent_id,
+                        &vaelguard_core::api::ReorderRequest {
+                            ordered_ids: ordered_ids.to_vec(),
+                        },
+                    )
+                    .await?;
+            }
+        }
+        self.refresh_secrets().await
+    }
+
+    /// Assign or clear a built-in or custom icon on a group (no resealing).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid icon ID, or conflict.
     pub async fn set_group_icon(
         &mut self,
-        vault_id: Id,
-        folder_id: Id,
+        group_id: Id,
         icon_id: Option<&str>,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .set_group_icon(vault_id, folder_id, icon_id, expected_row_version)
-            .await?;
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "group writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                local
+                    .set_group_icon(group_id, icon_id, expected_row_version)
+                    .await?;
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let group = remote.get_group(vault_id, group_id).await?;
+                remote
+                    .update_group(
+                        vault_id,
+                        group_id,
+                        &UpdateGroupDto {
+                            expected_row_version: group.row_version,
+                            parent_id: ParentIdPatch::Keep,
+                            name: None,
+                            slug: None,
+                            icon_id: icon_id.map(str::to_owned),
+                            sort_order: None,
+                        },
+                    )
+                    .await?;
+            }
+        }
+        let _ = expected_row_version;
         self.refresh_secrets().await
     }
 
-    /// Validate, normalize, and import a custom PNG/JPEG icon from raw bytes into `vault_id`.
+    /// Validate, normalize, and import a custom PNG icon from raw bytes.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, image validation failure, or DB error.
+    /// Remote mode requires a selected vault and uploads via the icons route.
     pub async fn import_custom_icon_bytes(
         &mut self,
-        vault_id: Id,
-        slug: Option<&str>,
         raw_bytes: &[u8],
     ) -> Result<VaultIcon, ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let icon = local.upsert_custom_icon(vault_id, slug, raw_bytes).await?;
-        self.icons = local.list_icons(vault_id).await?;
-        Ok(icon)
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "icon writes require a direct local client",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let icon = local.upsert_custom_icon(raw_bytes).await?;
+                self.icons = local.list_icons().await?;
+                Ok(icon)
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let icon_id = Id::now_v7().to_string();
+                let meta = remote.upsert_icon(vault_id, &icon_id, raw_bytes).await?;
+                let icon = super::icon_from_meta(vault_id, &meta);
+                self.refresh_secrets().await?;
+                Ok(icon)
+            }
+        }
     }
 
-    /// Read a PNG/JPEG file (`<= 128 KiB`, `O_NOFOLLOW`), normalize, and import as a custom icon.
+    /// Read a PNG file (`<= 128 KiB`, `O_NOFOLLOW`), normalize, and import as a custom icon.
     ///
     /// # Errors
     /// Returns [`ClientError`] on invalid path, oversized file, image validation failure, or DB error.
     pub async fn import_custom_icon_file(
         &mut self,
-        vault_id: Id,
-        slug: Option<&str>,
         path: impl AsRef<Path>,
     ) -> Result<VaultIcon, ClientError> {
         let p = path.as_ref().to_path_buf();
@@ -1673,27 +1552,36 @@ impl DesktopBackend {
         let raw = tokio::task::spawn_blocking(move || read_bounded_zeroizing(&p, MAX_ICON_BYTES))
             .await
             .map_err(|_| ClientError::Io("icon read task panicked"))??;
-        self.import_custom_icon_bytes(vault_id, slug, &raw).await
+        self.import_custom_icon_bytes(&raw).await
     }
 
-    /// Attach raw encrypted bytes (`<= 16 MiB`) to a secret.
+    /// Attach raw bytes (`<= 16 MiB`) to a secret under a stable selector name.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, oversized payload, unsafe filename, or DB error.
+    /// Returns [`ClientError`] on lock, oversized payload, invalid name, or DB error.
     pub async fn put_attachment_bytes(
         &mut self,
-        vault_id: Id,
         secret_id: Id,
         filename: &str,
         content_type: &str,
         plaintext: &SecretBytes,
-    ) -> Result<AttachmentMetaSummary, ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let meta = local
-            .put_secret_attachment(vault_id, secret_id, filename, content_type, plaintext)
-            .await?;
-        self.selected_attachments = local.list_secret_attachments(vault_id, secret_id).await?;
-        Ok(meta)
+    ) -> Result<AttachmentMetaDto, ClientError> {
+        // Selector name derives from the filename basename, sanitized by the
+        // store's AttachmentKey validation (fail-closed on invalid names).
+        let name = Path::new(filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(filename)
+            .to_owned();
+        let name = name.replace(' ', "-");
+        self.put_secret_attachment(
+            secret_id,
+            &name,
+            Some(filename.to_owned()),
+            Some(content_type.to_owned()),
+            plaintext.expose(),
+        )
+        .await
     }
 
     /// Read a local file (`<= 16 MiB`) into [`SecretBytes`] and attach it encrypted to a secret.
@@ -1702,11 +1590,10 @@ impl DesktopBackend {
     /// Returns [`ClientError`] on path validation, size limit, lock, or DB error.
     pub async fn attach_file(
         &mut self,
-        vault_id: Id,
         secret_id: Id,
         src_path: impl AsRef<Path>,
         content_type: &str,
-    ) -> Result<AttachmentMetaSummary, ClientError> {
+    ) -> Result<AttachmentMetaDto, ClientError> {
         let p = src_path.as_ref().to_path_buf();
         validate_config_path(&p)?;
         let filename = p
@@ -1720,46 +1607,48 @@ impl DesktopBackend {
         .await
         .map_err(|_| ClientError::Io("attachment read task panicked"))??;
         let sec = SecretBytes::from_slice(&raw);
-        self.put_attachment_bytes(vault_id, secret_id, &filename, content_type, &sec)
+        self.put_attachment_bytes(secret_id, &filename, content_type, &sec)
             .await
     }
 
     /// Decrypt an attachment and write it atomically (`0600`) to `dest_path`.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, integrity mismatch, or file I/O failure.
+    /// Returns [`ClientError`] on lock, missing attachment, or file I/O failure.
     pub async fn export_attachment(
-        &self,
-        vault_id: Id,
+        &mut self,
+        secret_id: Id,
         attachment_id: Id,
         dest_path: impl AsRef<Path>,
-    ) -> Result<AttachmentMetaSummary, ClientError> {
+    ) -> Result<AttachmentMetaDto, ClientError> {
         let dest = dest_path.as_ref().to_path_buf();
         validate_config_path(&dest)?;
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let (summary, plaintext) = local.get_secret_attachment(vault_id, attachment_id).await?;
+        let plaintext = self
+            .reveal_secret_attachment(secret_id, attachment_id)
+            .await?;
+        let meta = self
+            .selected_attachments
+            .iter()
+            .find(|a| a.attachment_id == attachment_id)
+            .cloned()
+            .ok_or(ClientError::NotFound)?;
         tokio::task::spawn_blocking(move || write_secret_file_0600(&dest, plaintext.expose()))
             .await
             .map_err(|_| ClientError::Io("attachment export task panicked"))??;
-        Ok(summary)
+        Ok(meta)
     }
 
-    /// Permanently delete an encrypted attachment.
+    /// Permanently delete an encrypted attachment from a secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock or DB failure.
     pub async fn delete_attachment(
         &mut self,
-        vault_id: Id,
-        attachment_id: Id,
         secret_id: Id,
+        attachment_id: Id,
     ) -> Result<(), ClientError> {
-        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local
-            .delete_secret_attachment(vault_id, attachment_id)
-            .await?;
-        self.selected_attachments = local.list_secret_attachments(vault_id, secret_id).await?;
-        Ok(())
+        self.delete_secret_attachment(secret_id, attachment_id)
+            .await
     }
 
     // -----------------------------------------------------------------------
@@ -1815,16 +1704,15 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // `age` Export / Import & `.vgdb` Merge
+    // `age` VGA2 Export / Import & `.vgdb` Merge (Mark 2)
     // -----------------------------------------------------------------------
 
-    /// Export `vault_id` to an `age`-encrypted `VGA1` archive at `out_path`.
+    /// Export the singleton vault to an `age`-encrypted `VGA2` archive at `out_path`.
     ///
     /// # Errors
-    /// Returns [`ClientError::FipsDisallowed`] when `is_fips_mode()`, or [`ClientError`].
+    /// Returns [`ClientError::FipsDisallowed`] in FIPS mode, or [`ClientError`].
     pub async fn export_vault_age(
         &self,
-        vault_id: Id,
         out_path: &Path,
         target: &AgeExportTarget,
         armored: bool,
@@ -1835,16 +1723,16 @@ impl DesktopBackend {
             ));
         }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        client_export_vault_age(local, vault_id, out_path, target, armored).await
+        let _ = local.vault_id();
+        client_export_vault_age(local, out_path, target, armored).await
     }
 
-    /// Decrypt an `age`-encrypted `VGA1` archive and merge it into `vault_slug`.
+    /// Decrypt an `age`-encrypted `VGA2` archive and merge it into the singleton vault.
     ///
     /// # Errors
-    /// Returns [`ClientError::FipsDisallowed`] when `has_active_fips_session()`, or [`ClientError`].
+    /// Returns [`ClientError::FipsDisallowed`] in FIPS mode, or [`ClientError`].
     pub async fn import_vault_age(
         &mut self,
-        vault_slug: &str,
         archive_path: &Path,
         identity: &AgeImportIdentity,
         strategy: MergeStrategy,
@@ -1855,26 +1743,24 @@ impl DesktopBackend {
             ));
         }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let report =
-            client_import_vault_age(local, vault_slug, archive_path, identity, strategy).await?;
+        let _ = local.vault_id();
+        let report = client_import_vault_age(local, archive_path, identity, strategy).await?;
         self.last_merge_report = Some(report.clone());
         self.refresh_active().await?;
         Ok(report)
     }
 
-    /// Unlock a source `.vgdb` database, merge `vault_slug` into the active local `.vgdb` using
-    /// `strategy`, and immediately lock/drop the source handle.
+    /// Unlock a source `.vgdb`, merge its singleton vault into the active local
+    /// `.vgdb` using `strategy`, and immediately lock/drop the source handle.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, source auth failure, or merge failure.
-    #[allow(clippy::too_many_arguments)]
     pub async fn merge_vgdb_file(
         &mut self,
         src_path: &Path,
         src_passphrase: Option<&SecretBytes>,
         src_keyfile_path: Option<&Path>,
         src_recovery_key: Option<&KeyBytes>,
-        vault_slug: &str,
         strategy: MergeStrategy,
         litestream: bool,
     ) -> Result<MergeReport, ClientError> {
@@ -1931,7 +1817,7 @@ impl DesktopBackend {
             dst.is_fips_mode(),
         )
         .await?;
-        let res = client_merge_vgdb(dst, &src, vault_slug, strategy).await;
+        let res = merge_vgdb_with_options(dst, &src, strategy, false).await;
         src.lock();
         let report = res?;
         self.last_merge_report = Some(report.clone());
@@ -1940,22 +1826,21 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Agent Policies & `vgc_*` Tokens
+    // Agent Policies & `vgc_*` Tokens (Local direct or daemon IPC)
     // -----------------------------------------------------------------------
 
-    /// Create or update an agent authorization policy in `vault_id`.
+    /// Create or update an agent authorization policy in the active vault.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, policy validation failure, or DB/daemon failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_or_update_agent_policy(
         &mut self,
-        vault_id: Id,
         name: &str,
         description: Option<&str>,
         effect: GrantEffect,
-        folder_id: Option<Id>,
-        include_subfolders: bool,
+        group_id: Option<Id>,
+        include_subgroups: bool,
         secret_id: Option<Id>,
         path_pattern: Option<String>,
         tag_key: Option<String>,
@@ -1967,11 +1852,10 @@ impl DesktopBackend {
         can_write: bool,
         allowed_commands: Vec<String>,
     ) -> Result<(), ClientError> {
+        let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
         if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
+                .selected_vault()
                 .map(|v| v.slug.clone())
                 .ok_or(ClientError::NotFound)?;
             let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
@@ -1985,8 +1869,8 @@ impl DesktopBackend {
                         name: name.trim().to_owned(),
                         description: description.map(str::to_owned),
                         effect,
-                        folder_id,
-                        include_subfolders,
+                        group_id,
+                        include_subgroups,
                         secret_id,
                         path_pattern,
                         tag_key,
@@ -2003,21 +1887,20 @@ impl DesktopBackend {
                 })
                 .await
                 .map_err(map_daemon_err)?;
-            self.refresh_agent_state(vault_id).await?;
-            return Ok(());
+            return self.refresh_agent_state(vault_id).await;
         }
 
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let now = floor_micros(Timestamp::now_utc())?;
         let policy = VaultAgentPolicy {
+            scope_id: local.scope_id(),
+            vault_id: local.vault_id(),
             id: Id::now_v7(),
-            tenant_id: local.tenant_id(),
-            vault_id,
             name: name.trim().to_owned(),
             description: description.map(str::to_owned),
             effect,
-            folder_id,
-            include_subfolders,
+            group_id,
+            include_subgroups,
             secret_id,
             path_pattern,
             tag_key,
@@ -2046,15 +1929,13 @@ impl DesktopBackend {
     /// Returns [`ClientError`] on lock, conflict, or DB/daemon failure.
     pub async fn revoke_agent_policy(
         &mut self,
-        vault_id: Id,
         policy_id: Id,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
+        let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
         if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
+                .selected_vault()
                 .map(|v| v.slug.clone())
                 .ok_or(ClientError::NotFound)?;
             let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
@@ -2068,13 +1949,12 @@ impl DesktopBackend {
                 })
                 .await
                 .map_err(map_daemon_err)?;
-            self.refresh_agent_state(vault_id).await?;
-            return Ok(());
+            return self.refresh_agent_state(vault_id).await;
         }
 
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let _ = local
-            .revoke_agent_policy(vault_id, policy_id, expected_row_version)
+            .revoke_agent_policy(policy_id, expected_row_version)
             .await?;
         self.refresh_agent_state(vault_id).await
     }
@@ -2085,17 +1965,15 @@ impl DesktopBackend {
     /// Returns [`ClientError`] on lock, invalid policy IDs/label, or DB/daemon failure.
     pub async fn issue_agent_token(
         &mut self,
-        vault_id: Id,
         label: &str,
         policy_ids: &[Id],
         expires_at: Option<Timestamp>,
         max_uses: Option<u64>,
     ) -> Result<&IssuedAgentToken, ClientError> {
+        let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
         let issued = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
+                .selected_vault()
                 .map(|v| v.slug.clone())
                 .ok_or(ClientError::NotFound)?;
             let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
@@ -2126,11 +2004,11 @@ impl DesktopBackend {
         } else {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
             let (tok, raw_token) = local
-                .issue_agent_token(vault_id, label.trim(), policy_ids, expires_at, max_uses)
+                .issue_agent_token(label.trim(), policy_ids, expires_at, max_uses)
                 .await?;
             IssuedAgentToken {
                 token_id: tok.id,
-                token_prefix: tok.token_prefix,
+                token_prefix: tok.token_prefix.clone(),
                 raw_token,
             }
         };
@@ -2146,62 +2024,148 @@ impl DesktopBackend {
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
     pub async fn revoke_agent_token(
         &mut self,
-        vault_id: Id,
         token_id: Id,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
+        let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         local
-            .revoke_agent_token(vault_id, token_id, expected_row_version)
+            .revoke_agent_token(token_id, expected_row_version)
             .await?;
         self.refresh_agent_state(vault_id).await
     }
 
-    pub(crate) async fn refresh_agent_state(&mut self, vault_id: Id) -> Result<(), ClientError> {
-        if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
-            let vault_slug = self
-                .vaults
-                .iter()
-                .find(|v| v.id == vault_id)
-                .map(|v| v.slug.clone())
-                .ok_or(ClientError::NotFound)?;
-            let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-            let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-            let policies = match daemon
-                .request(&DaemonRequest::PolicyList {
-                    db_path,
-                    vault_slug,
-                    include_revoked: true,
-                })
-                .await
-                .map_err(map_daemon_err)?
-            {
-                DaemonResponse::Policies(p) => p,
-                _ => return Err(ClientError::Io("unexpected daemon policy list")),
-            };
-            self.agent_policies = policies
-                .into_iter()
-                .map(AgentPolicySummary::from_daemon)
-                .collect();
-            self.agent_tokens.clear();
-            return Ok(());
-        }
+    // -----------------------------------------------------------------------
+    // Dedicated `ssh-agent` controls (daemon IPC + identity listing)
+    // -----------------------------------------------------------------------
 
-        if let Some(local) = self.local.as_ref() {
-            self.agent_policies = local
-                .list_agent_policies(vault_id, true)
-                .await?
-                .iter()
-                .map(AgentPolicySummary::from_local)
-                .collect::<Result<Vec<_>, _>>()?;
-            self.agent_tokens = local
-                .list_agent_tokens(vault_id, true)
-                .await?
-                .into_iter()
-                .map(AgentTokenSummary::from_local)
-                .collect::<Result<Vec<_>, _>>()?;
-        }
+    /// Fetch dedicated `ssh-agent` status from the shared daemon.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the daemon is disconnected or IPC fails.
+    pub async fn refresh_ssh_agent_status(&mut self) -> Result<SshAgentStatus, ClientError> {
+        let daemon = self
+            .daemon
+            .as_mut()
+            .ok_or(ClientError::Unavailable("daemon not connected"))?;
+        let status = daemon.ssh_agent_status().await.map_err(map_daemon_err)?;
+        self.ssh_agent_status = Some(status.clone());
+        Ok(status)
+    }
+
+    /// Set, refresh, or revoke (`0`) an ssh-agent lease on an unlocked local
+    /// `.vgdb` (`None` applies to all unlocked `.vgdb`s) via the daemon.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the daemon is disconnected or IPC fails.
+    pub async fn ssh_agent_set_lease(
+        &mut self,
+        db_path: Option<PathBuf>,
+        lease_ttl_secs: u64,
+    ) -> Result<(), ClientError> {
+        let daemon = self
+            .daemon
+            .as_mut()
+            .ok_or(ClientError::Unavailable("daemon not connected"))?;
+        daemon
+            .ssh_agent_set_lease(db_path, lease_ttl_secs)
+            .await
+            .map_err(map_daemon_err)?;
+        let _ = self.refresh_ssh_agent_status().await;
         Ok(())
+    }
+
+    /// Attach a Remote `ServerSealed` vault session to the dedicated
+    /// `ssh-agent` via the daemon. The daemon rejects `ClientE2eeDouble`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the daemon is disconnected or IPC fails.
+    pub async fn ssh_agent_attach_remote(
+        &mut self,
+        base_url: &str,
+        vault_id: Id,
+        api_key: Option<SecretText>,
+        lease_ttl_secs: u64,
+    ) -> Result<(), ClientError> {
+        let daemon = self
+            .daemon
+            .as_mut()
+            .ok_or(ClientError::Unavailable("daemon not connected"))?;
+        daemon
+            .ssh_agent_attach_remote(base_url, vault_id, api_key, lease_ttl_secs)
+            .await
+            .map_err(map_daemon_err)?;
+        let _ = self.refresh_ssh_agent_status().await;
+        Ok(())
+    }
+
+    /// Detach one (or, with `None`, all) remote ssh-agent sessions via the daemon.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the daemon is disconnected or IPC fails.
+    pub async fn ssh_agent_detach_remote(
+        &mut self,
+        vault_id: Option<Id>,
+    ) -> Result<(), ClientError> {
+        let daemon = self
+            .daemon
+            .as_mut()
+            .ok_or(ClientError::Unavailable("daemon not connected"))?;
+        daemon
+            .ssh_agent_detach_remote(vault_id)
+            .await
+            .map_err(map_daemon_err)?;
+        let _ = self.refresh_ssh_agent_status().await;
+        Ok(())
+    }
+
+    /// Refresh SSH identities from `ssh`-typed secrets (plaintext
+    /// `public_key` fields only; never decrypts private keys), from the
+    /// active Local singleton or Remote vault.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock/transport failure.
+    pub async fn list_ssh_secret_identities(
+        &mut self,
+    ) -> Result<Vec<DesktopSshIdentity>, ClientError> {
+        match self.mode {
+            BackendMode::Local => {
+                if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+                    return Err(ClientError::Unsupported(
+                        "SSH identity listing requires a direct local client or remote connection",
+                    ));
+                }
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let identities: Vec<DesktopSshIdentity> = local
+                    .list_ssh_secret_identities()
+                    .await?
+                    .into_iter()
+                    .map(|i| DesktopSshIdentity {
+                        secret_id: i.secret_id,
+                        key: i.key.as_str().to_owned(),
+                        title: i.title,
+                        public_key_line: i.public_key_line,
+                        wire_public_blob: i.wire_public_blob,
+                        algorithm: i.algorithm,
+                        comment: i.comment,
+                    })
+                    .collect();
+                self.ssh_secret_identities = identities.clone();
+                Ok(identities)
+            }
+            BackendMode::Remote => {
+                let vault_id = self.selected_vault_id.ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let identities: Vec<DesktopSshIdentity> = remote
+                    .list_ssh_secret_identities(vault_id)
+                    .await?
+                    .into_iter()
+                    .map(DesktopSshIdentity::from)
+                    .collect();
+                self.ssh_secret_identities = identities.clone();
+                Ok(identities)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2240,6 +2204,9 @@ impl DesktopBackend {
         let auth_mode = client.auth_mode().await?;
         let status = client.system_status().await?;
         let me = client.me().await?;
+        if let Ok(caps) = client.capabilities().await {
+            self.apply_capabilities(&caps);
+        }
         self.remote_status = Some(status);
         self.remote_auth_mode = Some(auth_mode);
         self.remote_me = Some(me);
@@ -2284,11 +2251,7 @@ impl DesktopBackend {
             .await
             .map(|r| r.roles)
             .unwrap_or_default();
-        self.members = remote
-            .list_members()
-            .await
-            .map(|r| r.members)
-            .unwrap_or_default();
+        self.members = remote.list_vault_members(false).await.unwrap_or_default();
         let audit_entries: Vec<AuditSummary> = remote
             .list_audit(None, 0, 50)
             .await
@@ -2406,13 +2369,13 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Link the specified local vault to `remote_vault_id` and run bidirectional [`sync_vault`].
+    /// Run bidirectional [`sync_vault`] between the local singleton vault and
+    /// `remote_vault_id`. Local mode operates strictly on `local.vault_id()`.
     ///
     /// # Errors
-    /// Returns [`ClientError::FipsDisallowed`] when `is_fips_mode()`, or [`ClientError`].
+    /// Returns [`ClientError::FipsDisallowed`] when FIPS is active, or [`ClientError`].
     pub async fn sync_vault_with_remote(
         &mut self,
-        local_vault_id: Id,
         remote_vault_id: Id,
     ) -> Result<SyncReport, ClientError> {
         if self.has_active_fips_session() {
@@ -2422,7 +2385,7 @@ impl DesktopBackend {
         }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-        let report = sync_vault(local, local_vault_id, remote, remote_vault_id).await?;
+        let report = sync_vault(local, remote, remote_vault_id).await?;
         self.last_sync_report = Some(report.clone());
         self.refresh_active().await?;
         self.refresh_remote_metadata().await?;

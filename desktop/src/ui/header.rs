@@ -9,7 +9,7 @@ use rune_kit::{
 };
 
 use crate::backend::BackendMode;
-use crate::state::{DesktopApp, ImportModalKind, OpenDropdown, RightPaneView};
+use crate::state::{ActiveModal, DesktopApp, ImportModalKind, OpenDropdown, RightPaneView};
 use crate::theme::ThemePreset;
 use crate::ui::heading_style;
 
@@ -100,6 +100,31 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                     s.open_import_modal(ImportModalKind::CertificateOrPfx);
                 }),
         )
+        .item(
+            MenuItem::new("Create Passkey Login…")
+                .key("header-passkey-btn")
+                .disabled(!s.backend.is_active_ready())
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.passkey_modal = crate::state::PasskeyModalState::default();
+                    s.active_modal = ActiveModal::CreatePasskey;
+                }),
+        )
+        .item(
+            MenuItem::new("Redeem Share Link…")
+                .key("header-redeem-share-btn")
+                .disabled(
+                    s.backend.mode() != BackendMode::Remote
+                        || !s.backend.selected_vault().is_some_and(|v| {
+                            v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed
+                        }),
+                )
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.member_share_modal.wipe_secrets();
+                    s.active_modal = ActiveModal::MemberShareRedeem;
+                }),
+        )
         .separator()
         .item(
             MenuItem::new("Groups & Custom Icons")
@@ -126,7 +151,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 }),
         )
         .item(
-            MenuItem::new("Backup & Cloud Sync")
+            MenuItem::new("Backup, Sync & SSH Agent")
                 .key("backup-sync-btn")
                 .on_select(|s: &mut DesktopApp| {
                     s.open_dropdown = OpenDropdown::None;
@@ -189,7 +214,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
     let lock_btn = if can_lock {
         Button::new("Lock")
             .icon(&glyphs::LOCK)
-            .variant(ButtonVariant::Danger)
+            .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .shortcut("ctrl+l")
             .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.lock_all(tx))
@@ -230,14 +255,11 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .color(c.text_base),
         )
         .child(mode_switch);
+    let _ = status_variant;
     if status_label.ends_with("Locked") || status_label == "Disconnected" {
         bar = bar.child(
             Badge::new(status_label)
-                .variant(if status_label.ends_with("Locked") {
-                    BadgeVariant::Accent
-                } else {
-                    status_variant
-                })
+                .variant(BadgeVariant::Neutral)
                 .build(k)
                 .key("status-badge"),
         );

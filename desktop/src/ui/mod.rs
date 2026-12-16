@@ -24,7 +24,7 @@ use controls::Button;
 use rune::{AppSpec, Cx, El, Icon, Key, KeyEvent, TextStyle, Tx, Waker, col, el, icon, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Divider, Kit, glyphs, root};
 use vaelguard_client::KeyOrCertExportFormat;
-use vaelguard_core::{KeyBytes, KeyUsage, VaultSecretKind};
+use vaelguard_core::{KeyBytes, KeyUsage};
 
 use crate::backend::validate_litestream_replica_url;
 use crate::state::{ActiveModal, DesktopApp, OpenDropdown, RightPaneView};
@@ -333,25 +333,37 @@ pub(crate) fn meta_row(k: &Kit, label_str: &str, value_str: &str) -> El {
         )
 }
 
-pub(crate) fn kind_label(kind: VaultSecretKind) -> &'static str {
-    match kind {
-        VaultSecretKind::Secret => "Secret",
-        VaultSecretKind::Login => "Login",
-        VaultSecretKind::Key => "Key",
-        VaultSecretKind::Certificate => "Certificate",
-        VaultSecretKind::Note => "Note",
-        VaultSecretKind::Passkey => "Passkey",
+/// Display label for a Mark 2 template identifier (`secret_type`).
+#[must_use]
+pub fn kind_label(secret_type: &str) -> &'static str {
+    match secret_type {
+        "login" => "Login",
+        "api_key" => "API Key",
+        "ssh" => "SSH",
+        "device" => "Device",
+        "wifi" => "Wi-Fi",
+        "database" => "Database",
+        "credit_card" => "Credit Card",
+        "bank_account" => "Bank Account",
+        "ssn" => "SSN",
+        _ => "Custom",
     }
 }
 
-pub(crate) fn kind_icon_slug(kind: VaultSecretKind) -> &'static str {
-    match kind {
-        VaultSecretKind::Secret => "lock",
-        VaultSecretKind::Login => "globe",
-        VaultSecretKind::Key => "key",
-        VaultSecretKind::Certificate => "cert",
-        VaultSecretKind::Note => "note",
-        VaultSecretKind::Passkey => "passkey",
+/// Built-in icon slug for a Mark 2 template identifier.
+#[must_use]
+pub fn kind_icon_slug(secret_type: &str) -> &'static str {
+    match secret_type {
+        "login" => "globe",
+        "api_key" => "key",
+        "ssh" => "ssh",
+        "device" => "terminal",
+        "wifi" => "globe",
+        "database" => "db",
+        "credit_card" => "card",
+        "bank_account" => "card",
+        "ssn" => "shield",
+        _ => "tag",
     }
 }
 

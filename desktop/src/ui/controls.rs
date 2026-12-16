@@ -34,7 +34,7 @@ impl Button {
         self.inner = self.inner.disabled(disabled);
         self
     }
-    /// Quiet 24-point selection chip, without action-button elevation.
+    /// Quiet 28-point selection chip, without action-button elevation.
     pub(crate) fn chip(mut self, selected: bool) -> Self {
         self.chip = Some(selected);
         self.inner = self.inner.control_size(ControlSize::Regular);
@@ -81,7 +81,7 @@ impl Button {
                 .inner
                 .variant(ButtonVariant::Ghost)
                 .build(&skin)
-                .h(24.0)
+                .h(28.0)
                 .px(8.0)
                 .radius(12.0)
                 .fill(if selected {
@@ -132,15 +132,13 @@ impl Button {
             });
         }
         if !subtle {
-            e = e
-                // Translucent sheen preserves the darker pressed fill beneath it.
-                .gradient(Color::WHITE.alpha(0.025), Color::TRANSPARENT)
-                .box_shadow(Shadow {
-                    y: 1.0,
-                    blur: 2.0,
-                    color: Color::BLACK.alpha(if k.dark { 0.30 } else { 0.18 }),
-                    ..Shadow::default()
-                });
+            // Solid fill plus a 1px drop shadow: tactile elevation without decoration.
+            e = e.box_shadow(Shadow {
+                y: 1.0,
+                blur: 2.0,
+                color: Color::BLACK.alpha(if k.dark { 0.30 } else { 0.18 }),
+                ..Shadow::default()
+            });
         }
         if !self.disabled {
             e = e
@@ -215,6 +213,7 @@ macro_rules! inset_field {
                 well.c.bg_base = k.c.surface_base;
                 self.0
                     .build(&well)
+                    .min_h(32.0)
                     .border(if k.forced.is_some() { 2.0 } else { 1.0 }, k.c.border_base)
                     .focus_within_ring(2.0, 1.0, k.c.border_focus)
             }

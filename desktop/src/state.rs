@@ -1,11 +1,13 @@
-//! Centralized, zeroizing UI state for `vaelguard-desktop`.
+//! Centralized, zeroizing UI state for `vaelguard-desktop` (Mark 2).
 //!
 //! Enforces `INV-UI-01`:
-//! - Separate typed [`EntryEditorState`] for Create vs Edit/NewVersion (no dummy pre-filled strings,
-//!   no shared buffer corruption, no erasure on validation error).
-//! - Single [`ActiveModal`] overlay stack (`rune_kit::Dialog`) that never wipes in-progress editor drafts.
+//! - Data-driven [`EntryEditorState`] for Create vs Edit/NewVersion rendered
+//!   from [`TemplateDto`] descriptors (9 built-ins + custom), with Tree
+//!   (`group_id` + `leaf_key`) and Flat K/V (`key`) addressing unified fields.
+//! - Single [`ActiveModal`] overlay stack that never wipes in-progress editor drafts.
 //! - Single [`OpenDropdown`] enum replacing scattered dropdown open booleans.
-//! - Unconditional zeroization on `lock()`, `Drop`, mode switch, and confirmed Save/Cancel.
+//! - Unconditional zeroization on `lock()`, `Drop`, mode/domain/vault/selection
+//!   switch, and confirmed Save/Cancel (modal cancel wipes modal secret drafts).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -15,26 +17,57 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Pixels, SecretCopy, TextEdit, Tx, Waker};
-use vaelguard_client::{
-    ClientError, ImportPassphraseSource, KeyOrCertExportFormat, LocalVaultClient, MergeStrategy,
+use vaelguard_client::{ClientError, LocalVaultClient, MergeStrategy};
+use vaelguard_core::api::{
+    CapabilitiesDto, CertSummaryDto, CreateSecretDto, KeySummaryDto, SecretDetailDto,
+    SecretFieldDto, SecretFieldUpdateDto, SecretTagDto, TemplateDto, UpdateSecretDto,
+    WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::api::SecretDetailDto;
 use vaelguard_core::{
-    CertEncoding, CustomField, CustomFieldKind, Id, KeyBody, KeyKind as CoreKeyKind, KeyUsage,
-    KeyVisibility, SecretBytes, SecretText, SshPrivateKey, Timestamp, TotpAlg, VaultIconKind,
-    VaultSecretKind, format_rfc3339_micros,
+    FieldStorage, FieldTypeHint, Id, KeyBody, KeyKind as CoreKeyKind, KeyUsage, PatchField,
+    SecretBytes, SecretText, ShareDomain, TemplateFieldTarget, VaultIconKind, parse_rfc3339_micros,
 };
+use vaelguard_daemon::SshAgentStatus;
 use zeroize::Zeroizing;
 
 use crate::backend::{
-    BackendMode, DesktopBackend, EntryFilterChip, FolderScope, ImportFilePreview,
-    RevealedKeyFormatKind, RevealedPayload, RevealedSecret,
+    BackendMode, DesktopBackend, EntryFilterChip, GroupScope, ImportFilePreview, RevealedSecret,
 };
 use crate::theme::{ThemePreset, ThemeState};
 
 pub(crate) const DEFAULT_SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 const MAX_CACHED_ICON_PIXELS: usize = 128;
 const PNG_DECODE_LIMIT_BYTES: usize = 256 * 256 * 8;
+
+/// The top-level vault collection currently displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DomainView {
+    /// Typed secrets.
+    #[default]
+    Secrets,
+    /// Certificates.
+    Certs,
+    /// Keys.
+    Keys,
+}
+
+impl DomainView {
+    /// Whether this domain requires the Certs & Keys visibility opt-in.
+    #[must_use]
+    pub const fn requires_cert_key_ui(self) -> bool {
+        matches!(self, Self::Certs | Self::Keys)
+    }
+}
+
+/// Addressing presentation for secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SecretViewMode {
+    /// Navigate groups and leaf keys.
+    #[default]
+    Tree,
+    /// Show full key paths.
+    FlatKv,
+}
 
 /// Active view shown in the right-hand detail/action pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -44,17 +77,17 @@ pub enum RightPaneView {
     Detail,
     /// Multi-`.vgdb` switcher, shared daemon connect, and multi-factor unlock/init.
     LocalUnlock,
-    /// Create a new vault.
+    /// Create a new vault (Remote only; Local is single-vault).
     NewVault,
-    /// Create a new typed entry (all 6 kinds including Passkey).
+    /// Create a new typed entry from a template.
     NewEntry,
     /// Save a new encrypted version of the selected entry (pre-populated from revealed/metadata).
     NewVersion,
-    /// Nested Groups tree & custom PNG/JPEG icon manager.
+    /// Mark 2 Groups tree & custom PNG icon manager.
     GroupsAndIcons,
     /// Standalone CSPRNG Password & Diceware Passphrase Generator + Offline Breach Check.
     Generator,
-    /// `age` Export / Import and `.vgdb` Merge panel.
+    /// `age` VGA2 Export / Import and `.vgdb` Merge panel.
     ImportExportMerge,
     /// Scoped Agent Policies & show-once `vgc_*` tokens panel.
     AgentPolicies,
@@ -82,24 +115,16 @@ pub enum OpenDropdown {
     ListHealth,
     /// Compact entry sorting selector.
     ListSort,
-    /// Editor entry kind select.
-    EditorKind,
+    /// Editor template (`secret_type`) select.
+    EditorTemplate,
+    /// Editor addressing mode (Tree / Flat K/V) select.
+    EditorViewMode,
     /// Editor parent group select.
     EditorGroup,
-    /// Editor key usage select.
-    EditorKeyUsage,
-    /// Editor key kind select.
-    EditorKeyKind,
-    /// Editor key passphrase secret select.
-    EditorKeyPassphraseSecret,
-    /// Editor certificate passphrase secret select.
-    EditorCertPassphraseSecret,
+    /// Editor field type-hint select.
+    EditorFieldType,
     /// Detail quick move/rename group select.
     DetailMoveGroup,
-    /// Detail passphrase secret link select.
-    DetailPassphraseSecret,
-    /// Import modal passphrase secret select.
-    ImportPassphraseSecret,
     /// Import modal key usage select.
     ImportKeyUsage,
     /// KeyGen modal usage select.
@@ -110,12 +135,12 @@ pub enum OpenDropdown {
     ExportFormat,
     /// Group move parent select.
     GroupMoveParent,
-    /// Link existing passkey select.
-    LinkPasskeySelect,
     /// Backup/sync remote vault select.
     SyncRemoteVault,
     /// Import/merge conflict strategy select.
     MergeStrategy,
+    /// Member-share domain select.
+    MemberShareDomain,
 }
 
 /// Target field for the Password Generator modal dialog.
@@ -124,10 +149,10 @@ pub enum PwGenTarget {
     /// Standalone preview/copy without filling an editor field.
     #[default]
     Standalone,
-    /// Fill `EntryEditorState.secret_value_edit`.
-    EditorSecretValue,
-    /// Fill `EntryEditorState.login_password_edit`.
-    EditorLoginPassword,
+    /// Fill `EntryEditorState.value_edit`.
+    EditorValue,
+    /// Fill `EntryEditorState.notes_edit`.
+    EditorNotes,
 }
 
 /// Type of file import modal.
@@ -139,29 +164,44 @@ pub enum ImportModalKind {
     CertificateOrPfx,
 }
 
-/// Pending confirmation for an irreversible or destructive action (`Revoke Key`, `Trash`,
-/// `Trash Group`).
+/// Pending confirmation for an irreversible or destructive action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DestructiveAction {
-    /// Permanently revoke private key reveal/export for `secret_id`.
+    /// Permanently revoke private key reveal/export for top-level key `key_id`.
     RevokeKey {
-        vault_id: Id,
-        secret_id: Id,
-        expected_key_row_version: u64,
+        /// Top-level key UUID.
+        key_id: Id,
+        /// Display label.
         label: String,
     },
-    /// Move entry `secret_id` to trash.
+    /// Move secret `secret_id` to trash.
     TrashSecret {
-        vault_id: Id,
+        /// Secret UUID.
         secret_id: Id,
-        expected_row_version: u64,
+        /// Display label.
         label: String,
     },
-    /// Move group `folder_id` to trash.
+    /// Delete empty group `group_id`.
     TrashGroup {
-        vault_id: Id,
-        folder_id: Id,
+        /// Group UUID.
+        group_id: Id,
+        /// Expected optimistic concurrency version.
         expected_row_version: u64,
+        /// Display label.
+        label: String,
+    },
+    /// Move top-level certificate `cert_id` to trash.
+    DeleteCert {
+        /// Certificate UUID.
+        cert_id: Id,
+        /// Display label.
+        label: String,
+    },
+    /// Move top-level key `key_id` to trash.
+    DeleteKey {
+        /// Key UUID.
+        key_id: Id,
+        /// Display label.
         label: String,
     },
 }
@@ -171,50 +211,50 @@ pub enum DestructiveAction {
 pub enum PendingEditorNav {
     /// Switch to another right-hand pane.
     SwitchPane(RightPaneView),
-    /// Open Create editor for `kind`.
-    CreateEntry(VaultSecretKind),
+    /// Open Create editor for template `secret_type`.
+    CreateEntry(String),
     /// Switch active vault in the sidebar.
     SelectVault(Id),
     /// Select an entry in the center list.
-    SelectSecret { vault_id: Id, secret_id: Id },
+    SelectSecret {
+        /// Secret UUID.
+        secret_id: Id,
+    },
     /// Switch active `.vgdb` profile in the sidebar.
     SwitchDbProfile(String),
 }
 
 /// Completion message sent from a background Tokio task to `poll_app`.
 pub(crate) enum BgTaskOutcome {
+    /// Key generation finished (body produced off-thread, stored on poll).
     KeyGen {
-        vault_id: Id,
-        folder_id: Option<Id>,
-        title: String,
-        key_kind: CoreKeyKind,
-        passphrase: Option<SecretText>,
-        tags: Vec<String>,
-        kv_tags: Vec<(String, Option<String>)>,
-        expires_at: Option<Timestamp>,
-        custom_fields: Vec<CustomField>,
-        existing_passphrase_id: Option<Id>,
-        from_editor: bool,
+        /// Top-level key name.
+        name: String,
+        /// Generation result.
         result: Result<KeyBody, ClientError>,
     },
+    /// Local client init/unlock finished off-thread.
     LocalClient {
+        /// `.vgdb` path.
         path: PathBuf,
+        /// Optional profile alias to attach.
         alias: Option<String>,
+        /// Litestream-managed plaintext container.
         litestream_managed: bool,
+        /// Whether this was a fresh initialization.
         create_new: bool,
+        /// Opened client.
         result: Result<LocalVaultClient, ClientError>,
     },
+    /// Import file bytes read off-thread.
     ImportBytes {
-        vault_id: Id,
-        folder_id: Option<Id>,
-        title: String,
+        /// Entry name for the imported key/cert.
+        entry_name: String,
+        /// Optional key-usage hint.
         usage_hint: Option<KeyUsage>,
-        pp_source: ImportPassphraseSource,
-        tags: Vec<String>,
-        kv_tags: Vec<(String, Option<String>)>,
-        expires_at: Option<Timestamp>,
-        custom_fields: Vec<CustomField>,
-        from_editor: bool,
+        /// Optional explicit passphrase (zeroized on drop).
+        passphrase: Option<SecretText>,
+        /// Bounded file bytes.
         result: Result<Zeroizing<Vec<u8>>, ClientError>,
     },
 }
@@ -230,9 +270,9 @@ pub enum ActiveModal {
         /// Where `[Use Password]` writes the result.
         target: PwGenTarget,
     },
-    /// Key / Keypair generation modal (`generate_and_store_key` or populate editor).
+    /// Key / Keypair generation modal (top-level `vault_key`).
     KeyGen {
-        /// When `true`, populates or creates from the active Editor context.
+        /// When `true`, populates from the active Editor context.
         from_editor: bool,
     },
     /// Key / Certificate / PFX file import modal.
@@ -242,39 +282,35 @@ pub enum ActiveModal {
     },
     /// Key / Certificate / PFX export modal.
     ExportKeyOrCert {
-        /// Secret ID being exported.
+        /// Top-level cert/key UUID being exported.
         secret_id: Id,
-        /// Whether the target is a `Certificate` (vs `Key`).
+        /// Whether the target is a certificate (vs key).
         is_cert: bool,
     },
-    /// Create a new group/subfolder modal.
+    /// Create a new group modal.
     GroupCreate {
-        /// Parent folder ID (`None` = root).
+        /// Parent group ID (`None` = root).
         parent_id: Option<Id>,
     },
-    /// Rename or move an existing group (`rename_or_move_folder`).
+    /// Rename or move an existing group.
     GroupRenameMove {
-        /// Target folder ID.
-        folder_id: Id,
+        /// Target group ID.
+        group_id: Id,
     },
-    /// Create and immediately link a Passkey inside a Login (`LoginPasskey`).
-    CreateAndLinkPasskey {
-        /// Owning Login entry ID.
-        login_id: Id,
-    },
-    /// Link an existing Passkey record to a Login (`LoginPasskey`).
-    LinkExistingPasskey {
-        /// Owning Login entry ID.
-        login_id: Id,
-    },
+    /// Create a passkey credential (sealed `passkey` field on a login secret).
+    CreatePasskey,
+    /// Create an expiring member-share link (Remote `ServerSealed` only).
+    MemberShareCreate,
+    /// Redeem an expiring member-share link.
+    MemberShareRedeem,
     /// Inspect an immutable historical version read-only.
     VersionInspect {
         /// Owning entry ID.
         secret_id: Id,
-        /// Historical version number being inspected.
+        /// Historical snapshot `row_version`.
         version_num: u64,
     },
-    /// Two-step confirmation dialog for destructive actions (`Revoke Key`, `Trash`, `Trash Group`).
+    /// Two-step confirmation dialog for destructive actions.
     ConfirmDestructive(DestructiveAction),
 }
 
@@ -284,7 +320,7 @@ pub enum EntryEditorMode {
     /// Creating a new vault entry.
     #[default]
     Create,
-    /// Saving a new encrypted version of `secret_id`.
+    /// Saving a new version of `secret_id`.
     NewVersion {
         /// Existing entry UUID.
         secret_id: Id,
@@ -293,183 +329,152 @@ pub enum EntryEditorMode {
     },
 }
 
-/// Structured key/value tag row in [`EntryEditorState`].
+/// Structured strict `key=value` tag row in [`EntryEditorState`].
+#[derive(Default)]
 pub struct TagRowDraft {
-    /// Tag key (`1..=64` bytes).
+    /// Tag key (`[a-z0-9][a-z0-9._-]{0,63}`).
     pub key: TextEdit,
-    /// Optional tag value (`0..=128` bytes).
+    /// Tag value (`1..=128` NFC bytes); required for a valid pair.
     pub value: TextEdit,
 }
 
-impl Default for TagRowDraft {
-    fn default() -> Self {
+impl TagRowDraft {
+    /// Blank row.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Row pre-populated from a validated pair.
+    #[must_use]
+    pub fn from_pair(tag: &SecretTagDto) -> Self {
         Self {
-            key: TextEdit::new(""),
-            value: TextEdit::new(""),
+            key: TextEdit::new(tag.key.as_str()),
+            value: TextEdit::new(tag.value.as_str()),
         }
+    }
+    /// Parse to a validated [`SecretTagDto`], if both sides are non-empty.
+    ///
+    /// # Errors
+    /// Returns an error string on invalid `key=value` grammar.
+    pub fn to_dto(&self) -> Result<Option<SecretTagDto>, String> {
+        let k = self.key.text.trim();
+        let v = self.value.text.trim();
+        if k.is_empty() && v.is_empty() {
+            return Ok(None);
+        }
+        if k.is_empty() || v.is_empty() {
+            return Err("Tags must be complete key=value pairs.".to_owned());
+        }
+        SecretTagDto::parse_pair(&format!("{k}={v}"))
+            .map(Some)
+            .map_err(|_| {
+                "Invalid tag: key must match [a-z0-9][a-z0-9._-]{0,63} and value 1..=128 bytes."
+                    .to_owned()
+            })
     }
 }
 
-/// Structured custom field row in [`EntryEditorState`] (for both `Secret` and `Login`, etc.).
+/// Unified custom-field row in [`EntryEditorState`] (template + user extras share one engine).
 pub struct CustomFieldDraft {
-    /// Unique field name.
+    /// Immutable field identifier, when editing an existing field.
+    pub field_id: Option<Id>,
+    /// Field key (`[a-z][a-z0-9_]{0,63}`); immutable once created.
     pub name: TextEdit,
-    /// Field value (masked when `hidden == true`).
+    /// Human display label (from the template, when template-locked).
+    pub label: Option<String>,
+    /// Value type hint.
+    pub type_hint: FieldTypeHint,
+    /// Whether stored sealed. Locked `true` for mandatory-sealed hints.
+    pub encrypted: bool,
+    /// Whether hint/encryption are fixed by the template definition.
+    pub template_locked: bool,
+    /// Whether `value` was populated from a reveal (vs metadata-only edit).
+    pub revealed: bool,
+    /// Field value (`.secure()` when encrypted).
     pub value: TextEdit,
-    /// `true` => `CustomFieldKind::Hidden`, `false` => `CustomFieldKind::Text`.
-    pub hidden: bool,
 }
 
 impl Default for CustomFieldDraft {
     fn default() -> Self {
         Self {
+            field_id: None,
             name: TextEdit::new(""),
-            value: TextEdit::new("").secure(),
-            hidden: true,
+            label: None,
+            type_hint: FieldTypeHint::Text,
+            encrypted: false,
+            template_locked: false,
+            revealed: false,
+            value: TextEdit::new(""),
         }
     }
 }
 
-/// Key/value field row for `SecretBody::KvFields`.
-pub struct KvFieldDraft {
-    /// Unique KV field name.
-    pub name: TextEdit,
-    /// Secret KV field value.
-    pub value: TextEdit,
-}
-
-impl Default for KvFieldDraft {
-    fn default() -> Self {
+impl CustomFieldDraft {
+    /// New user field draft with the given storage mode.
+    #[must_use]
+    pub fn new_user(encrypted: bool) -> Self {
         Self {
-            name: TextEdit::new(""),
-            value: TextEdit::new("").secure(),
+            encrypted,
+            value: if encrypted {
+                TextEdit::new("").secure()
+            } else {
+                TextEdit::new("")
+            },
+            ..Self::default()
         }
+    }
+
+    /// Effective encryption after mandatory-sealed enforcement.
+    #[must_use]
+    pub const fn effective_encrypted(&self) -> bool {
+        self.encrypted || self.type_hint.must_be_sealed()
     }
 }
 
-/// Isolated, typed draft state for Entry Create and Edit/NewVersion.
+/// Isolated, data-driven draft state for Entry Create and Edit/NewVersion.
 ///
-/// Never pre-populates dummy placeholder strings as real values and never wipes buffers on
-/// validation failure (`INV-UI-01`).
+/// Rendered from the pinned [`TemplateDto`]: common slots (`value`,
+/// `username`, `url`, `notes`) plus unified custom fields. Addressing is
+/// either Tree (`group_id` + `leaf_key`) or Flat K/V (`key` +
+/// `create_missing_groups`). Never pre-populates dummy placeholder strings
+/// as real values and never wipes buffers on validation failure (`INV-UI-01`).
 pub struct EntryEditorState {
     /// Create vs NewVersion mode.
     pub mode: EntryEditorMode,
-    /// Selected entry kind.
-    pub kind: VaultSecretKind,
-    /// Selected group/folder ID (`None` = Root / No Group).
-    pub folder_id: Option<Id>,
-    /// Selected icon ID (`None` = default kind icon).
+    /// Template identifier (`login`, `ssh`, ..., or `custom_<uuid32hex>`).
+    pub secret_type: String,
+    /// Pinned template revision.
+    pub template_revision: i64,
+    /// Addressing presentation for this draft.
+    pub view_mode: SecretViewMode,
+    /// Tree addressing: parent group (`None` = root).
+    pub group_id: Option<Id>,
+    /// Optional icon identifier.
     pub icon_id: Option<String>,
-    /// Entry title (used directly to derive canonical path `group/title`).
-    pub title_edit: TextEdit,
+    /// Tree addressing: leaf segment edit (labelled by the template `leaf_label`).
+    pub leaf_key_edit: TextEdit,
+    /// Flat addressing: full canonical key edit.
+    pub key_edit: TextEdit,
+    /// Primary secret value (`.secure()`; labelled by the template `value_label`).
+    pub value_edit: TextEdit,
+    /// Plaintext username (common slot).
+    pub username_edit: TextEdit,
+    /// Plaintext URL (common slot).
+    pub url_edit: TextEdit,
+    /// Secret notes (common slot, `.secure()`).
+    pub notes_edit: TextEdit,
     /// Optional RFC3339 expiry timestamp.
     pub expires_edit: TextEdit,
-    /// Structured KV tags (`0..=32`).
+    /// Strict `key=value` tag rows.
     pub tags: Vec<TagRowDraft>,
-    /// Structured encrypted custom fields (`0..=32`).
-    pub custom_fields: Vec<CustomFieldDraft>,
-    /// Inline validation error banner inside the editor (preserved until fixed/cleared).
+    /// Unified custom-field rows (template-defined + user extras).
+    pub fields: Vec<CustomFieldDraft>,
+    /// Field keys removed in this draft (emits `Clear` updates on save).
+    pub removed_field_keys: Vec<String>,
+    /// Inline validation error banner inside the editor.
     pub validation_error: Option<String>,
 
-    // Secret-specific
-    /// `false` => `SecretBody::Opaque`, `true` => `SecretBody::KvFields`.
-    pub secret_is_kv: bool,
-    /// Opaque secret value input (`.secure()`).
-    pub secret_value_edit: TextEdit,
-    /// KV secret fields when `secret_is_kv == true`.
-    pub secret_kv_fields: Vec<KvFieldDraft>,
-    /// Repeatable Website URLs (`0..=32`, encoded via `CODEC_VERSION_V3`).
-    pub secret_urls: Vec<TextEdit>,
-    /// Secret notes (`CODEC_VERSION_V3`).
-    pub secret_notes_edit: TextEdit,
-
-    // Login-specific
-    /// Mandatory non-empty Login username (`.secure()`).
-    pub login_username_edit: TextEdit,
-    /// Login password (`.secure()`).
-    pub login_password_edit: TextEdit,
-    /// Repeatable Login website URLs (`0..=32`).
-    pub login_urls: Vec<TextEdit>,
-    /// Login notes.
-    pub login_notes_edit: TextEdit,
-    /// `false` => TOTP, `true` => HOTP.
-    pub login_otp_is_hotp: bool,
-    /// `true` => parse `otpauth://` URI, `false` => manual Base32 secret + parameters.
-    pub login_otp_use_uri: bool,
-    /// `otpauth://` URI input (`.secure()`).
-    pub login_otp_uri_edit: TextEdit,
-    /// Manual Base32 OTP secret input (`.secure()`).
-    pub login_otp_secret_edit: TextEdit,
-    /// OTP hash algorithm (`SHA1` disabled in FIPS mode).
-    pub login_otp_alg: TotpAlg,
-    /// OTP code digits (`6` or `8`).
-    pub login_otp_digits: u8,
-    /// TOTP period in seconds (default `"30"`).
-    pub login_otp_period_edit: TextEdit,
-    /// HOTP counter (default `"0"`).
-    pub login_otp_counter_edit: TextEdit,
-    /// Preserved Login recovery codes across `NewVersion` edits.
-    pub login_recovery_codes: Vec<SecretBytes>,
-
-    // Key-specific
-    /// Key usage category (`SSH`, `age`, `TLS`, `Signing`, `Symmetric`, `PGP`).
-    pub key_usage: KeyUsage,
-    /// Concrete `KeyKind` (`Rsa2048/3072/4096`, `EcP256/384/521`, `Ed25519`, `X25519`, `Symmetric*`).
-    pub key_kind: CoreKeyKind,
-    /// Optional non-secret comment (e.g. SSH key comment).
-    pub key_comment_edit: TextEdit,
-    /// Raw symmetric / pasted key material (`.secure()`).
-    pub key_material_edit: TextEdit,
-    /// Optional existing `Secret` item to link via `SecretLinkKind::Passphrase`.
-    pub key_passphrase_secret_id: Option<Id>,
-    /// Original codec format when editing an existing `Key` (`Unified`, `SshParsed`, `GenericRaw`).
-    pub key_origin: Option<RevealedKeyFormatKind>,
-    /// Preserved key visibility (`Public` or `Private`).
-    pub key_visibility: KeyVisibility,
-    /// Preserved public key blob for `Unified` / `SshParsed` `NewVersion` round-trips.
-    pub key_public_blob: Option<Vec<u8>>,
-    /// Preserved lowercase 64-hex SHA-256 fingerprint across `NewVersion`.
-    pub key_fingerprint: String,
-    /// Preserved raw binary private key material (e.g. PKCS#8 DER / 32-byte seed) for `NewVersion`.
-    pub key_binary_private: Option<SecretBytes>,
-    /// Preserved `SshPrivateKey` struct (including RSA `e_be`/`p_be`/`q_be`) for `SshParsed` `NewVersion`.
-    pub key_ssh_private: Option<SshPrivateKey>,
-    /// Snapshot of initial `key_material_edit.text` populated on `from_existing` to detect manual edits.
-    pub key_initial_material_text: SecretText,
-
-    // Certificate-specific
-    /// Pasted or uploaded certificate PEM/DER/OpenSSH text (public, not `.secure()`).
-    pub cert_material_edit: TextEdit,
-    /// Intermediate/root PEM chain entries parsed during upload.
-    pub cert_chain_pems: Vec<Vec<u8>>,
-    /// Detected certificate encoding (`Pem`, `Der`, `OpensshCert`).
-    pub cert_encoding: Option<CertEncoding>,
-    /// Preserved raw DER bytes when editing or importing a binary `CertEncoding::Der` certificate.
-    pub cert_der_bytes: Option<Vec<u8>>,
-    /// Snapshot of initial `cert_material_edit.text` when backed by `cert_der_bytes`.
-    pub cert_initial_material_text: String,
-    /// Certificate Subject DN preview/override.
-    pub cert_subject_edit: TextEdit,
-    /// Certificate Issuer DN preview/override.
-    pub cert_issuer_edit: TextEdit,
-    /// Certificate Serial hex preview/override.
-    pub cert_serial_edit: TextEdit,
-    /// Certificate Valid From RFC3339 preview/override.
-    pub cert_not_before_edit: TextEdit,
-    /// Certificate Valid Until RFC3339 preview/override.
-    pub cert_not_after_edit: TextEdit,
-    /// SHA-256 leaf fingerprint preview.
-    pub cert_fingerprint_preview: Option<String>,
-    /// Parsed Subject Alternative Names preview.
-    pub cert_sans_preview: Vec<String>,
-    /// Optional existing `Secret` item to link via `SecretLinkKind::Passphrase`.
-    pub cert_passphrase_secret_id: Option<Id>,
-
-    // Note-specific
-    /// Secure note body (`.secure()`).
-    pub note_body_edit: TextEdit,
-
-    // Passkey-specific
+    // Passkey generation drafts (sealed `passkey` field on login)
     /// Relying Party domain (`rp_id`).
     pub passkey_rp_id_edit: TextEdit,
     /// Relying Party display name (`rp_name`).
@@ -478,441 +483,571 @@ pub struct EntryEditorState {
     pub passkey_user_name_edit: TextEdit,
     /// `true` => Ed25519 (disabled in FIPS mode), `false` => ES256 (P-256).
     pub passkey_alg_is_ed25519: bool,
+
+    // Dirty-tracking snapshots (populated by `from_existing`; empty on Create)
+    pub(crate) initial_value: SecretText,
+    pub(crate) initial_notes: SecretText,
+    pub(crate) initial_username: String,
+    pub(crate) initial_url: String,
+    pub(crate) initial_leaf: String,
+    pub(crate) initial_key: String,
+    pub(crate) initial_expires: String,
+    pub(crate) initial_icon_id: Option<String>,
+    pub(crate) initial_tags: Vec<(String, String)>,
+    pub(crate) initial_field_values: Vec<(String, String)>,
+    pub(crate) had_reveal: bool,
+    pub(crate) value_is_binary: bool,
 }
 
 impl Default for EntryEditorState {
     fn default() -> Self {
-        Self::new_create(VaultSecretKind::Secret, None, false)
+        Self::new_create("login", None, SecretViewMode::default(), None)
     }
 }
 
+fn template_field_drafts(template: Option<&TemplateDto>) -> Vec<CustomFieldDraft> {
+    let Some(t) = template else {
+        return Vec::new();
+    };
+    let mut defs: Vec<&vaelguard_core::api::TemplateFieldDto> = t
+        .fields
+        .iter()
+        .filter(|f| f.target == TemplateFieldTarget::Custom)
+        .collect();
+    defs.sort_by_key(|f| f.sort_order);
+    defs.into_iter()
+        .map(|def| {
+            let encrypted = def.storage == FieldStorage::Sealed || def.type_hint.must_be_sealed();
+            CustomFieldDraft {
+                field_id: None,
+                name: TextEdit::new(def.field_key.as_str()),
+                label: Some(def.label.clone()),
+                type_hint: def.type_hint,
+                encrypted,
+                template_locked: true,
+                revealed: false,
+                value: if encrypted {
+                    TextEdit::new("").secure()
+                } else {
+                    TextEdit::new("")
+                },
+            }
+        })
+        .collect()
+}
+
 impl EntryEditorState {
-    /// Construct a completely blank Create draft for `kind` in `folder_id` with ZERO dummy strings.
+    /// Construct a completely blank Create draft for `secret_type` with ZERO dummy strings.
+    /// Template custom fields are pre-created as empty locked drafts.
     #[must_use]
-    pub fn new_create(kind: VaultSecretKind, folder_id: Option<Id>, fips_mode: bool) -> Self {
+    pub fn new_create(
+        secret_type: &str,
+        group_id: Option<Id>,
+        view_mode: SecretViewMode,
+        template: Option<&TemplateDto>,
+    ) -> Self {
+        let secret_type = if secret_type.trim().is_empty() {
+            "login".to_owned()
+        } else {
+            secret_type.trim().to_owned()
+        };
         Self {
             mode: EntryEditorMode::Create,
-            kind,
-            folder_id,
+            template_revision: template.map_or(1, |t| t.revision),
+            secret_type,
+            view_mode,
+            group_id,
             icon_id: None,
-            title_edit: TextEdit::new(""),
+            leaf_key_edit: TextEdit::new(""),
+            key_edit: TextEdit::new(""),
+            value_edit: TextEdit::new("").secure(),
+            username_edit: TextEdit::new(""),
+            url_edit: TextEdit::new(""),
+            notes_edit: TextEdit::new("").secure(),
             expires_edit: TextEdit::new(""),
             tags: Vec::new(),
-            custom_fields: Vec::new(),
+            fields: template_field_drafts(template),
+            removed_field_keys: Vec::new(),
             validation_error: None,
-            secret_is_kv: false,
-            secret_value_edit: TextEdit::new("").secure(),
-            secret_kv_fields: vec![KvFieldDraft::default()],
-            secret_urls: Vec::new(),
-            secret_notes_edit: TextEdit::new(""),
-            login_username_edit: TextEdit::new("").secure(),
-            login_password_edit: TextEdit::new("").secure(),
-            login_urls: Vec::new(),
-            login_notes_edit: TextEdit::new(""),
-            login_otp_is_hotp: false,
-            login_otp_use_uri: true,
-            login_otp_uri_edit: TextEdit::new("").secure(),
-            login_otp_secret_edit: TextEdit::new("").secure(),
-            login_otp_alg: if fips_mode {
-                TotpAlg::Sha256
-            } else {
-                TotpAlg::Sha1
-            },
-            login_otp_digits: 6,
-            login_otp_period_edit: TextEdit::new("30"),
-            login_otp_counter_edit: TextEdit::new("0"),
-            login_recovery_codes: Vec::new(),
-            key_usage: KeyUsage::Symmetric,
-            key_kind: CoreKeyKind::Symmetric256,
-            key_comment_edit: TextEdit::new(""),
-            key_material_edit: TextEdit::new("").secure(),
-            key_passphrase_secret_id: None,
-            key_origin: None,
-            key_visibility: KeyVisibility::Private,
-            key_public_blob: None,
-            key_fingerprint: String::new(),
-            key_binary_private: None,
-            key_ssh_private: None,
-            key_initial_material_text: SecretText::default(),
-            cert_material_edit: TextEdit::new(""),
-            cert_chain_pems: Vec::new(),
-            cert_encoding: None,
-            cert_der_bytes: None,
-            cert_initial_material_text: String::new(),
-            cert_subject_edit: TextEdit::new(""),
-            cert_issuer_edit: TextEdit::new(""),
-            cert_serial_edit: TextEdit::new(""),
-            cert_not_before_edit: TextEdit::new(""),
-            cert_not_after_edit: TextEdit::new(""),
-            cert_fingerprint_preview: None,
-            cert_sans_preview: Vec::new(),
-            cert_passphrase_secret_id: None,
-            note_body_edit: TextEdit::new("").secure(),
             passkey_rp_id_edit: TextEdit::new(""),
             passkey_rp_name_edit: TextEdit::new(""),
             passkey_user_name_edit: TextEdit::new(""),
             passkey_alg_is_ed25519: false,
+            initial_value: SecretText::default(),
+            initial_notes: SecretText::default(),
+            initial_username: String::new(),
+            initial_url: String::new(),
+            initial_leaf: String::new(),
+            initial_key: String::new(),
+            initial_expires: String::new(),
+            initial_icon_id: None,
+            initial_tags: Vec::new(),
+            initial_field_values: Vec::new(),
+            had_reveal: false,
+            value_is_binary: false,
         }
     }
 
-    /// Construct a pre-populated `NewVersion` draft from `detail` and an optionally decrypted
-    /// [`RevealedSecret`], preserving tags, URLs, notes, custom fields, OTP, and metadata.
+    /// Construct a pre-populated `NewVersion` draft from `detail` and an
+    /// optionally decrypted [`RevealedSecret`], preserving tags and fields.
+    /// Without a reveal, sealed field values stay empty and save emits
+    /// `Keep` updates so unrevealed fields are never clobbered.
     #[must_use]
     pub fn from_existing(
         detail: &SecretDetailDto,
         revealed: Option<&RevealedSecret>,
-        kv_tags: &[(String, Option<String>)],
-        passphrase_link: Option<Id>,
-        fips_mode: bool,
+        template: Option<&TemplateDto>,
+        view_mode: SecretViewMode,
     ) -> Self {
         let mut st = Self::new_create(
-            detail.secret.secret_kind,
-            detail.secret.folder_id,
-            fips_mode,
+            &detail.secret.secret_type,
+            detail.secret.group_id,
+            view_mode,
+            template,
         );
         st.mode = EntryEditorMode::NewVersion {
             secret_id: detail.secret.id,
             expected_row_version: detail.secret.row_version,
         };
-        st.title_edit
-            .replace_text(detail.secret.title.as_deref().unwrap_or(""));
+        st.template_revision = detail.secret.template_revision;
+        st.icon_id = detail.secret.icon_id.clone();
+        st.leaf_key_edit
+            .replace_text(detail.secret.leaf_key.as_str());
+        st.key_edit.replace_text(detail.secret.key.as_str());
+        st.username_edit
+            .replace_text(detail.secret.username.as_deref().unwrap_or(""));
+        st.url_edit
+            .replace_text(detail.secret.url.as_deref().unwrap_or(""));
         st.expires_edit
             .replace_text(detail.secret.expires_at.as_deref().unwrap_or(""));
+        st.tags = detail
+            .secret
+            .tags
+            .iter()
+            .map(TagRowDraft::from_pair)
+            .collect();
 
-        if !kv_tags.is_empty() {
-            st.tags = kv_tags
-                .iter()
-                .map(|(k, v)| TagRowDraft {
-                    key: TextEdit::new(k.as_str()),
-                    value: TextEdit::new(v.as_deref().unwrap_or("")),
-                })
-                .collect();
-        } else {
-            st.tags = detail
-                .secret
-                .tags
-                .iter()
-                .map(|t| match t.split_once('=') {
-                    Some((k, v)) => TagRowDraft {
-                        key: TextEdit::new(k),
-                        value: TextEdit::new(v),
-                    },
-                    None => TagRowDraft {
-                        key: TextEdit::new(t.as_str()),
-                        value: TextEdit::new(""),
-                    },
-                })
-                .collect();
+        // Unified fields: existing descriptors first (with revealed values).
+        let mut fields: Vec<CustomFieldDraft> = Vec::new();
+        for f in &detail.fields {
+            let revealed_value = revealed.and_then(|r| r.field_text(&f.name));
+            let encrypted = f.encrypted || f.type_hint.must_be_sealed();
+            fields.push(CustomFieldDraft {
+                field_id: f.field_id,
+                name: TextEdit::new(f.name.as_str()),
+                label: f.label.clone(),
+                type_hint: f.type_hint,
+                encrypted,
+                template_locked: template.is_some_and(|t| {
+                    t.fields
+                        .iter()
+                        .any(|d| d.field_key == f.name && d.target == TemplateFieldTarget::Custom)
+                }),
+                revealed: revealed.is_some(),
+                value: {
+                    let mut e = TextEdit::new(revealed_value.unwrap_or(""));
+                    if encrypted {
+                        e = e.secure();
+                    }
+                    e
+                },
+            });
         }
-
-        if let Some(km) = &detail.key_meta {
-            st.key_usage = km.key_usage;
-            st.key_visibility = km.visibility;
-            st.key_fingerprint = km.fingerprint.clone();
-            st.key_public_blob = km.public_blob.as_ref().map(|b| b.0.clone());
-            if let Some(kk) = parse_key_kind_label(&km.algorithm) {
-                st.key_kind = kk;
-            } else {
-                st.key_kind = default_key_kind_for_usage(km.key_usage, fips_mode);
+        // Append template custom fields not present on the item yet.
+        for draft in template_field_drafts(template) {
+            let name = draft.name.text.clone();
+            if !fields.iter().any(|f| f.name.text == name) {
+                fields.push(draft);
             }
-            if let Some(ref c) = km.comment {
-                st.key_comment_edit.replace_text(c.as_str());
-            }
-            st.key_passphrase_secret_id = passphrase_link;
         }
-        if let Some(cm) = &detail.cert_meta {
-            st.cert_encoding = Some(cm.encoding);
-            st.cert_subject_edit.replace_text(cm.subject.as_str());
-            st.cert_issuer_edit.replace_text(cm.issuer.as_str());
-            st.cert_serial_edit.replace_text(cm.serial.as_str());
-            st.cert_not_before_edit.replace_text(cm.not_before.as_str());
-            st.cert_not_after_edit.replace_text(cm.not_after.as_str());
-            st.cert_fingerprint_preview = Some(cm.fingerprint.clone());
-            st.cert_passphrase_secret_id = passphrase_link;
-        }
+        st.fields = fields;
 
         if let Some(rev) = revealed.filter(|r| r.secret_id == detail.secret.id) {
-            st.custom_fields = rev
-                .custom_fields
-                .iter()
-                .map(|cf| {
-                    let mut val_edit = TextEdit::new(cf.as_display_text());
-                    if cf.kind == CustomFieldKind::Hidden {
-                        val_edit = val_edit.secure();
-                    }
-                    CustomFieldDraft {
-                        name: TextEdit::new(cf.name.as_str()),
-                        value: val_edit,
-                        hidden: cf.kind == CustomFieldKind::Hidden,
-                    }
-                })
-                .collect();
-
-            match &rev.payload {
-                RevealedPayload::SecretOpaque { value } => {
-                    st.secret_is_kv = false;
-                    if let Ok(txt) = std::str::from_utf8(value.expose()) {
-                        st.secret_value_edit.replace_text(txt);
-                    }
-                    st.secret_urls = rev
-                        .secret_urls
-                        .iter()
-                        .map(|u| TextEdit::new(u.as_str()))
-                        .collect();
-                    st.secret_notes_edit.replace_text(rev.secret_notes.as_str());
+            st.had_reveal = true;
+            match std::str::from_utf8(rev.value.expose()) {
+                Ok(txt) => st.value_edit.replace_text(txt),
+                Err(_) => st.value_is_binary = true,
+            }
+            if let Some(notes) = &rev.notes {
+                st.notes_edit.replace_text(notes.as_str());
+            }
+            if let Some(pk) = rev.passkey_json() {
+                if let Some(s) = pk.get("rp_id").and_then(serde_json::Value::as_str) {
+                    st.passkey_rp_id_edit.replace_text(s);
                 }
-                RevealedPayload::SecretKv { fields } => {
-                    st.secret_is_kv = true;
-                    st.secret_kv_fields = fields
-                        .iter()
-                        .map(|f| KvFieldDraft {
-                            name: TextEdit::new(f.name.as_str()),
-                            value: TextEdit::new(
-                                std::str::from_utf8(f.value.expose()).unwrap_or(""),
-                            )
-                            .secure(),
-                        })
-                        .collect();
-                    st.secret_urls = rev
-                        .secret_urls
-                        .iter()
-                        .map(|u| TextEdit::new(u.as_str()))
-                        .collect();
-                    st.secret_notes_edit.replace_text(rev.secret_notes.as_str());
+                if let Some(s) = pk.get("rp_name").and_then(serde_json::Value::as_str) {
+                    st.passkey_rp_name_edit.replace_text(s);
                 }
-                RevealedPayload::Login {
-                    username,
-                    password,
-                    urls,
-                    notes,
-                    ..
-                } => {
-                    st.login_username_edit.replace_text(username.as_str());
-                    st.login_password_edit.replace_text(password.as_str());
-                    st.login_urls = urls.iter().map(|u| TextEdit::new(u.as_str())).collect();
-                    st.login_notes_edit.replace_text(notes.as_str());
-                    st.login_recovery_codes = rev
-                        .recovery_codes
-                        .iter()
-                        .map(|rc| SecretBytes::from_slice(rc.expose()))
-                        .collect();
-                    if let Some(ref totp) = rev.totp_config {
-                        st.login_otp_is_hotp = false;
-                        st.login_otp_use_uri = false;
-                        st.login_otp_alg = totp.alg;
-                        st.login_otp_digits = totp.digits;
-                        st.login_otp_period_edit
-                            .replace_text(totp.period_secs.to_string());
-                        st.login_otp_secret_edit
-                            .replace_text(encode_base32_nopad(totp.secret.expose()));
-                    } else if let Some(ref hotp) = rev.hotp_config {
-                        st.login_otp_is_hotp = true;
-                        st.login_otp_use_uri = false;
-                        st.login_otp_alg = hotp.alg;
-                        st.login_otp_digits = hotp.digits;
-                        st.login_otp_counter_edit
-                            .replace_text(hotp.counter.to_string());
-                        st.login_otp_secret_edit
-                            .replace_text(encode_base32_nopad(hotp.secret.expose()));
-                    }
+                if let Some(s) = pk.get("user_name").and_then(serde_json::Value::as_str) {
+                    st.passkey_user_name_edit.replace_text(s);
                 }
-                RevealedPayload::Certificate { encoding, leaf, .. } => {
-                    st.cert_encoding = Some(*encoding);
-                    st.cert_chain_pems = rev.cert_chain.clone();
-                    if *encoding == CertEncoding::Der {
-                        st.cert_der_bytes = Some(leaf.clone());
-                        let display = vaelguard_seal::encode_cert_pem_bundle(leaf, &[])
-                            .unwrap_or_else(|_| {
-                                format!("<binary DER certificate: {} bytes>", leaf.len())
-                            });
-                        st.cert_material_edit.replace_text(&display);
-                        st.cert_initial_material_text = display;
-                    } else if let Ok(txt) = std::str::from_utf8(leaf) {
-                        st.cert_material_edit.replace_text(txt);
-                        st.cert_initial_material_text = txt.to_owned();
-                    }
-                }
-                RevealedPayload::Key {
-                    key_usage,
-                    visibility,
-                    public_blob,
-                    comment,
-                    private_material,
-                    ..
-                } => {
-                    st.key_usage = *key_usage;
-                    st.key_visibility = *visibility;
-                    st.key_origin = rev.key_format_kind;
-                    if let Some(pb) = public_blob {
-                        st.key_public_blob = Some(pb.clone());
-                    }
-                    if let Some(kk) = rev.key_kind {
-                        st.key_kind = kk;
-                    }
-                    if let Some(c) = comment {
-                        st.key_comment_edit.replace_text(c.as_str());
-                    }
-                    st.key_ssh_private = rev.ssh_private_key.as_ref().map(clone_ssh_private);
-                    st.key_binary_private = private_material
-                        .as_ref()
-                        .map(|pm| SecretBytes::from_slice(pm.expose()));
-                    if let Some(pm) = private_material {
-                        if let Ok(txt) = std::str::from_utf8(pm.expose()) {
-                            st.key_material_edit.replace_text(txt);
-                        } else if let Some(disp) = rev.private_key_display() {
-                            st.key_material_edit.replace_text(disp.as_str());
-                        }
-                    }
-                    st.key_initial_material_text =
-                        SecretText::new(st.key_material_edit.text.as_str());
-                }
-                RevealedPayload::Note { body, .. } => {
-                    st.note_body_edit.replace_text(body.as_str());
-                }
-                RevealedPayload::Passkey {
-                    rp_id,
-                    rp_name,
-                    user_name,
-                    alg,
-                    ..
-                } => {
-                    st.passkey_rp_id_edit.replace_text(rp_id.as_str());
-                    st.passkey_rp_name_edit.replace_text(rp_name.as_str());
-                    st.passkey_user_name_edit.replace_text(user_name.as_str());
-                    st.passkey_alg_is_ed25519 = *alg == vaelguard_core::PasskeyAlg::Ed25519;
+                if pk.get("alg").and_then(serde_json::Value::as_str) == Some("ed25519") {
+                    st.passkey_alg_is_ed25519 = true;
                 }
             }
         }
 
+        st.initial_value = SecretText::new(st.value_edit.text.clone());
+        st.initial_notes = SecretText::new(st.notes_edit.text.clone());
+        st.initial_username = st.username_edit.text.clone();
+        st.initial_url = st.url_edit.text.clone();
+        st.initial_leaf = st.leaf_key_edit.text.clone();
+        st.initial_key = st.key_edit.text.clone();
+        st.initial_expires = st.expires_edit.text.clone();
+        st.initial_icon_id = st.icon_id.clone();
+        st.initial_tags = detail
+            .secret
+            .tags
+            .iter()
+            .map(|t| (t.key.clone(), t.value.clone()))
+            .collect();
+        st.initial_field_values = st
+            .fields
+            .iter()
+            .map(|f| (f.name.text.clone(), f.value.text.clone()))
+            .collect();
         st
     }
 
     /// Zeroize all sensitive secret input buffers inside this draft.
     pub fn wipe_secrets(&mut self) {
-        self.secret_value_edit.replace_text("");
-        for f in &mut self.secret_kv_fields {
+        self.value_edit.replace_text("");
+        self.notes_edit.replace_text("");
+        for f in &mut self.fields {
             f.value.replace_text("");
         }
-        for u in &mut self.secret_urls {
-            u.replace_text("");
-        }
-        self.secret_urls.clear();
-        self.secret_notes_edit.replace_text("");
-        self.login_username_edit.replace_text("");
-        self.login_password_edit.replace_text("");
-        for u in &mut self.login_urls {
-            u.replace_text("");
-        }
-        self.login_urls.clear();
-        self.login_notes_edit.replace_text("");
-        self.login_otp_uri_edit.replace_text("");
-        self.login_otp_secret_edit.replace_text("");
-        self.login_recovery_codes.clear();
-        self.key_material_edit.replace_text("");
-        self.key_binary_private = None;
-        self.key_ssh_private = None;
-        self.key_initial_material_text = SecretText::default();
-        self.key_origin = None;
-        self.key_public_blob = None;
-        self.key_fingerprint.clear();
-        self.cert_material_edit.replace_text("");
-        self.cert_chain_pems.clear();
-        self.cert_der_bytes = None;
-        self.cert_initial_material_text.clear();
-        self.cert_subject_edit.replace_text("");
-        self.cert_issuer_edit.replace_text("");
-        self.cert_serial_edit.replace_text("");
-        self.cert_not_before_edit.replace_text("");
-        self.cert_not_after_edit.replace_text("");
-        self.cert_fingerprint_preview = None;
-        self.cert_sans_preview.clear();
-        self.note_body_edit.replace_text("");
-        for cf in &mut self.custom_fields {
-            cf.value.replace_text("");
-        }
+        self.passkey_user_name_edit.replace_text("");
+        self.initial_value.wipe();
+        self.initial_notes.wipe();
         self.validation_error = None;
     }
 
     /// Zeroize secrets AND reset all metadata/draft fields to a clean `Create` state.
-    pub fn reset_clean(&mut self, fips_mode: bool) {
-        let kind = self.kind;
-        let folder_id = self.folder_id;
+    pub fn reset_clean(
+        &mut self,
+        secret_type: &str,
+        group_id: Option<Id>,
+        view_mode: SecretViewMode,
+        template: Option<&TemplateDto>,
+    ) {
         self.wipe_secrets();
-        *self = Self::new_create(kind, folder_id, fips_mode);
+        *self = Self::new_create(secret_type, group_id, view_mode, template);
     }
 
-    /// Returns `true` if this draft contains unsaved user edits or an active `NewVersion` session.
+    /// Append a blank user field draft (plain by default).
+    pub fn add_field_draft(&mut self) {
+        self.fields.push(CustomFieldDraft::new_user(false));
+    }
+
+    /// Remove a field draft, recording a `Clear` update for existing fields.
+    pub fn remove_field_draft(&mut self, idx: usize) {
+        if idx >= self.fields.len() {
+            return;
+        }
+        let draft = self.fields.remove(idx);
+        if draft.field_id.is_some() && !draft.name.text.trim().is_empty() {
+            self.removed_field_keys
+                .push(draft.name.text.trim().to_owned());
+        }
+    }
+
+    /// Append a blank strict-tag row.
+    pub fn add_tag_row(&mut self) {
+        self.tags.push(TagRowDraft::default());
+    }
+
+    fn parsed_tags(&self) -> Result<Vec<SecretTagDto>, String> {
+        let mut out = Vec::new();
+        for row in &self.tags {
+            if let Some(tag) = row.to_dto()?
+                && !out.contains(&tag)
+            {
+                out.push(tag);
+            }
+        }
+        Ok(out)
+    }
+
+    fn validated_expires(&self) -> Result<Option<String>, String> {
+        let raw = self.expires_edit.text.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        parse_rfc3339_micros(raw)
+            .map(|_| Some(raw.to_owned()))
+            .map_err(|_| "Expiry must be an RFC3339 timestamp.".to_owned())
+    }
+
+    fn field_dtos(&self) -> Result<Vec<SecretFieldDto>, String> {
+        let mut out = Vec::new();
+        for (idx, f) in self.fields.iter().enumerate() {
+            let name = f.name.text.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if vaelguard_core::FieldKey::parse(name).is_err() {
+                return Err(format!("Invalid field key '{name}'."));
+            }
+            out.push(SecretFieldDto {
+                field_id: f.field_id,
+                name: name.to_owned(),
+                label: f.label.clone(),
+                type_hint: f.type_hint,
+                encrypted: f.effective_encrypted(),
+                sort_order: i64::try_from(idx).unwrap_or(i64::MAX),
+                value: Some(WireSecretText::from_str_slice(&f.value.text)),
+                sealed_value: None,
+                seal_id: None,
+                key_id: None,
+                outer_key_id: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Build a [`CreateSecretDto`] from this draft (Tree or Flat by `view_mode`).
+    ///
+    /// # Errors
+    /// Returns a validation message on invalid address, tags, fields, or expiry.
+    pub fn to_create_dto(&self) -> Result<CreateSecretDto, String> {
+        let mut dto = CreateSecretDto {
+            secret_type: self.secret_type.clone(),
+            template_revision: self.template_revision,
+            username: {
+                let u = self.username_edit.text.trim();
+                (!u.is_empty()).then(|| u.to_owned())
+            },
+            url: {
+                let u = self.url_edit.text.trim();
+                (!u.is_empty()).then(|| u.to_owned())
+            },
+            icon_id: self.icon_id.clone(),
+            expires_at: self.validated_expires()?,
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                self.value_edit.text.as_bytes(),
+            ))),
+            notes: {
+                let n = &self.notes_edit.text;
+                (!n.is_empty()).then(|| WireSecretText::from_str_slice(n))
+            },
+            fields: self.field_dtos()?,
+            tags: self.parsed_tags()?,
+            ..CreateSecretDto::default()
+        };
+        match self.view_mode {
+            SecretViewMode::Tree => {
+                let leaf = self.leaf_key_edit.text.trim();
+                if leaf.is_empty() {
+                    return Err("Title (leaf key) is required in Tree view.".to_owned());
+                }
+                dto.group_id = self.group_id;
+                dto.leaf_key = Some(leaf.to_owned());
+            }
+            SecretViewMode::FlatKv => {
+                let key = self.key_edit.text.trim().trim_matches('/');
+                if key.is_empty() {
+                    return Err("Full key is required in Flat K/V view.".to_owned());
+                }
+                dto.key = Some(key.to_owned());
+                dto.create_missing_groups = true;
+            }
+        }
+        Ok(dto)
+    }
+
+    /// Build an [`UpdateSecretDto`] from this draft (CAS on `expected_row_version`).
+    /// Unrevealed existing sealed fields emit `Keep`; removed fields emit `Clear`.
+    ///
+    /// # Errors
+    /// Returns a validation message on invalid address, tags, fields, or expiry.
+    pub fn to_update_dto(&self, expected_row_version: u64) -> Result<UpdateSecretDto, String> {
+        let patch_str = |current: &str, initial: &str| -> PatchField<String> {
+            if current == initial {
+                PatchField::Unchanged
+            } else if current.trim().is_empty() {
+                PatchField::Clear
+            } else {
+                PatchField::Set(current.trim().to_owned())
+            }
+        };
+        let mut dto = UpdateSecretDto {
+            expected_row_version,
+            secret_type: Some(self.secret_type.clone()),
+            template_revision: Some(self.template_revision),
+            username: patch_str(&self.username_edit.text, &self.initial_username),
+            url: patch_str(&self.url_edit.text, &self.initial_url),
+            icon_id: if self.icon_id == self.initial_icon_id {
+                PatchField::Unchanged
+            } else {
+                match &self.icon_id {
+                    Some(i) => PatchField::Set(i.clone()),
+                    None => PatchField::Clear,
+                }
+            },
+            expires_at: {
+                let cur = self.expires_edit.text.trim();
+                if cur == self.initial_expires.trim() {
+                    PatchField::Unchanged
+                } else if cur.is_empty() {
+                    PatchField::Clear
+                } else {
+                    let _ = parse_rfc3339_micros(cur)
+                        .map_err(|_| "Expiry must be an RFC3339 timestamp.".to_owned())?;
+                    PatchField::Set(cur.to_owned())
+                }
+            },
+            value: {
+                let cur = self.value_edit.text.as_str();
+                if cur != self.initial_value.as_str() {
+                    Some(WireSecretBytes::new(SecretBytes::from_slice(
+                        cur.as_bytes(),
+                    )))
+                } else {
+                    None
+                }
+            },
+            notes: {
+                let cur = self.notes_edit.text.as_str();
+                if cur == self.initial_notes.as_str() {
+                    PatchField::Unchanged
+                } else if cur.is_empty() {
+                    PatchField::Clear
+                } else {
+                    PatchField::Set(WireSecretText::from_str_slice(cur))
+                }
+            },
+            tags: Some(self.parsed_tags()?),
+            ..UpdateSecretDto::default()
+        };
+
+        // Custom field updates with Keep/Clear semantics.
+        let mut updates: Vec<SecretFieldUpdateDto> = Vec::new();
+        for (idx, f) in self.fields.iter().enumerate() {
+            let name = f.name.text.trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            if vaelguard_core::FieldKey::parse(&name).is_err() {
+                return Err(format!("Invalid field key '{name}'."));
+            }
+            let initial_val = self
+                .initial_field_values
+                .iter()
+                .find(|(n, _)| n == &name)
+                .map(|(_, v)| v.as_str());
+            let changed = initial_val.is_none_or(|iv| iv != f.value.text);
+            if !f.revealed && !changed && f.field_id.is_some() {
+                updates.push(SecretFieldUpdateDto::keep(name));
+            } else {
+                updates.push(SecretFieldUpdateDto::set(SecretFieldDto {
+                    field_id: f.field_id,
+                    name,
+                    label: f.label.clone(),
+                    type_hint: f.type_hint,
+                    encrypted: f.effective_encrypted(),
+                    sort_order: i64::try_from(idx).unwrap_or(i64::MAX),
+                    value: Some(WireSecretText::from_str_slice(&f.value.text)),
+                    sealed_value: None,
+                    seal_id: None,
+                    key_id: None,
+                    outer_key_id: None,
+                }));
+            }
+        }
+        for removed in &self.removed_field_keys {
+            updates.push(SecretFieldUpdateDto::clear(removed.clone()));
+        }
+        dto.fields = Some(updates);
+
+        match self.view_mode {
+            SecretViewMode::Tree => {
+                let leaf = self.leaf_key_edit.text.trim();
+                if leaf.is_empty() {
+                    return Err("Title (leaf key) is required in Tree view.".to_owned());
+                }
+                dto.group_id = self.group_id;
+                dto.leaf_key = Some(leaf.to_owned());
+            }
+            SecretViewMode::FlatKv => {
+                let key = self.key_edit.text.trim().trim_matches('/');
+                if key.is_empty() {
+                    return Err("Full key is required in Flat K/V view.".to_owned());
+                }
+                dto.key = Some(key.to_owned());
+                dto.create_missing_groups = true;
+            }
+        }
+        Ok(dto)
+    }
+
+    /// Returns `true` if this draft contains unsaved user edits.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        if matches!(self.mode, EntryEditorMode::NewVersion { .. }) {
-            return true;
+        match self.mode {
+            EntryEditorMode::NewVersion { .. } => {
+                self.value_edit.text != self.initial_value.as_str()
+                    || self.notes_edit.text != self.initial_notes.as_str()
+                    || self.username_edit.text.trim() != self.initial_username.trim()
+                    || self.url_edit.text.trim() != self.initial_url.trim()
+                    || self.leaf_key_edit.text.trim() != self.initial_leaf.trim()
+                    || self.key_edit.text.trim() != self.initial_key.trim()
+                    || self.expires_edit.text.trim() != self.initial_expires.trim()
+                    || self.icon_id != self.initial_icon_id
+                    || !self.removed_field_keys.is_empty()
+                    || self.tags.len() != self.initial_tags.len()
+                    || self.fields.iter().enumerate().any(|(i, f)| {
+                        self.initial_field_values
+                            .get(i)
+                            .is_none_or(|(n, v)| n != &f.name.text || v != &f.value.text)
+                            || !f.name.text.trim().is_empty()
+                                && self
+                                    .initial_field_values
+                                    .iter()
+                                    .all(|(n, _)| n != &f.name.text)
+                    })
+            }
+            EntryEditorMode::Create => {
+                !self.leaf_key_edit.text.trim().is_empty()
+                    || !self.key_edit.text.trim().is_empty()
+                    || !self.value_edit.text.is_empty()
+                    || !self.username_edit.text.trim().is_empty()
+                    || !self.url_edit.text.trim().is_empty()
+                    || !self.notes_edit.text.is_empty()
+                    || !self.expires_edit.text.trim().is_empty()
+                    || self
+                        .tags
+                        .iter()
+                        .any(|t| !t.key.text.trim().is_empty() || !t.value.text.trim().is_empty())
+                    || self.fields.iter().any(|f| !f.value.text.is_empty())
+                    || !self.passkey_rp_id_edit.text.trim().is_empty()
+                    || !self.passkey_rp_name_edit.text.trim().is_empty()
+                    || !self.passkey_user_name_edit.text.trim().is_empty()
+            }
         }
-        !self.title_edit.text.trim().is_empty()
-            || !self.expires_edit.text.trim().is_empty()
-            || !self.tags.is_empty()
-            || !self.custom_fields.is_empty()
-            || !self.secret_value_edit.text.is_empty()
-            || self
-                .secret_kv_fields
-                .iter()
-                .any(|f| !f.name.text.is_empty() || !f.value.text.is_empty())
-            || !self.secret_urls.is_empty()
-            || !self.secret_notes_edit.text.is_empty()
-            || !self.login_username_edit.text.is_empty()
-            || !self.login_password_edit.text.is_empty()
-            || !self.login_urls.is_empty()
-            || !self.login_notes_edit.text.is_empty()
-            || !self.login_otp_uri_edit.text.is_empty()
-            || !self.login_otp_secret_edit.text.is_empty()
-            || !self.key_comment_edit.text.is_empty()
-            || !self.key_material_edit.text.is_empty()
-            || self.key_passphrase_secret_id.is_some()
-            || !self.cert_material_edit.text.is_empty()
-            || self.cert_der_bytes.is_some()
-            || self.cert_passphrase_secret_id.is_some()
-            || !self.note_body_edit.text.is_empty()
-            || !self.passkey_rp_id_edit.text.is_empty()
-            || !self.passkey_rp_name_edit.text.is_empty()
-            || !self.passkey_user_name_edit.text.is_empty()
     }
+}
 
-    /// Populate certificate fields from a parsed [`ImportFilePreview`].
-    pub fn apply_cert_preview(&mut self, preview: &ImportFilePreview) {
-        self.cert_encoding = preview.cert_encoding;
-        self.cert_chain_pems = preview.cert_chain_pems.clone();
-        if preview.cert_encoding == Some(CertEncoding::Der) {
-            self.cert_der_bytes = Some(preview.raw_bytes.to_vec());
-            let display = vaelguard_seal::encode_cert_pem_bundle(&preview.raw_bytes, &[])
-                .unwrap_or_else(|_| {
-                    format!(
-                        "<binary DER certificate: {} bytes>",
-                        preview.raw_bytes.len()
-                    )
-                });
-            self.cert_material_edit.replace_text(&display);
-            self.cert_initial_material_text = display;
-        } else if let Ok(txt) = std::str::from_utf8(&preview.raw_bytes) {
-            self.cert_der_bytes = None;
-            self.cert_material_edit.replace_text(txt);
-            self.cert_initial_material_text = txt.to_owned();
-        }
-        if let Some(ref meta) = preview.cert_meta {
-            self.cert_subject_edit.replace_text(meta.subject.as_str());
-            self.cert_issuer_edit.replace_text(meta.issuer.as_str());
-            self.cert_serial_edit.replace_text(meta.serial.as_str());
-            if let Ok(nb) = format_rfc3339_micros(meta.not_before) {
-                self.cert_not_before_edit.replace_text(nb);
-            }
-            if let Ok(na) = format_rfc3339_micros(meta.not_after) {
-                self.cert_not_after_edit.replace_text(na);
-            }
-            self.cert_fingerprint_preview = Some(meta.fingerprint.clone());
-            self.cert_sans_preview = meta.sans.clone();
-            if self.title_edit.text.trim().is_empty() && !meta.subject.is_empty() {
-                let cn = extract_cn_hint(&meta.subject);
-                self.title_edit.replace_text(cn);
-            }
-        }
+fn clone_secret_detail(detail: &SecretDetailDto) -> SecretDetailDto {
+    SecretDetailDto {
+        secret: detail.secret.clone(),
+        fields: detail
+            .fields
+            .iter()
+            .map(|f| SecretFieldDto {
+                field_id: f.field_id,
+                name: f.name.clone(),
+                label: f.label.clone(),
+                type_hint: f.type_hint,
+                encrypted: f.encrypted,
+                sort_order: f.sort_order,
+                value: f.value.as_ref().map(|v| v.duplicate()),
+                sealed_value: f.sealed_value.clone(),
+                seal_id: f.seal_id,
+                key_id: f.key_id,
+                outer_key_id: f.outer_key_id,
+            })
+            .collect(),
+        attachments: detail.attachments.clone(),
     }
 }
 
@@ -1005,17 +1140,17 @@ pub fn parse_key_kind_label(raw: &str) -> Option<CoreKeyKind> {
     }
 }
 
-/// Key Generation modal form state.
+/// Key Generation modal form state (top-level `vault_key`).
 pub struct KeyGenModalState {
     /// Target KeyUsage.
     pub usage: KeyUsage,
     /// Target KeyKind.
     pub key_kind: CoreKeyKind,
-    /// New Key entry title.
+    /// New Key name.
     pub title_edit: TextEdit,
     /// Optional comment (e.g., `alice@workstation`).
     pub comment_edit: TextEdit,
-    /// Optional passphrase to auto-create `<title>-secret` and link via `Passphrase` (`.secure()`).
+    /// Optional passphrase for encrypted exports (`.secure()`), never stored on the key row.
     pub passphrase_edit: TextEdit,
     /// Inline error message inside modal.
     pub error: Option<String>,
@@ -1035,6 +1170,7 @@ impl Default for KeyGenModalState {
 }
 
 impl KeyGenModalState {
+    /// Wipe modal secret buffers.
     pub fn wipe_secrets(&mut self) {
         self.passphrase_edit.replace_text("");
         self.error = None;
@@ -1045,13 +1181,11 @@ impl KeyGenModalState {
 pub struct ImportModalState {
     /// Local filesystem path to import (`<= 2 MiB`).
     pub file_path_edit: TextEdit,
-    /// Entry title (used for canonical path derivation + auto `<title>-secret`).
+    /// Entry name for the imported key/cert.
     pub title_edit: TextEdit,
     /// Optional key usage hint for PEM key imports.
     pub key_usage_hint: KeyUsage,
-    /// Optional existing `Secret` ID to use as passphrase & link (`SecretLinkKind::Passphrase`).
-    pub linked_passphrase_secret_id: Option<Id>,
-    /// Optional explicit/override passphrase (`.secure()`).
+    /// Optional explicit passphrase (`.secure()`).
     pub passphrase_edit: TextEdit,
     /// Loaded bounded preview from `file_path_edit`.
     pub preview: Option<ImportFilePreview>,
@@ -1065,7 +1199,6 @@ impl Default for ImportModalState {
             file_path_edit: TextEdit::new(""),
             title_edit: TextEdit::new(""),
             key_usage_hint: KeyUsage::Tls,
-            linked_passphrase_secret_id: None,
             passphrase_edit: TextEdit::new("").secure(),
             preview: None,
             error: None,
@@ -1074,17 +1207,29 @@ impl Default for ImportModalState {
 }
 
 impl ImportModalState {
+    /// Wipe modal secret buffers (passphrase + preview raw bytes).
     pub fn wipe_secrets(&mut self) {
         self.passphrase_edit.replace_text("");
         self.preview = None;
         self.error = None;
+    }
+
+    /// Populate entry-name hint from a parsed preview subject CN.
+    pub fn apply_preview(&mut self, preview: &ImportFilePreview) {
+        if let Some(meta) = &preview.cert_meta
+            && self.title_edit.text.trim().is_empty()
+            && !meta.subject.is_empty()
+        {
+            let cn = extract_cn_hint(&meta.subject);
+            self.title_edit.replace_text(&cn);
+        }
     }
 }
 
 /// Key / Certificate / PFX Export modal form state.
 pub struct ExportModalState {
     /// Target export format.
-    pub format: KeyOrCertExportFormat,
+    pub format: vaelguard_client::KeyOrCertExportFormat,
     /// Destination path for atomic `0600` file write.
     pub dest_path_edit: TextEdit,
     /// Optional explicit passphrase override (`.secure()`).
@@ -1096,7 +1241,7 @@ pub struct ExportModalState {
 impl Default for ExportModalState {
     fn default() -> Self {
         Self {
-            format: KeyOrCertExportFormat::Pkcs8EncryptedPem,
+            format: vaelguard_client::KeyOrCertExportFormat::Pkcs8EncryptedPem,
             dest_path_edit: TextEdit::new(""),
             passphrase_override_edit: TextEdit::new("").secure(),
             error: None,
@@ -1105,6 +1250,7 @@ impl Default for ExportModalState {
 }
 
 impl ExportModalState {
+    /// Wipe modal secret buffers.
     pub fn wipe_secrets(&mut self) {
         self.passphrase_override_edit.replace_text("");
         self.error = None;
@@ -1115,10 +1261,10 @@ impl ExportModalState {
 pub struct GroupModalState {
     /// Parent group ID (`None` = root).
     pub parent_id: Option<Id>,
-    /// Group name.
+    /// Group display name.
     pub name_edit: TextEdit,
-    /// Optional group notes.
-    pub notes_edit: TextEdit,
+    /// Optional explicit slug segment (defaults to name).
+    pub slug_edit: TextEdit,
     /// Selected icon slug or custom icon ID.
     pub icon_id: String,
     /// Inline error message inside modal.
@@ -1130,15 +1276,17 @@ impl Default for GroupModalState {
         Self {
             parent_id: None,
             name_edit: TextEdit::new(""),
-            notes_edit: TextEdit::new(""),
+            slug_edit: TextEdit::new(""),
             icon_id: "folder".to_owned(),
             error: None,
         }
     }
 }
 
-/// Login inline Passkey Create/Link modal form state.
-pub struct PasskeyLinkModalState {
+/// Passkey creation modal form state (sealed `passkey` field generation).
+pub struct PasskeyModalState {
+    /// Target secret key for the new login secret.
+    pub target_key_edit: TextEdit,
     /// Relying Party ID (`rp_id`).
     pub rp_id_edit: TextEdit,
     /// Relying Party display name.
@@ -1147,22 +1295,75 @@ pub struct PasskeyLinkModalState {
     pub user_name_edit: TextEdit,
     /// `true` => Ed25519 (disabled in FIPS mode), `false` => ES256.
     pub alg_is_ed25519: bool,
-    /// Selected existing Passkey ID for `[Link Existing Passkey]`.
-    pub selected_existing_passkey_id: Option<Id>,
     /// Inline error message inside modal.
     pub error: Option<String>,
 }
 
-impl Default for PasskeyLinkModalState {
+impl Default for PasskeyModalState {
     fn default() -> Self {
         Self {
+            target_key_edit: TextEdit::new(""),
             rp_id_edit: TextEdit::new(""),
             rp_name_edit: TextEdit::new(""),
             user_name_edit: TextEdit::new(""),
             alg_is_ed25519: false,
-            selected_existing_passkey_id: None,
             error: None,
         }
+    }
+}
+
+impl PasskeyModalState {
+    /// Wipe modal buffers.
+    pub fn wipe_secrets(&mut self) {
+        self.user_name_edit.replace_text("");
+        self.error = None;
+    }
+}
+
+/// Expiring member-share modal/draft state (Remote `ServerSealed` only).
+/// The share token lives only in `.secure()` edits / zeroizing backend state.
+pub struct MemberShareModalState {
+    /// Recipient member principal UUID text.
+    pub recipient_principal_id_edit: TextEdit,
+    /// Target domain (`secret`, `cert`, or `key`).
+    pub domain: ShareDomain,
+    /// Target item UUID text.
+    pub item_id_edit: TextEdit,
+    /// Target vault UUID text (empty = selected vault).
+    pub vault_id_edit: TextEdit,
+    /// Comma-separated projection targets (default `value`).
+    pub projection_edit: TextEdit,
+    /// TTL in seconds text (empty = server default).
+    pub ttl_secs_edit: TextEdit,
+    /// Max views text (empty = unlimited).
+    pub max_views_edit: TextEdit,
+    /// Redeem token (`.secure()`, zeroized on dismiss).
+    pub token_edit: TextEdit,
+    /// Inline error message inside modal.
+    pub error: Option<String>,
+}
+
+impl Default for MemberShareModalState {
+    fn default() -> Self {
+        Self {
+            recipient_principal_id_edit: TextEdit::new(""),
+            domain: ShareDomain::Secret,
+            item_id_edit: TextEdit::new(""),
+            vault_id_edit: TextEdit::new(""),
+            projection_edit: TextEdit::new("value"),
+            ttl_secs_edit: TextEdit::new(""),
+            max_views_edit: TextEdit::new(""),
+            token_edit: TextEdit::new("").secure(),
+            error: None,
+        }
+    }
+}
+
+impl MemberShareModalState {
+    /// Wipe the redeem token and error (called on modal cancel/dismiss).
+    pub fn wipe_secrets(&mut self) {
+        self.token_edit.replace_text("");
+        self.error = None;
     }
 }
 
@@ -1170,18 +1371,21 @@ impl Default for PasskeyLinkModalState {
 pub struct DetailMoveState {
     /// Whether the inline Move/Rename bar is expanded.
     pub open: bool,
-    /// Target folder ID (`None` = Root).
-    pub folder_id: Option<Id>,
-    /// Target title.
-    pub title_edit: TextEdit,
+    /// Target group ID (`None` = Root).
+    pub group_id: Option<Id>,
+    /// Target leaf key (Tree) or full key (Flat K/V).
+    pub key_edit: TextEdit,
+    /// Addressing presentation for the move.
+    pub view_mode: SecretViewMode,
 }
 
 impl Default for DetailMoveState {
     fn default() -> Self {
         Self {
             open: false,
-            folder_id: None,
-            title_edit: TextEdit::new(""),
+            group_id: None,
+            key_edit: TextEdit::new(""),
+            view_mode: SecretViewMode::Tree,
         }
     }
 }
@@ -1192,6 +1396,36 @@ pub struct DesktopApp {
     pub(crate) tokio_rt: Arc<tokio::runtime::Runtime>,
     /// Unified backend controller (Local `.vgdb` + Shared Daemon + Remote HTTP + Sync).
     pub backend: DesktopBackend,
+    /// Selected top-level vault collection.
+    pub domain_view: DomainView,
+    /// Secret addressing presentation.
+    pub secret_view_mode: SecretViewMode,
+    /// Whether certificate and key collections are visible.
+    pub cert_key_ui_enabled: bool,
+    /// Capabilities advertised by the connected server, if loaded.
+    pub capabilities: Option<CapabilitiesDto>,
+    /// Available secret templates.
+    pub templates: Vec<TemplateDto>,
+    /// Certificate summaries in the active vault.
+    pub certs: Vec<CertSummaryDto>,
+    /// Key summaries in the active vault.
+    pub keys: Vec<KeySummaryDto>,
+    /// Most recently fetched dedicated SSH agent status.
+    pub ssh_agent_status: Option<SshAgentStatus>,
+    /// Selected certificate in the Certs domain (`None` = no selection).
+    pub selected_cert_id: Option<Id>,
+    /// Selected key in the Keys domain (`None` = no selection).
+    pub selected_key_id: Option<Id>,
+    /// Name draft for Certs/Keys create and rename.
+    pub cert_key_name_edit: TextEdit,
+    /// Description draft for Certs/Keys create and rename.
+    pub cert_key_desc_edit: TextEdit,
+    /// Public certificate PEM draft for manual Certs-domain create (not secret).
+    pub cert_leaf_pem_edit: TextEdit,
+    /// SSH-agent lease TTL in seconds as text (`0..=86400`; `0` revokes locally).
+    pub ssh_agent_lease_ttl_edit: TextEdit,
+    /// Optional API key for attaching a remote vault to the SSH agent (`.secure()`).
+    pub ssh_agent_api_key_edit: TextEdit,
     /// OKLCH / JSON theme manager.
     pub theme: ThemeState,
     /// Active right-hand pane.
@@ -1212,7 +1446,7 @@ pub struct DesktopApp {
     pub(crate) bg_task_rx: Option<tokio::sync::oneshot::Receiver<BgTaskOutcome>>,
     /// Deferred navigation confirmation when leaving a dirty editor draft.
     pub pending_editor_nav: Option<PendingEditorNav>,
-    /// Custom fields of kind `Hidden` explicitly toggled visible during the current Reveal.
+    /// Encrypted fields explicitly toggled visible during the current Reveal.
     pub revealed_hidden_fields: HashSet<String>,
 
     /// Decoded custom PNG icons keyed by `VaultIcon.id` (`<= 128` entries, zero `view()` decoding).
@@ -1228,7 +1462,8 @@ pub struct DesktopApp {
     pub import_modal: ImportModalState,
     pub export_modal: ExportModalState,
     pub group_modal: GroupModalState,
-    pub passkey_modal: PasskeyLinkModalState,
+    pub passkey_modal: PasskeyModalState,
+    pub member_share_modal: MemberShareModalState,
     pub detail_move: DetailMoveState,
 
     // Search input
@@ -1255,7 +1490,7 @@ pub struct DesktopApp {
     pub local_require_fips_unlock: bool,
     pub upgrade_to_fips: bool,
 
-    // New vault inputs
+    // New vault inputs (Remote only)
     pub vault_slug_edit: TextEdit,
     pub vault_name_edit: TextEdit,
     pub vault_desc_edit: TextEdit,
@@ -1264,17 +1499,15 @@ pub struct DesktopApp {
     // Groups & Icons management inputs
     pub group_name_edit: TextEdit,
     pub group_rename_edit: TextEdit,
-    pub group_notes_edit: TextEdit,
     pub group_selected_icon: String,
     pub custom_icon_path_edit: TextEdit,
-    pub custom_icon_slug_edit: TextEdit,
 
-    // Detail inspector quick-edit inputs (KV tag, custom field, attachment)
+    // Detail inspector quick-edit inputs (tag, unified field, attachment)
     pub detail_tag_key_edit: TextEdit,
     pub detail_tag_value_edit: TextEdit,
     pub custom_field_name_edit: TextEdit,
     pub custom_field_value_edit: TextEdit,
-    pub custom_field_hidden: bool,
+    pub custom_field_encrypted: bool,
     pub attachment_src_path_edit: TextEdit,
     pub attachment_content_type_edit: TextEdit,
     pub attachment_export_path_edit: TextEdit,
@@ -1293,7 +1526,7 @@ pub struct DesktopApp {
     pub gen_phrase_include_number: bool,
     pub breach_hashlist_path_edit: TextEdit,
 
-    // age Export / Import & .vgdb Merge
+    // age VGA2 Export / Import & .vgdb Merge + KDBX
     pub kdbx_path_edit: TextEdit,
     pub kdbx_keyfile_edit: TextEdit,
     pub kdbx_passphrase_edit: TextEdit,
@@ -1303,13 +1536,11 @@ pub struct DesktopApp {
     pub age_export_passphrase_edit: TextEdit,
     pub age_export_armored: bool,
     pub age_import_path_edit: TextEdit,
-    pub age_import_vault_slug_edit: TextEdit,
     pub age_import_mode_idx: usize,
     pub age_import_secret_edit: TextEdit,
     pub age_import_ssh_path_edit: TextEdit,
     pub merge_vgdb_path_edit: TextEdit,
     pub merge_vgdb_passphrase_edit: TextEdit,
-    pub merge_vault_slug_edit: TextEdit,
     pub merge_strategy: MergeStrategy,
 
     // Agent Policies & vgc_* Tokens
@@ -1325,7 +1556,7 @@ pub struct DesktopApp {
     pub policy_can_reveal: bool,
     pub policy_can_write: bool,
     pub policy_scope_selected_group: bool,
-    pub policy_include_subfolders: bool,
+    pub policy_include_subgroups: bool,
     pub policy_scope_selected_secret: bool,
     pub selected_policy_ids: Vec<Id>,
     pub agent_token_label_edit: TextEdit,
@@ -1357,12 +1588,14 @@ impl fmt::Debug for DesktopApp {
             .field("theme", &self.theme.active_label())
             .field("pane", &self.pane)
             .field("active_modal", &self.active_modal)
+            .field("domain_view", &self.domain_view)
             .field("local_passphrase_edit", &"[redacted]")
             .field("local_recovery_hex_edit", &"[redacted]")
             .field("editor", &"[redacted]")
             .field("keygen_modal", &"[redacted]")
             .field("import_modal", &"[redacted]")
             .field("export_modal", &"[redacted]")
+            .field("member_share_modal", &"[redacted]")
             .field("custom_field_value_edit", &"[redacted]")
             .field("age_export_passphrase_edit", &"[redacted]")
             .field("age_import_secret_edit", &"[redacted]")
@@ -1414,10 +1647,24 @@ impl DesktopApp {
             || "vaelguard-local.vgdb".to_owned(),
             |p| p.display().to_string(),
         );
-        let fips = backend.is_fips_mode();
         let mut app = Self {
             tokio_rt,
             backend,
+            domain_view: DomainView::default(),
+            secret_view_mode: SecretViewMode::default(),
+            cert_key_ui_enabled: false,
+            capabilities: None,
+            templates: Vec::new(),
+            certs: Vec::new(),
+            keys: Vec::new(),
+            ssh_agent_status: None,
+            selected_cert_id: None,
+            selected_key_id: None,
+            cert_key_name_edit: TextEdit::new(""),
+            cert_key_desc_edit: TextEdit::new(""),
+            cert_leaf_pem_edit: TextEdit::new(""),
+            ssh_agent_lease_ttl_edit: TextEdit::new("3600"),
+            ssh_agent_api_key_edit: TextEdit::new("").secure(),
             theme: ThemeState::default(),
             pane,
             status_banner: None,
@@ -1432,12 +1679,13 @@ impl DesktopApp {
             custom_icon_pixels: HashMap::new(),
             custom_icon_pixels_by_sha: HashMap::new(),
             custom_icon_shas: HashMap::new(),
-            editor: EntryEditorState::new_create(VaultSecretKind::Secret, None, fips),
+            editor: EntryEditorState::new_create("login", None, SecretViewMode::default(), None),
             keygen_modal: KeyGenModalState::default(),
             import_modal: ImportModalState::default(),
             export_modal: ExportModalState::default(),
             group_modal: GroupModalState::default(),
-            passkey_modal: PasskeyLinkModalState::default(),
+            passkey_modal: PasskeyModalState::default(),
+            member_share_modal: MemberShareModalState::default(),
             detail_move: DetailMoveState::default(),
             search_edit: TextEdit::new(""),
             db_alias_edit: TextEdit::new("default"),
@@ -1463,15 +1711,13 @@ impl DesktopApp {
             vault_kind_index: 0,
             group_name_edit: TextEdit::new(""),
             group_rename_edit: TextEdit::new(""),
-            group_notes_edit: TextEdit::new(""),
             group_selected_icon: "folder".to_owned(),
             custom_icon_path_edit: TextEdit::new(""),
-            custom_icon_slug_edit: TextEdit::new(""),
             detail_tag_key_edit: TextEdit::new(""),
             detail_tag_value_edit: TextEdit::new(""),
             custom_field_name_edit: TextEdit::new(""),
             custom_field_value_edit: TextEdit::new("").secure(),
-            custom_field_hidden: true,
+            custom_field_encrypted: true,
             attachment_src_path_edit: TextEdit::new(""),
             attachment_content_type_edit: TextEdit::new("application/octet-stream"),
             attachment_export_path_edit: TextEdit::new(""),
@@ -1487,22 +1733,20 @@ impl DesktopApp {
             gen_phrase_capitalize: false,
             gen_phrase_include_number: false,
             breach_hashlist_path_edit: TextEdit::new(""),
-            age_export_path_edit: TextEdit::new("vault-export.vga1.age"),
             kdbx_path_edit: TextEdit::new(""),
             kdbx_keyfile_edit: TextEdit::new(""),
             kdbx_passphrase_edit: TextEdit::new("").secure(),
+            age_export_path_edit: TextEdit::new("vault-export.vga2.age"),
             age_export_mode_idx: 2,
             age_export_recipient_edit: TextEdit::new(""),
             age_export_passphrase_edit: TextEdit::new("").secure(),
             age_export_armored: true,
-            age_import_path_edit: TextEdit::new("vault-export.vga1.age"),
-            age_import_vault_slug_edit: TextEdit::new("default"),
+            age_import_path_edit: TextEdit::new("vault-export.vga2.age"),
             age_import_mode_idx: 2,
             age_import_secret_edit: TextEdit::new("").secure(),
             age_import_ssh_path_edit: TextEdit::new(""),
             merge_vgdb_path_edit: TextEdit::new(""),
             merge_vgdb_passphrase_edit: TextEdit::new("").secure(),
-            merge_vault_slug_edit: TextEdit::new("default"),
             merge_strategy: MergeStrategy::KeepBoth,
             policy_name_edit: TextEdit::new(""),
             policy_effect_is_deny: false,
@@ -1516,7 +1760,7 @@ impl DesktopApp {
             policy_can_reveal: false,
             policy_can_write: false,
             policy_scope_selected_group: false,
-            policy_include_subfolders: true,
+            policy_include_subgroups: true,
             policy_scope_selected_secret: false,
             selected_policy_ids: Vec::new(),
             agent_token_label_edit: TextEdit::new(""),
@@ -1536,8 +1780,88 @@ impl DesktopApp {
             )),
             custom_theme_dark: true,
         };
+        app.sync_domain_state();
         app.sync_custom_icon_pixels();
         app
+    }
+
+    /// Mirror backend domain state (capabilities/templates/certs/keys/ssh-agent)
+    /// into app-level fields after any refresh.
+    pub(crate) fn sync_domain_state(&mut self) {
+        self.capabilities = self.backend.capabilities().cloned();
+        self.cert_key_ui_enabled = self.backend.cert_key_ui_enabled();
+        self.templates = self.backend.templates().to_vec();
+        self.certs = self.backend.certs().to_vec();
+        self.keys = self.backend.keys().to_vec();
+        self.ssh_agent_status = self.backend.ssh_agent_status().cloned();
+        if !self.cert_key_ui_enabled && self.domain_view.requires_cert_key_ui() {
+            self.domain_view = DomainView::Secrets;
+        }
+        if self
+            .selected_cert_id
+            .is_some_and(|id| !self.certs.iter().any(|c| c.id == id))
+        {
+            self.selected_cert_id = None;
+        }
+        if self
+            .selected_key_id
+            .is_some_and(|id| !self.keys.iter().any(|k| k.id == id))
+        {
+            self.selected_key_id = None;
+        }
+    }
+
+    /// Switch the visible top-level domain. No-ops for Certs/Keys while the
+    /// opt-in visibility is disabled. Wipes any revealed secret on switch.
+    pub fn set_domain_view(&mut self, view: DomainView) {
+        if view.requires_cert_key_ui() && !self.cert_key_ui_enabled {
+            return;
+        }
+        if self.domain_view != view {
+            self.backend.hide_revealed();
+            self.revealed_hidden_fields.clear();
+            self.domain_view = view;
+        }
+    }
+
+    /// Toggle Certs & Keys visibility (opt-in; not an authorization control).
+    /// Disabling while viewing Certs/Keys returns to Secrets.
+    pub fn set_cert_key_ui_enabled(&mut self, enabled: bool) {
+        self.cert_key_ui_enabled = enabled;
+        self.backend.set_cert_key_ui_enabled(enabled);
+        if !enabled && self.domain_view.requires_cert_key_ui() {
+            self.backend.hide_revealed();
+            self.domain_view = DomainView::Secrets;
+        }
+    }
+
+    /// Switch secret addressing presentation (Tree / Flat K/V), syncing the
+    /// editor's key/leaf drafts and wiping any revealed secret.
+    pub fn set_secret_view_mode(&mut self, mode: SecretViewMode) {
+        if self.secret_view_mode == mode {
+            return;
+        }
+        self.backend.hide_revealed();
+        self.revealed_hidden_fields.clear();
+        match mode {
+            SecretViewMode::FlatKv => {
+                let preview = self
+                    .backend
+                    .preview_key_path(self.editor.group_id, self.editor.leaf_key_edit.text.trim());
+                if !preview.is_empty() {
+                    self.editor.key_edit.replace_text(&preview);
+                }
+            }
+            SecretViewMode::Tree => {
+                let key = self.editor.key_edit.text.trim().to_owned();
+                if !key.is_empty() {
+                    let leaf = key.rsplit('/').next().unwrap_or(&key).to_owned();
+                    self.editor.leaf_key_edit.replace_text(&leaf);
+                }
+            }
+        }
+        self.editor.view_mode = mode;
+        self.secret_view_mode = mode;
     }
 
     /// Synchronize cached decoded [`Pixels`] handles from `backend.icons()`, keyed by `sha256`
@@ -1570,7 +1894,7 @@ impl DesktopApp {
             let px = if let Some(cached) = self.custom_icon_pixels_by_sha.get(&sha) {
                 cached.clone()
             } else {
-                let Some(ref png_bytes) = ic.bytes else {
+                let Some(ref png_bytes) = ic.png_bytes else {
                     continue;
                 };
                 let Some((w, h, rgba)) = decode_rgba_png(png_bytes) else {
@@ -1609,7 +1933,7 @@ impl DesktopApp {
         self.custom_icon_pixels_by_sha.len()
     }
 
-    /// Zeroize non-editor transient secret inputs (unlock, age, merge, remote, custom field quick-add, modals).
+    /// Zeroize non-editor transient secret inputs (unlock, age, merge, remote, modals, shares).
     pub fn clear_non_editor_secret_inputs(&mut self) {
         self.kdbx_passphrase_edit.replace_text("");
         self.local_passphrase_edit.replace_text("");
@@ -1622,9 +1946,12 @@ impl DesktopApp {
         self.merge_vgdb_passphrase_edit.replace_text("");
         self.remote_auth_secret_edit.replace_text("");
         self.remote_unlock_secret_edit.replace_text("");
+        self.ssh_agent_api_key_edit.replace_text("");
         self.keygen_modal.wipe_secrets();
         self.import_modal.wipe_secrets();
         self.export_modal.wipe_secrets();
+        self.passkey_modal.wipe_secrets();
+        self.member_share_modal.wipe_secrets();
     }
 
     /// Zeroize ALL sensitive [`TextEdit`] input buffers in place (including editor & modal drafts).
@@ -1656,16 +1983,6 @@ impl DesktopApp {
             self.local_litestream_managed = false;
             self.editor.passkey_alg_is_ed25519 = false;
             self.passkey_modal.alg_is_ed25519 = false;
-            if self.editor.key_usage == KeyUsage::Age {
-                self.editor.key_usage = KeyUsage::Symmetric;
-                self.editor.key_kind = CoreKeyKind::Symmetric256;
-            }
-            if !self.editor.key_kind.is_fips_allowed() {
-                self.editor.key_kind = default_key_kind_for_usage(self.editor.key_usage, true);
-            }
-            if self.editor.login_otp_alg == TotpAlg::Sha1 {
-                self.editor.login_otp_alg = TotpAlg::Sha256;
-            }
             if self.keygen_modal.usage == KeyUsage::Age {
                 self.keygen_modal.usage = KeyUsage::Ssh;
             }
@@ -1683,6 +2000,13 @@ impl DesktopApp {
         self.selected_policy_ids.clear();
         self.selected_sync_remote_vault_id = None;
         self.detail_move = DetailMoveState::default();
+        self.capabilities = None;
+        self.templates.clear();
+        self.certs.clear();
+        self.keys.clear();
+        self.selected_cert_id = None;
+        self.selected_key_id = None;
+        self.ssh_agent_status = None;
         self.wipe_transient_and_clipboard(tx);
         if self.backend.is_daemon_connected() {
             let rt = Arc::clone(&self.tokio_rt);
@@ -1704,6 +2028,7 @@ impl DesktopApp {
             self.backend.lock();
         }
         self.wipe_session_and_caches(Some(tx));
+        self.domain_view = DomainView::Secrets;
         self.pane = if self.backend.mode() == BackendMode::Local {
             RightPaneView::LocalUnlock
         } else {
@@ -1750,6 +2075,7 @@ impl DesktopApp {
                     }
                     self.set_info("Remote server is locked; decrypted buffers wiped.");
                 } else {
+                    self.sync_domain_state();
                     self.set_info("Remote server status refreshed.");
                 }
             }
@@ -1794,8 +2120,12 @@ impl DesktopApp {
             ActiveModal::GroupCreate { .. } | ActiveModal::GroupRenameMove { .. } => {
                 self.group_modal.error = None;
             }
-            ActiveModal::CreateAndLinkPasskey { .. } | ActiveModal::LinkExistingPasskey { .. } => {
-                self.passkey_modal.error = None;
+            ActiveModal::CreatePasskey => {
+                self.passkey_modal.wipe_secrets();
+            }
+            ActiveModal::MemberShareCreate | ActiveModal::MemberShareRedeem => {
+                self.member_share_modal.wipe_secrets();
+                self.backend.clear_member_share_token();
             }
             ActiveModal::VersionInspect { .. } => {
                 self.backend.clear_inspected_version();
@@ -1810,17 +2140,31 @@ impl DesktopApp {
         let Some(nav) = self.pending_editor_nav.take() else {
             return;
         };
-        let fips = self.backend.has_active_fips_session();
-        self.editor.reset_clean(fips);
+        let secret_type = self.editor.secret_type.clone();
+        let group_id = self.editor.group_id;
+        let view_mode = self.editor.view_mode;
+        let template = self
+            .backend
+            .template_for(&secret_type, self.editor.template_revision)
+            .cloned();
+        self.editor
+            .reset_clean(&secret_type, group_id, view_mode, template.as_ref());
         match nav {
             PendingEditorNav::SwitchPane(pane) => self.switch_pane(pane),
-            PendingEditorNav::CreateEntry(kind) => self.open_create_editor(kind),
+            PendingEditorNav::CreateEntry(kind) => self.open_create_editor(&kind),
             PendingEditorNav::SelectVault(vid) => self.select_vault(vid),
-            PendingEditorNav::SelectSecret {
-                vault_id,
-                secret_id,
-            } => self.select_secret(vault_id, secret_id),
-            PendingEditorNav::SwitchDbProfile(alias) => self.switch_db_profile(&alias),
+            PendingEditorNav::SelectSecret { secret_id } => self.select_secret(secret_id),
+            PendingEditorNav::SwitchDbProfile(alias) => {
+                let rt = Arc::clone(&self.tokio_rt);
+                match rt.block_on(self.backend.switch_vgdb_profile(&alias)) {
+                    Ok(path) => {
+                        self.local_db_path_edit
+                            .replace_text(path.display().to_string());
+                        self.sync_domain_state();
+                    }
+                    Err(e) => self.set_error(e),
+                }
+            }
         }
     }
 
@@ -1840,50 +2184,42 @@ impl DesktopApp {
         self.pane = pane;
     }
 
-    /// Open the Entry Editor in `Create` mode for `kind` inside the active folder filter.
-    pub fn open_create_editor(&mut self, kind: VaultSecretKind) {
+    /// Open the Entry Editor in `Create` mode for template `secret_type` inside the active group filter.
+    pub fn open_create_editor(&mut self, secret_type: &str) {
         if self.is_editor_dirty() {
-            self.pending_editor_nav = Some(PendingEditorNav::CreateEntry(kind));
+            self.pending_editor_nav = Some(PendingEditorNav::CreateEntry(secret_type.to_owned()));
             return;
         }
-        let fips = self.backend.has_active_fips_session();
-        let folder_id = self.backend.selected_folder_id();
+        let group_id = self.backend.selected_group_id();
+        let view_mode = self.secret_view_mode;
+        let template = self.backend.template_for(secret_type, 1).cloned();
         self.wipe_transient_and_clipboard(None);
-        self.editor = EntryEditorState::new_create(kind, folder_id, fips);
+        self.editor =
+            EntryEditorState::new_create(secret_type, group_id, view_mode, template.as_ref());
         self.pane = RightPaneView::NewEntry;
     }
 
     /// Open the Entry Editor in `NewVersion` mode for the currently selected entry, automatically
-    /// revealing the current payload into the draft if not already revealed!
+    /// revealing the current payload into the draft if not already revealed.
     pub fn open_edit_editor(&mut self) {
-        let Some(detail) = self.backend.selected_detail().cloned() else {
+        let Some(detail) = self.backend.selected_detail().map(clone_secret_detail) else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
-        let is_revoked_key = detail
-            .key_meta
-            .as_ref()
-            .is_some_and(|km| km.revoked_at.is_some());
-
-        if self.backend.revealed().is_none() && !is_revoked_key {
+        let secret_id = detail.secret.id;
+        if self.backend.revealed().is_none() {
             let rt = Arc::clone(&self.tokio_rt);
-            let _ = rt.block_on(self.backend.reveal_secret(vault_id, secret_id, None));
+            let _ = rt.block_on(self.backend.reveal_secret(secret_id));
         }
 
-        let kv_tags: Vec<(String, Option<String>)> = self
-            .backend
-            .selected_secret_tags()
-            .iter()
-            .map(|t| (t.tag_key.clone(), t.tag_value.clone()))
-            .collect();
-        let passphrase_link = self.backend.linked_passphrase_secret_id(&detail);
-        let fips = self.backend.has_active_fips_session();
+        let secret_type = detail.secret.secret_type.clone();
+        let revision = detail.secret.template_revision;
+        let template = self.backend.template_for(&secret_type, revision).cloned();
+        let view_mode = self.secret_view_mode;
         let draft = EntryEditorState::from_existing(
             &detail,
             self.backend.revealed(),
-            &kv_tags,
-            passphrase_link,
-            fips,
+            template.as_ref(),
+            view_mode,
         );
         self.wipe_transient_and_clipboard(None);
         self.editor = draft;
@@ -1893,6 +2229,7 @@ impl DesktopApp {
     pub(crate) fn switch_mode(&mut self, mode: BackendMode) {
         self.wipe_session_and_caches(None);
         self.backend.set_mode(mode);
+        self.domain_view = DomainView::Secrets;
         self.pane = match mode {
             BackendMode::Local => {
                 if self.backend.is_local_unlocked() {
@@ -1901,6 +2238,7 @@ impl DesktopApp {
                         self.set_error(e);
                     }
                     self.enforce_fips_ui_defaults();
+                    self.sync_domain_state();
                     self.sync_custom_icon_pixels();
                     RightPaneView::Detail
                 } else {
@@ -1914,6 +2252,7 @@ impl DesktopApp {
                     if let Err(e) = rt.block_on(self.backend.refresh_active()) {
                         self.set_error(e);
                     }
+                    self.sync_domain_state();
                     if self.backend.remote_status().is_some_and(|st| st.locked) {
                         self.wipe_session_and_caches(None);
                         RightPaneView::RemoteAdmin
@@ -1953,12 +2292,12 @@ impl DesktopApp {
         self.backend.set_filter_chip(chip);
     }
 
-    pub(crate) fn select_folder_scope(&mut self, scope: FolderScope) {
+    pub(crate) fn select_group_scope(&mut self, scope: GroupScope) {
         self.backend.hide_revealed();
-        self.backend.set_folder_scope(scope);
+        self.backend.set_group_scope(scope);
     }
 
-    pub(crate) fn select_tag_filter(&mut self, tag: Option<(String, Option<String>)>) {
+    pub(crate) fn select_tag_filter(&mut self, tag: Option<SecretTagDto>) {
         self.backend.hide_revealed();
         self.backend.set_tag_filter(tag);
     }
@@ -1974,9 +2313,11 @@ impl DesktopApp {
         self.custom_icon_shas.clear();
         self.selected_policy_ids.clear();
         self.detail_move = DetailMoveState::default();
+        self.domain_view = DomainView::Secrets;
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.select_vault(vault_id)) {
             Ok(()) => {
+                self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
             }
@@ -1984,26 +2325,16 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn select_secret(&mut self, vault_id: Id, secret_id: Id) {
+    pub(crate) fn select_secret(&mut self, secret_id: Id) {
         if self.is_editor_dirty() {
-            self.pending_editor_nav = Some(PendingEditorNav::SelectSecret {
-                vault_id,
-                secret_id,
-            });
+            self.pending_editor_nav = Some(PendingEditorNav::SelectSecret { secret_id });
             return;
         }
         self.wipe_transient_and_clipboard(None);
         self.detail_move = DetailMoveState::default();
         let rt = Arc::clone(&self.tokio_rt);
-        if self.backend.selected_vault_id() != Some(vault_id) {
-            if let Err(e) = rt.block_on(self.backend.select_vault(vault_id)) {
-                self.set_error(e);
-                return;
-            }
-            self.sync_custom_icon_pixels();
-        }
-        match rt.block_on(self.backend.select_secret(vault_id, secret_id)) {
-            Ok(_) => self.pane = RightPaneView::Detail,
+        match rt.block_on(self.backend.select_secret(secret_id)) {
+            Ok(()) => self.pane = RightPaneView::Detail,
             Err(e) => self.set_error(e),
         }
     }
@@ -2043,9 +2374,9 @@ impl DesktopApp {
             return;
         };
         self.revealed_hidden_fields.clear();
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.reveal_secret(vault_id, secret_id, None)) {
+        match rt.block_on(self.backend.reveal_secret(secret_id)) {
             Ok(_) => self.set_info("Secret decrypted into zeroizing buffer."),
             Err(e) => self.set_error(e),
         }
@@ -2058,9 +2389,9 @@ impl DesktopApp {
             let Some(detail) = self.backend.selected_detail() else {
                 return;
             };
-            let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+            let secret_id = detail.secret.id;
             let rt = Arc::clone(&self.tokio_rt);
-            match rt.block_on(self.backend.reveal_secret(vault_id, secret_id, None)) {
+            match rt.block_on(self.backend.reveal_secret(secret_id)) {
                 Ok(r) => {
                     let s = r.primary_secret_text();
                     self.backend.hide_revealed();
@@ -2082,7 +2413,9 @@ impl DesktopApp {
     pub(crate) fn open_pwgen_modal(&mut self, target: PwGenTarget) {
         self.open_dropdown = OpenDropdown::None;
         if self.backend.generated_secret().is_none() {
-            self.generate_secret_preview();
+            let _ = self
+                .backend
+                .generate_password(&vaelguard_seal::PasswordGenConfig::default());
         }
         self.active_modal = ActiveModal::PasswordGenerator { target };
     }
@@ -2091,19 +2424,10 @@ impl DesktopApp {
         let fips = self.backend.has_active_fips_session();
         self.open_dropdown = OpenDropdown::None;
         self.keygen_modal = KeyGenModalState::default();
-        if from_editor {
-            self.keygen_modal.usage = self.editor.key_usage;
-            self.keygen_modal.key_kind = self.editor.key_kind;
-            if !self.editor.title_edit.text.trim().is_empty() {
-                self.keygen_modal
-                    .title_edit
-                    .replace_text(self.editor.title_edit.text.trim());
-            }
-            if !self.editor.key_comment_edit.text.trim().is_empty() {
-                self.keygen_modal
-                    .comment_edit
-                    .replace_text(self.editor.key_comment_edit.text.trim());
-            }
+        if from_editor && !self.editor.leaf_key_edit.text.trim().is_empty() {
+            self.keygen_modal
+                .title_edit
+                .replace_text(self.editor.leaf_key_edit.text.trim());
         }
         if fips {
             if self.keygen_modal.usage == KeyUsage::Age {
@@ -2126,22 +2450,28 @@ impl DesktopApp {
         if matches!(
             self.pane,
             RightPaneView::NewEntry | RightPaneView::NewVersion
-        ) {
-            if !self.editor.title_edit.text.trim().is_empty() {
-                self.import_modal
-                    .title_edit
-                    .replace_text(self.editor.title_edit.text.trim());
-            }
-            if kind == ImportModalKind::Key {
-                self.import_modal.key_usage_hint = self.editor.key_usage;
-                self.import_modal.linked_passphrase_secret_id =
-                    self.editor.key_passphrase_secret_id;
-            } else {
-                self.import_modal.linked_passphrase_secret_id =
-                    self.editor.cert_passphrase_secret_id;
-            }
+        ) && !self.editor.leaf_key_edit.text.trim().is_empty()
+        {
+            self.import_modal
+                .title_edit
+                .replace_text(self.editor.leaf_key_edit.text.trim());
         }
         self.active_modal = ActiveModal::CertKeyImport { kind };
+    }
+
+    pub(crate) fn open_export_modal(&mut self, secret_id: Id, is_cert: bool) {
+        self.open_dropdown = OpenDropdown::None;
+        self.export_modal = ExportModalState {
+            format: if is_cert {
+                vaelguard_client::KeyOrCertExportFormat::CertPem
+            } else {
+                vaelguard_client::KeyOrCertExportFormat::Pkcs8EncryptedPem
+            },
+            dest_path_edit: TextEdit::new(""),
+            passphrase_override_edit: TextEdit::new("").secure(),
+            error: None,
+        };
+        self.active_modal = ActiveModal::ExportKeyOrCert { secret_id, is_cert };
     }
 
     /// Poll any in-flight background Tokio operation and apply its result when ready.
@@ -2168,35 +2498,21 @@ impl DesktopApp {
 
     fn handle_bg_outcome(&mut self, outcome: BgTaskOutcome) {
         match outcome {
-            BgTaskOutcome::KeyGen {
-                vault_id,
-                folder_id,
-                title,
-                key_kind,
-                passphrase,
-                tags,
-                kv_tags,
-                expires_at,
-                custom_fields,
-                existing_passphrase_id,
-                from_editor,
-                result,
-            } => match result {
+            BgTaskOutcome::KeyGen { name, result } => match result {
                 Ok(key_body) => {
-                    self.finish_generated_key_store(
-                        vault_id,
-                        folder_id,
-                        &title,
-                        key_kind,
-                        key_body,
-                        passphrase.as_ref(),
-                        tags,
-                        kv_tags,
-                        expires_at,
-                        custom_fields,
-                        existing_passphrase_id,
-                        from_editor,
-                    );
+                    let rt = Arc::clone(&self.tokio_rt);
+                    match rt.block_on(self.backend.store_generated_key_body(&name, key_body)) {
+                        Ok(_) => {
+                            self.sync_domain_state();
+                            self.keygen_modal.wipe_secrets();
+                            self.active_modal = ActiveModal::None;
+                            self.set_info("Key generated and stored.");
+                        }
+                        Err(e) => {
+                            self.keygen_modal.error = Some(e.to_string());
+                            self.set_error(e);
+                        }
+                    }
                 }
                 Err(e) => {
                     self.keygen_modal.error = Some(e.to_string());
@@ -2220,13 +2536,14 @@ impl DesktopApp {
                     )) {
                         Ok(()) => {
                             self.enforce_fips_ui_defaults();
+                            self.sync_domain_state();
                             self.sync_custom_icon_pixels();
                             self.pane = RightPaneView::Detail;
                             self.set_info(if create_new {
                                 if self.backend.is_fips_mode() {
-                                    "FIPS VGDB1 vault initialized with 'default' vault and unlocked."
+                                    "FIPS VGDB1 vault initialized and unlocked."
                                 } else {
-                                    "Local .vgdb initialized with 'default' vault and unlocked."
+                                    "Local .vgdb initialized and unlocked."
                                 }
                             } else if self.backend.is_fips_mode() {
                                 "FIPS VGDB1 vault unlocked."
@@ -2240,32 +2557,30 @@ impl DesktopApp {
                 Err(e) => self.set_error(e),
             },
             BgTaskOutcome::ImportBytes {
-                vault_id,
-                folder_id,
-                title,
+                entry_name,
                 usage_hint,
-                pp_source,
-                tags,
-                kv_tags,
-                expires_at,
-                custom_fields,
-                from_editor,
+                passphrase,
                 result,
             } => match result {
                 Ok(raw) => {
-                    self.finish_import_bundle_store(
-                        vault_id,
-                        folder_id,
-                        &title,
+                    let rt = Arc::clone(&self.tokio_rt);
+                    match rt.block_on(self.backend.import_key_or_cert_bundle(
+                        &entry_name,
                         &raw,
                         usage_hint,
-                        pp_source,
-                        tags,
-                        kv_tags,
-                        expires_at,
-                        custom_fields,
-                        from_editor,
-                    );
+                        passphrase,
+                    )) {
+                        Ok(_) => {
+                            self.sync_domain_state();
+                            self.import_modal.wipe_secrets();
+                            self.active_modal = ActiveModal::None;
+                            self.set_info("Key/certificate imported.");
+                        }
+                        Err(e) => {
+                            self.import_modal.error = Some(e.to_string());
+                            self.set_error(e);
+                        }
+                    }
                 }
                 Err(e) => {
                     self.import_modal.error = Some(e.to_string());
@@ -2273,21 +2588,6 @@ impl DesktopApp {
                 }
             },
         }
-    }
-
-    pub(crate) fn open_export_modal(&mut self, secret_id: Id, is_cert: bool) {
-        self.open_dropdown = OpenDropdown::None;
-        self.export_modal = ExportModalState {
-            format: if is_cert {
-                KeyOrCertExportFormat::CertPem
-            } else {
-                KeyOrCertExportFormat::Pkcs8EncryptedPem
-            },
-            dest_path_edit: TextEdit::new(""),
-            passphrase_override_edit: TextEdit::new("").secure(),
-            error: None,
-        };
-        self.active_modal = ActiveModal::ExportKeyOrCert { secret_id, is_cert };
     }
 }
 
@@ -2326,6 +2626,7 @@ pub(crate) fn decode_rgba_png(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((frame.width, frame.height, rgba))
 }
 
+#[allow(dead_code)]
 pub(crate) fn encode_base32_nopad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
     let mut out = String::new();
@@ -2347,6 +2648,7 @@ pub(crate) fn encode_base32_nopad(bytes: &[u8]) -> String {
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn decode_base32_secret(raw: &str) -> Result<Vec<u8>, String> {
     let cleaned: String = raw
         .trim()
@@ -2374,20 +2676,4 @@ pub(crate) fn decode_base32_secret(raw: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
-}
-
-pub(crate) fn clone_ssh_private(src: &SshPrivateKey) -> SshPrivateKey {
-    match src {
-        SshPrivateKey::Ed25519 { seed } => SshPrivateKey::Ed25519 {
-            seed: vaelguard_core::KeyBytes::new(*seed.expose()),
-        },
-        SshPrivateKey::EcdsaNistP256 { scalar } => SshPrivateKey::EcdsaNistP256 {
-            scalar: vaelguard_core::KeyBytes::new(*scalar.expose()),
-        },
-        SshPrivateKey::Rsa { e_be, p_be, q_be } => SshPrivateKey::Rsa {
-            e_be: SecretBytes::from_slice(e_be.expose()),
-            p_be: SecretBytes::from_slice(p_be.expose()),
-            q_be: SecretBytes::from_slice(q_be.expose()),
-        },
-    }
 }

@@ -18,6 +18,55 @@ use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
 use crate::state::{BgTaskOutcome, DesktopApp, PendingEditorNav, RightPaneView};
 use crate::ui::{heading_style, parse_hex_32};
 
+fn build_db_profiles_section(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut section = col().key("db-profiles-list").w_full().gap(4.0);
+    for (alias, profile) in s.backend.db_profiles() {
+        let active = s.backend.active_db_alias() == Some(alias.as_str());
+        let alias_owned = alias.clone();
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            text(alias.as_str())
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(profile.path.display().to_string())
+                                .font(k.ty.small.mono())
+                                .color(c.text_muted)
+                                .truncate()
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    Button::new(if active { "Active" } else { "Switch" })
+                        .variant(if active {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(active)
+                        .on_press(move |s: &mut DesktopApp| s.switch_db_profile(&alias_owned))
+                        .build(k)
+                        .key(format!("switch-db-profile-{alias}")),
+                ),
+        );
+    }
+    section
+}
+
 pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
     let yk_slot_idx = usize::from(s.local_yubikey_slot == 2);
@@ -44,7 +93,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
             stick_bottom: false,
         })
         .child(
-            text("Local-First Multi-.vgdb & Multi-Factor Unlock")
+            text("Local Vault Unlock")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
@@ -177,6 +226,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .key("attach-vgdb-btn"),
                 ),
         )
+        .child(build_db_profiles_section(s, k))
         .child(
             row()
                 .w_full()

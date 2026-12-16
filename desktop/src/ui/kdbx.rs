@@ -46,21 +46,21 @@ impl DesktopApp {
         let path = PathBuf::from(self.kdbx_path_edit.text.trim());
         let keyfile = (!self.kdbx_keyfile_edit.text.trim().is_empty())
             .then(|| PathBuf::from(self.kdbx_keyfile_edit.text.trim()));
-        let Some(vault) = self.backend.selected_vault_id() else {
+        if self.backend.selected_vault_id().is_none() {
             self.set_error("Select a vault first.");
             return;
-        };
+        }
         let rt = Arc::clone(&self.tokio_rt);
         let result = rt.block_on(async {
             if export {
                 self.backend
-                    .export_kdbx(vault, &path, password, keyfile.as_deref())
+                    .export_kdbx(&path, password, keyfile.as_deref())
                     .await?;
                 Ok("KeePass export saved.".to_owned())
             } else {
                 let count = self
                     .backend
-                    .import_kdbx(vault, &path, password, keyfile.as_deref())
+                    .import_kdbx(&path, password, keyfile.as_deref())
                     .await?;
                 Ok::<_, vaelguard_client::ClientError>(format!("Imported {count} KeePass entries."))
             }

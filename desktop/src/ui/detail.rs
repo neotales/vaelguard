@@ -1,288 +1,58 @@
-//! Right-pane entry inspector (`detail-pane` -> `Detail` view):
-//! - Selected entry metadata + inline Move/Rename bar (`move_or_rename_secret`, no version bump)
-//! - Secret / Login / Key / Certificate / Note / Passkey structured displays
-//! - Public Key always visible & copyable; Private Key masked `[Reveal]` & 30s copy (blocked if revoked)
-//! - Certificate parsed metadata, Expiry badge, Linked Private Key jump card, `[Export .pfx / .pem / .der…]`
-//! - Link Passphrase Secret picker (`SecretLinkKind::Passphrase`) on Keys & Certificates
-//! - Login TOTP live countdown, `[Next HOTP]`, and inline Passkey links (`LoginPasskey`)
-//! - Custom Fields add/remove, Attachments, KV Tags, and Version History (`[Inspect]`, `[Restore]`, `[Copy]`).
+//! Right-pane detail inspector for Secrets, Certificates, and Keys.
+//! Masked until revealed; encrypted notes/fields toggle per field; passkey
+//! private material is never rendered (only non-secret RP metadata).
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::controls::{Button, TextInput};
-use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{
-    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Field, Kit, Select,
-    SelectAppearance, glyphs,
+use super::controls::{Button, TextArea, TextInput};
+use super::{
+    heading_style, kind_icon_slug, kind_label, meta_row, render_entry_icon, secure_revealed_text,
 };
-use vaelguard_core::api::SecretDetailDto;
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune_kit::{
+    ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit, SegmentedControl, Select,
+    SelectAppearance,
+};
+use vaelguard_core::api::{
+    Base64Bytes, CreateCertDto, SecretFieldDto, SecretTagDto, UpdateCertDto, UpdateKeyDto,
+    WireSecretText,
+};
 use vaelguard_core::{
-    BUILTIN_ICONS, CustomField, CustomFieldKind, Id, SecretBytes, SecretLinkKind, SecretText,
-    VaultIconKind, VaultSecretKind,
+    BUILTIN_ICONS, EncryptionMode, FieldTypeHint, Id, PathSegment, SecretAddressWrite, SecretKey,
+    ShareDomain,
 };
 
-use crate::backend::{
-    ExpiryState, RevealedPayload, RevealedSecret, classify_expiry, format_public_key_bytes,
-};
+use crate::backend::{BackendMode, classify_expiry, format_public_key_bytes};
 use crate::state::{
-    ActiveModal, DesktopApp, DestructiveAction, DetailMoveState, OpenDropdown,
-    PasskeyLinkModalState, parse_key_kind_label,
+    ActiveModal, DesktopApp, DestructiveAction, DetailMoveState, DomainView, ImportModalKind,
+    OpenDropdown, RightPaneView, SecretViewMode,
 };
-use crate::ui::{
-    heading_style, key_usage_label, kind_icon_slug, kind_label, meta_row, render_entry_icon,
-    secure_revealed_text,
-};
+use crate::ui::key_usage_label;
+
+fn section_heading(k: &Kit, label: &str) -> El {
+    text(label.to_owned())
+        .font(k.ty.ui_medium)
+        .color(k.c.text_base)
+}
+
+fn sorted_groups(s: &DesktopApp) -> Vec<vaelguard_core::api::GroupDto> {
+    let mut groups = s.backend.groups().to_vec();
+    groups.sort_by_key(|g| (g.sort_order, g.id));
+    groups
+}
 
 pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
-    let c = &k.c;
-    let Some(detail) = s.backend.selected_detail() else {
-        return col()
-            .key("detail-empty-state")
-            .w_full()
-            .h_full()
-            .padding(28.0)
-            .gap(10.0)
-            .child(
-                text(if s.backend.is_active_ready() {
-                    "Select an entry to inspect or create a new entry."
-                } else {
-                    "Unlock a local .vgdb vault or connect to a remote server to begin."
-                })
-                .font(k.ty.body)
-                .color(c.text_muted),
-            )
-            .child(if s.backend.selected_vault_id().is_some() {
-                row()
-                    .gap(8.0)
-                    .child(
-                        Button::new("+ New Entry")
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut DesktopApp| {
-                                s.open_create_editor(VaultSecretKind::Secret);
-                            })
-                            .build(k)
-                            .key("empty-new-entry-btn"),
-                    )
-                    .child(
-                        Button::new("Import Key / Cert / PFX…")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Regular)
-                            .disabled(!s.backend.has_direct_local_client())
-                            .on_press(|s: &mut DesktopApp| {
-                                s.open_import_modal(
-                                    crate::state::ImportModalKind::CertificateOrPfx,
-                                );
-                            })
-                            .build(k)
-                            .key("empty-import-btn"),
-                    )
-            } else {
-                rune::el().a11y_hidden()
-            });
-    };
-
-    let secret_id = detail.secret.id;
-    let kind = detail.secret.secret_kind;
-    let title_str = detail
-        .secret
-        .title
-        .as_deref()
-        .unwrap_or(&detail.secret.path);
-    let expiry = classify_expiry(detail.secret.expires_at.as_deref());
-    let is_revealed = s
-        .backend
-        .revealed()
-        .is_some_and(|r| r.secret_id == secret_id);
-    let is_revoked_key = detail
-        .key_meta
-        .as_ref()
-        .is_some_and(|km| km.revoked_at.is_some());
-    let icon_id = s.backend.selected_secret_icon_id();
-
-    // Header & primary actions
-    let mut header_badges = row().gap(6.0).center_y().flex_wrap();
-    let kind_badge_label = match (kind, detail.key_meta.as_ref().map(|km| km.key_usage)) {
-        (VaultSecretKind::Key, Some(u)) => format!("Key · {}", key_usage_label(u)),
-        _ => kind_label(kind).to_owned(),
-    };
-    header_badges = header_badges.child(
-        Badge::new(kind_badge_label)
-            .variant(BadgeVariant::Subtle)
-            .build(k)
-            .key("detail-kind-badge"),
-    );
-    header_badges = header_badges.child(
-        Badge::new(format!("v{}", detail.secret.current_version_num))
-            .variant(BadgeVariant::Neutral)
-            .build(k)
-            .key("detail-version-badge"),
-    );
-    match expiry {
-        ExpiryState::Expired => {
-            header_badges = header_badges.child(
-                Badge::new("Expired")
-                    .variant(BadgeVariant::Accent)
-                    .build(k)
-                    .key("detail-expiry-badge"),
-            );
-        }
-        ExpiryState::ExpiringSoon => {
-            header_badges = header_badges.child(
-                Badge::new("Expiring soon")
-                    .variant(BadgeVariant::Neutral)
-                    .build(k)
-                    .key("detail-expiry-badge"),
-            );
-        }
-        ExpiryState::Active | ExpiryState::None => {}
+    match s.domain_view {
+        DomainView::Certs => build_cert_detail(s, k),
+        DomainView::Keys => build_key_detail(s, k),
+        DomainView::Secrets => build_secret_detail(s, k, overlays),
     }
-    if is_revoked_key {
-        header_badges = header_badges.child(
-            Badge::new("Key Revoked")
-                .variant(BadgeVariant::Accent)
-                .build(k)
-                .key("detail-revoked-badge"),
-        );
-    }
+}
 
-    let mut actions = row().w_full().gap(6.0).center_y().flex_wrap();
-    actions = actions
-        .child(
-            Button::new(if is_revealed { "Hide" } else { "Reveal Secret" })
-                .icon(if is_revealed {
-                    &glyphs::EYE_OFF
-                } else {
-                    &glyphs::EYE
-                })
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .disabled(is_revoked_key && !is_revealed)
-                .on_press(|s: &mut DesktopApp| s.toggle_reveal())
-                .build(k)
-                .key("reveal-toggle-btn"),
-        )
-        .child(
-            Button::new("Copy Secret (30s)")
-                .icon(&glyphs::COPY)
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(is_revoked_key)
-                .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.copy_revealed_secret(tx))
-                .build(k)
-                .key("copy-secret-btn"),
-        )
-        .child(
-            Button::new("Edit / New Version")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(is_revoked_key)
-                .on_press(|s: &mut DesktopApp| s.open_edit_editor())
-                .build(k)
-                .key("new-version-btn"),
-        )
-        .child(
-            Button::new("Move / Rename")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut DesktopApp| s.toggle_detail_move())
-                .build(k)
-                .key("detail-move-toggle-btn"),
-        );
-
-    if let Some(vault) = s
-        .backend
-        .vaults()
-        .iter()
-        .find(|v| v.id == detail.secret.vault_id)
-        && let Some(uri) = canonical_entry_uri(&vault.slug, kind, &detail.secret.path)
-    {
-        let copy = uri.clone();
-        actions = actions.child(
-            Button::new("Copy vg://")
-                .icon(&glyphs::COPY)
-                .variant(ButtonVariant::Outline)
-                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                    s.copy_non_secret_with_ttl(tx, &copy, "Copied vg:// URI");
-                })
-                .build(k)
-                .key("copy-vg-uri-btn"),
-        );
-    }
-
-    if matches!(kind, VaultSecretKind::Key | VaultSecretKind::Certificate) {
-        let is_cert = kind == VaultSecretKind::Certificate;
-        actions = actions.child(
-            Button::new(if is_cert {
-                "Export .pfx / .pem / .der…"
-            } else {
-                "Export Key…"
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .disabled(is_revoked_key || !s.backend.has_direct_local_client())
-            .on_press(move |s: &mut DesktopApp| s.open_export_modal(secret_id, is_cert))
-            .build(k)
-            .key("detail-export-btn"),
-        );
-    }
-
-    if let Some(ref km) = detail.key_meta
-        && !is_revoked_key
-    {
-        let vid = detail.secret.vault_id;
-        let key_rv = km.row_version;
-        let lbl = title_str.to_owned();
-        actions = actions.child(
-            Button::new("Revoke Key")
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut DesktopApp| {
-                    s.active_modal =
-                        ActiveModal::ConfirmDestructive(DestructiveAction::RevokeKey {
-                            vault_id: vid,
-                            secret_id,
-                            expected_key_row_version: key_rv,
-                            label: lbl.clone(),
-                        });
-                })
-                .build(k)
-                .key("revoke-key-btn"),
-        );
-    }
-
-    {
-        let vid = detail.secret.vault_id;
-        let rv = detail.secret.row_version;
-        let lbl = title_str.to_owned();
-        actions = actions.child(
-            Button::new("Trash")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut DesktopApp| {
-                    s.active_modal =
-                        ActiveModal::ConfirmDestructive(DestructiveAction::TrashSecret {
-                            vault_id: vid,
-                            secret_id,
-                            expected_row_version: rv,
-                            label: lbl.clone(),
-                        });
-                })
-                .build(k)
-                .key("trash-entry-btn"),
-        );
-    }
-
-    let uri = s
-        .backend
-        .vaults()
-        .iter()
-        .find(|v| v.id == detail.secret.vault_id)
-        .and_then(|v| canonical_entry_uri(&v.slug, kind, &detail.secret.path))
-        .unwrap_or_else(|| detail.secret.path.clone());
-    let mut body = col()
-        .key("detail-body")
+fn shell(_k: &Kit, key: &'static str, body: El) -> El {
+    col()
+        .key(key)
         .w_full()
         .grow(1.0)
         .shrink()
@@ -292,170 +62,366 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(render_entry_icon(
+        .child(body)
+}
+
+fn empty_state(k: &Kit, msg: &str) -> El {
+    col().w_full().gap(8.0).child(
+        text(msg.to_owned())
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Secrets
+// ---------------------------------------------------------------------------
+
+fn build_secret_detail(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let Some(detail) = s.backend.selected_detail() else {
+        let mut body = col()
+            .w_full()
+            .gap(10.0)
+            .child(empty_state(k, "Select an entry to view its details."));
+        if s.backend.selected_vault_id().is_some() {
+            body = body.child(
+                Button::new("New Entry")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut DesktopApp| s.open_create_editor("login"))
+                    .build(k)
+                    .key("detail-empty-new-entry-btn"),
+            );
+        }
+        return shell(k, "detail-view", body);
+    };
+    let secret = &detail.secret;
+    let secret_id = secret.id;
+    let template = s
+        .backend
+        .template_for(&secret.secret_type, secret.template_revision);
+    let revealed = s.backend.revealed().filter(|r| r.secret_id == secret_id);
+    let is_revealed = revealed.is_some();
+
+    let mut body = col().w_full().gap(12.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                render_entry_icon(
                     s,
-                    icon_id,
-                    kind_icon_slug(kind),
+                    secret.icon_id.as_deref(),
+                    kind_icon_slug(&secret.secret_type),
                     20.0,
                     c.text_base,
-                ))
-                .child(
-                    text(title_str)
-                        .key("detail-title")
-                        .font(heading_style())
-                        .color(c.text_base)
-                        .grow(1.0)
-                        .truncate(),
                 )
-                .child(header_badges),
-        )
-        .child(
-            text(uri)
-                .key("detail-path")
-                .font(k.ty.small.mono())
-                .color(c.text_muted),
-        )
-        .child(actions);
+                .a11y_hidden(),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(secret.leaf_key.as_str())
+                            .role("heading")
+                            .level(2)
+                            .font(heading_style())
+                            .color(c.text_base)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(secret.key.clone())
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted)
+                            .truncate()
+                            .help_when_truncated(secret.key.as_str())
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(
+                Button::new("Edit")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut DesktopApp| s.open_edit_editor())
+                    .build(k)
+                    .key("detail-edit-btn"),
+            )
+            .child(
+                Button::new("Move / Rename")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut DesktopApp| s.toggle_detail_move())
+                    .build(k)
+                    .key("detail-move-toggle-btn"),
+            )
+            .child(
+                Button::new("Trash")
+                    .variant(ButtonVariant::Danger)
+                    .on_press({
+                        let trash_label = secret.leaf_key.clone();
+                        move |s: &mut DesktopApp| {
+                            s.active_modal =
+                                ActiveModal::ConfirmDestructive(DestructiveAction::TrashSecret {
+                                    secret_id,
+                                    label: trash_label.clone(),
+                                });
+                        }
+                    })
+                    .build(k)
+                    .key("detail-trash-btn"),
+            ),
+    );
 
     if s.detail_move.open {
-        body = body.child(build_detail_move_card(s, k, detail, overlays));
+        body = body.child(build_detail_move_bar(s, k, overlays));
     }
 
-    // Metadata summary card
-    let group_display = detail
-        .secret
-        .folder_id
-        .map(|fid| s.backend.folder_display_path(fid))
-        .unwrap_or_else(|| "(Root — No Group)".to_owned());
+    let type_label = template.map_or_else(
+        || kind_label(&secret.secret_type).to_owned(),
+        |t| t.display_name.clone(),
+    );
+    body = body
+        .child(meta_row(k, "Type", &type_label))
+        .child(meta_row(k, "Key", &secret.key))
+        .child(meta_row(k, "Version", &format!("v{}", secret.row_version)));
+    if let Some(username) = &secret.username {
+        body = body.child(meta_row(k, "Username", username));
+    }
+    if let Some(url) = &secret.url {
+        body = body.child(meta_row(k, "URL", url));
+    }
+    let group_label = match secret.group_id {
+        Some(gid) => {
+            let path = s.backend.group_display_path(gid);
+            if path.is_empty() {
+                "Root".to_owned()
+            } else {
+                path
+            }
+        }
+        None => "Root".to_owned(),
+    };
+    body = body.child(meta_row(k, "Group", &group_label));
+    body = body.child(meta_row(k, "Updated", &secret.updated_at));
+    if let Some(exp) = &secret.expires_at {
+        let state_text = match classify_expiry(Some(exp.as_str())) {
+            crate::backend::ExpiryState::Expired => " (expired)",
+            crate::backend::ExpiryState::ExpiringSoon => " (expiring soon)",
+            _ => "",
+        };
+        body = body.child(meta_row(k, "Expires", &format!("{exp}{state_text}")));
+    }
+    if secret.disabled {
+        body = body.child(meta_row(k, "Status", "Disabled"));
+    }
 
-    let meta_card = col()
+    // Primary value.
+    let value_label = template.map_or_else(|| "Value".to_owned(), |t| t.value_label.clone());
+    let mut value_section = col()
         .w_full()
         .gap(6.0)
-        .child(meta_row(k, "Canonical Path", &detail.secret.path))
-        .child(meta_row(k, "Group", &group_display))
-        .child(meta_row(
-            k,
-            "Expires",
-            detail.secret.expires_at.as_deref().unwrap_or("Never"),
-        ))
-        .child(meta_row(k, "Updated", &detail.secret.updated_at));
-    body = body.child(meta_card);
+        .child(section_heading(k, &value_label));
+    if let Some(rev) = revealed {
+        if let Some(txt) = rev.value_text() {
+            value_section = value_section.child(
+                col()
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_base)
+                    .child(secure_revealed_text(
+                        txt.as_str(),
+                        "Secret value",
+                        k.ty.body.mono(),
+                        c.text_base,
+                    )),
+            );
+        } else if rev.value.len() <= 512 {
+            let hex = crate::backend::reveal::hex_encode_lower_secret(rev.value.expose());
+            value_section = value_section.child(secure_revealed_text(
+                hex.as_str(),
+                "Secret value (hex)",
+                k.ty.body.mono(),
+                c.text_base,
+            ));
+        } else {
+            value_section = value_section.child(
+                text(format!("Binary value ({} bytes)", rev.value.len()))
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted),
+            );
+        }
+    } else {
+        value_section =
+            value_section.child(text("••••••••").font(k.ty.body.mono()).color(c.text_muted));
+    }
+    value_section = value_section.child(
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                Button::new(if is_revealed { "Hide" } else { "Reveal" })
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut DesktopApp| s.toggle_reveal())
+                    .build(k)
+                    .key("detail-reveal-toggle-btn"),
+            )
+            .child(
+                Button::new("Copy (30s)")
+                    .variant(ButtonVariant::Outline)
+                    .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.copy_revealed_secret(tx))
+                    .build(k)
+                    .key("detail-copy-btn"),
+            ),
+    );
+    body = body.child(value_section);
 
-    // Kind-specific Public Key / Certificate / Passkey / OTP cards
-    if let Some(ref km) = detail.key_meta {
-        body = body.child(build_key_inspector_card(
+    // SSH public key (public material only).
+    if let Some(rev) = revealed {
+        if let Some(pubkey) = rev.formatted_public_key() {
+            let pubkey_copy = pubkey.clone();
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(section_heading(k, "SSH Public Key"))
+                    .child(
+                        text(pubkey)
+                            .font(k.ty.small.mono())
+                            .color(c.text_base)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        row().gap(8.0).child(
+                            Button::new("Copy Public Key")
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                                    s.copy_non_secret_with_ttl(
+                                        tx,
+                                        &pubkey_copy,
+                                        "SSH public key copied (30s).",
+                                    );
+                                })
+                                .build(k)
+                                .key("detail-copy-pubkey-btn"),
+                        ),
+                    ),
+            );
+        }
+        // Notes (revealed via the main Reveal action; per-field hide toggle).
+        if let Some(notes) = &rev.notes
+            && !notes.as_str().is_empty()
+        {
+            let hidden = s.revealed_hidden_fields.contains("notes");
+            let mut notes_section = col().w_full().gap(6.0).child(section_heading(k, "Notes"));
+            if hidden {
+                notes_section = notes_section.child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text("••••••••").font(k.ty.body.mono()).color(c.text_muted))
+                        .child(
+                            Button::new("Show Notes")
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press(|s: &mut DesktopApp| {
+                                    s.revealed_hidden_fields.remove("notes");
+                                })
+                                .build(k)
+                                .key("detail-show-notes-btn"),
+                        ),
+                );
+            } else {
+                notes_section = notes_section
+                    .child(secure_revealed_text(
+                        notes.as_str(),
+                        "Secret notes",
+                        k.ty.ui,
+                        c.text_base,
+                    ))
+                    .child(
+                        row().gap(8.0).child(
+                            Button::new("Hide Notes")
+                                .variant(ButtonVariant::GhostMuted)
+                                .on_press(|s: &mut DesktopApp| {
+                                    s.revealed_hidden_fields.insert("notes".to_owned());
+                                })
+                                .build(k)
+                                .key("detail-hide-notes-btn"),
+                        ),
+                    );
+            }
+            body = body.child(notes_section);
+        }
+    }
+
+    body = body
+        .child(Divider::horizontal().build(k))
+        .child(build_custom_fields_section(s, k))
+        .child(Divider::horizontal().build(k))
+        .child(build_otp_section(s, k, detail))
+        .child(Divider::horizontal().build(k))
+        .child(build_tags_section(s, k))
+        .child(Divider::horizontal().build(k))
+        .child(build_attachments_section(s, k))
+        .child(Divider::horizontal().build(k))
+        .child(build_versions_section(s, k))
+        .child(Divider::horizontal().build(k))
+        .child(build_icon_section(s, k, secret.icon_id.as_deref()))
+        .child(Divider::horizontal().build(k))
+        .child(build_share_section(
             s,
             k,
-            overlays,
-            detail,
-            km,
-            is_revoked_key,
+            secret_id,
+            secret.row_version,
+            &secret.leaf_key,
         ));
-    }
-    if let Some(ref cm) = detail.cert_meta {
-        body = body.child(build_cert_inspector_card(s, k, overlays, detail, cm));
-    }
-    if kind == VaultSecretKind::Login {
-        body = body.child(build_login_otp_card(s, k));
-        body = body.child(build_login_passkeys_card(s, k, detail));
-    }
-    if kind == VaultSecretKind::Passkey {
-        body = body.child(build_passkey_linked_logins_card(s, k, detail));
-    }
 
-    // Revealed or Masked Secret Payload box
-    if let Some(revealed) = s.backend.revealed().filter(|r| r.secret_id == secret_id) {
-        body = body.child(render_revealed_payload_card(s, k, revealed, is_revoked_key));
-    } else if !is_revoked_key {
-        body = body.child(
-            row()
-                .key("masked-secret-placeholder")
-                .w_full()
-                .padding(12.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(1.0, c.border_muted)
-                .child(
-                    text("••••••••••••  Hidden")
-                        .font(k.ty.small.mono())
-                        .color(c.text_muted)
-                        .grow(1.0),
-                ),
-        );
-    }
-
-    // KV Tags card
-    body = body.child(build_kv_tags_card(s, k));
-
-    // Encrypted Custom Fields card
-    body = body.child(build_custom_fields_card(s, k, is_revealed));
-
-    // Entry Icon quick selector
-    body = body.child(build_entry_icon_card(s, k, icon_id));
-
-    // Encrypted Attachments card
-    if !s.backend.is_remote_mode() {
-        body = body.child(build_attachments_card(s, k));
-    }
-
-    // Version History card (Secrets, Logins, Certificates, Keys — all entries)
-    body = body.child(build_version_history_card(s, k, detail));
-
-    body
+    shell(k, "detail-view", body)
 }
 
-fn canonical_entry_uri(slug: &str, kind: VaultSecretKind, path: &str) -> Option<String> {
-    let slug = vaelguard_core::VaultSlug::parse(slug).ok()?;
-    let path = vaelguard_core::VaultPath::parse(path).ok()?;
-    vaelguard_core::VgUri::new(slug, kind, path, None)
-        .ok()
-        .map(|uri| uri.to_string())
-}
-
-fn build_detail_move_card(
-    s: &DesktopApp,
-    k: &Kit,
-    detail: &SecretDetailDto,
-    overlays: &mut Vec<El>,
-) -> El {
+fn build_detail_move_bar(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
-    let mut folder_labels: Vec<String> = vec!["(Root — No Group)".to_owned()];
-    let mut folder_ids: Vec<Option<Id>> = vec![None];
-    for f in s.backend.folders() {
-        folder_labels.push(s.backend.folder_display_path(f.id));
-        folder_ids.push(Some(f.id));
-    }
-    let label_refs: Vec<&str> = folder_labels.iter().map(String::as_str).collect();
-    let current_idx = folder_ids
-        .iter()
-        .position(|id| *id == s.detail_move.folder_id)
-        .unwrap_or(0);
-    let current_label = folder_labels[current_idx].clone();
-    let preview = s
-        .backend
-        .preview_canonical_path(s.detail_move.folder_id, &s.detail_move.title_edit.text);
-
-    let folder_ids_for_choose = folder_ids.clone();
-    let folder_labels_for_choose = folder_labels.clone();
-
+    let groups = sorted_groups(s);
+    let mut labels: Vec<String> = vec!["Root".to_owned()];
+    labels.extend(groups.iter().map(|g| {
+        if g.full_prefix.is_empty() {
+            g.name.clone()
+        } else {
+            g.full_prefix.clone()
+        }
+    }));
+    let current_idx = match s.detail_move.group_id {
+        Some(gid) => groups.iter().position(|g| g.id == gid).map_or(0, |i| i + 1),
+        None => 0,
+    };
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let groups_for_choose = groups.clone();
+    let mode_idx = match s.detail_move.view_mode {
+        SecretViewMode::Tree => 0,
+        SecretViewMode::FlatKv => 1,
+    };
+    let key_label = match s.detail_move.view_mode {
+        SecretViewMode::Tree => "Leaf key",
+        SecretViewMode::FlatKv => "Full key",
+    };
     col()
-        .key("detail-move-card")
+        .key("detail-move-bar")
         .w_full()
-        .padding(12.0)
+        .padding(10.0)
         .gap(8.0)
-        .radius(k.radius.md)
+        .radius(k.radius.sm)
         .fill(c.layer_01)
-        .border(1.0, c.border_focus)
+        .border(1.0, c.border_base)
         .child(
-            text("Move / rename entry")
-                .font(k.ty.small_medium)
+            text("Move / Rename")
+                .font(k.ty.ui_medium)
                 .color(c.text_base),
         )
         .child(
@@ -465,9 +431,23 @@ fn build_detail_move_card(
                 .center_y()
                 .flex_wrap()
                 .child(
-                    Select::new("detail-move-group-select", &label_refs)
-                        .label("Target Group")
-                        .current(Some(current_label.as_str()))
+                    SegmentedControl::new(&["Tree", "Flat K/V"], Some(mode_idx))
+                        .label("Addressing")
+                        .fit()
+                        .on_pick(|s: &mut DesktopApp, idx, _| {
+                            s.detail_move.view_mode = if idx == 1 {
+                                SecretViewMode::FlatKv
+                            } else {
+                                SecretViewMode::Tree
+                            };
+                        })
+                        .build(k)
+                        .key("detail-move-mode"),
+                )
+                .child(
+                    Select::new("detail-move-group", &refs)
+                        .label("Target group")
+                        .current(Some(&labels[current_idx]))
                         .appearance(SelectAppearance::Field)
                         .width(220.0)
                         .open(s.open_dropdown == OpenDropdown::DetailMoveGroup)
@@ -483,1569 +463,1241 @@ fn build_detail_move_card(
                                 s.open_dropdown = OpenDropdown::None;
                             }
                         })
-                        .on_choose(move |s: &mut DesktopApp, val: &str, _| {
-                            if let Some(pos) =
-                                folder_labels_for_choose.iter().position(|lbl| lbl == val)
-                            {
-                                s.detail_move.folder_id = folder_ids_for_choose[pos];
-                            }
+                        .on_choose(move |s: &mut DesktopApp, value, _| {
+                            let pos = labels.iter().position(|l| l == value).unwrap_or(0);
+                            s.detail_move.group_id =
+                                pos.checked_sub(1).map(|i| groups_for_choose[i].id);
                             s.open_dropdown = OpenDropdown::None;
                         })
                         .build(k, overlays),
-                )
-                .child(
-                    TextInput::new(&s.detail_move.title_edit)
-                        .label("New Title")
-                        .placeholder(detail.secret.title.as_deref().unwrap_or("Entry title"))
+                ),
+        )
+        .child(
+            Field::new()
+                .label(key_label)
+                .control(
+                    TextInput::new(&s.detail_move.key_edit)
+                        .label(key_label)
                         .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.detail_move.title_edit)
+                        .on_edit(|s: &mut DesktopApp| &mut s.detail_move.key_edit)
                         .build(k)
-                        .key("detail-move-title-input")
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(120.0),
+                        .key("detail-move-key-input"),
                 )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
                 .child(
-                    Button::new("Apply Move/Rename")
+                    Button::new("Apply Move")
                         .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
                         .on_press(|s: &mut DesktopApp| s.apply_detail_move_rename())
                         .build(k)
                         .key("detail-move-apply-btn"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut DesktopApp| s.detail_move.open = false)
+                        .build(k)
+                        .key("detail-move-cancel-btn"),
                 ),
         )
-        .child(
-            text(format!("Path: {preview}"))
-                .key("detail-move-path-preview")
-                .font(k.ty.small.mono())
-                .color(c.text_muted),
-        )
 }
 
-fn build_key_inspector_card(
-    s: &DesktopApp,
-    k: &Kit,
-    overlays: &mut Vec<El>,
-    detail: &SecretDetailDto,
-    km: &vaelguard_core::api::KeyMetaDto,
-    is_revoked: bool,
-) -> El {
+fn field_type_label(hint: FieldTypeHint) -> &'static str {
+    match hint {
+        FieldTypeHint::Text => "Text",
+        FieldTypeHint::Secret => "Secret",
+        FieldTypeHint::Password => "Password",
+        FieldTypeHint::Date => "Date",
+        FieldTypeHint::Number => "Number",
+        FieldTypeHint::Totp => "TOTP",
+        FieldTypeHint::Hotp => "HOTP",
+        FieldTypeHint::Url => "URL",
+        FieldTypeHint::Email => "Email",
+        FieldTypeHint::Multiline => "Multiline",
+        FieldTypeHint::Passkey => "Passkey",
+        FieldTypeHint::RecoveryCodes => "Recovery codes",
+        FieldTypeHint::SshPublicKey => "SSH public key",
+    }
+}
+
+fn build_custom_fields_section(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
-    let secret_id = detail.secret.id;
-    let vault_id = detail.secret.vault_id;
-    let revealed_for_entry = s.backend.revealed().filter(|r| r.secret_id == secret_id);
-
-    let formatted_pub = revealed_for_entry
-        .and_then(RevealedSecret::formatted_public_key)
-        .or_else(|| {
-            km.public_blob.as_ref().and_then(|b| {
-                format_public_key_bytes(
-                    km.key_usage,
-                    parse_key_kind_label(&km.algorithm),
-                    &b.0,
-                    km.comment.as_deref(),
-                )
-            })
-        });
-
-    let mut card = col()
-        .key("key-inspector-card")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(
-            text("Key Details & Passphrase Link")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        )
-        .child(meta_row(k, "Usage", key_usage_label(km.key_usage)))
-        .child(meta_row(k, "Algorithm / Kind", &km.algorithm))
-        .child(meta_row(
-            k,
-            "Status",
-            if is_revoked { "Revoked" } else { "Active" },
-        ))
-        .child(meta_row(k, "Fingerprint", &km.fingerprint));
-
-    if let Some(ref comment) = km.comment {
-        card = card.child(meta_row(k, "Comment", comment));
-    }
-
-    if let Some(pub_txt) = formatted_pub {
-        let pub_for_copy = pub_txt.clone();
-        card = card.child(
-            col()
-                .key("public-key-box")
-                .w_full()
-                .padding(8.0)
-                .gap(4.0)
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(
-                            text("Public Key (always copyable)")
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted)
-                                .grow(1.0),
-                        )
-                        .child(
-                            Button::new("Copy Public Key")
-                                .icon(&glyphs::COPY)
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_non_secret_with_ttl(
-                                        tx,
-                                        &pub_for_copy,
-                                        "Public key copied to clipboard.",
-                                    );
-                                })
-                                .build(k)
-                                .key("copy-public-key-btn"),
-                        ),
-                )
-                .child(
-                    text(pub_txt)
-                        .key("public-key-text")
-                        .font(k.ty.small.mono())
-                        .color(c.text_base)
-                        .wrap()
-                        .w_full(),
-                ),
-        );
-    }
-
-    if is_revoked {
-        card = card.child(
-            text("Private key material is blocked because this key is revoked.")
-                .key("revoked-key-notice")
-                .font(k.ty.small_medium)
-                .color(c.danger.fg),
-        );
-    }
-
-    for cert_id in s.backend.linked_key_cert_ids(detail) {
-        let cert_summary = s
-            .backend
-            .all_vault_secrets()
-            .iter()
-            .find(|item| item.id == cert_id);
-        let cert_label = cert_summary
-            .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
-            .unwrap_or("Linked Certificate");
-        card = card.child(
-            row()
-                .key(format!("key-linked-cert-{cert_id}"))
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    text(format!("Linked Certificate: {cert_label}"))
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    Button::new("Open Certificate")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, cert_id))
-                        .build(k)
-                        .key(format!("open-linked-cert-{cert_id}")),
-                ),
-        );
-    }
-
-    card = card.child(build_passphrase_link_row(
-        s, k, overlays, detail, vault_id, secret_id,
-    ));
-
-    card
-}
-
-fn build_cert_inspector_card(
-    s: &DesktopApp,
-    k: &Kit,
-    overlays: &mut Vec<El>,
-    detail: &SecretDetailDto,
-    cm: &vaelguard_core::api::CertMetaDto,
-) -> El {
-    let c = &k.c;
-    let vault_id = detail.secret.vault_id;
-    let secret_id = detail.secret.id;
-    let fp_copy = cm.fingerprint.clone();
-
-    let mut card = col()
-        .key("cert-inspector-card")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    text("X.509 / SSH Certificate Metadata")
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("Copy SHA-256")
-                        .icon(&glyphs::COPY)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Mini)
-                        .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                            s.copy_non_secret_with_ttl(
-                                tx,
-                                &fp_copy,
-                                "Certificate SHA-256 fingerprint copied.",
-                            );
-                        })
-                        .build(k)
-                        .key("copy-cert-fp-btn"),
-                ),
-        )
-        .child(meta_row(k, "Subject", &cm.subject))
-        .child(meta_row(k, "Issuer", &cm.issuer))
-        .child(meta_row(k, "Serial", &cm.serial))
-        .child(meta_row(k, "Valid From", &cm.not_before))
-        .child(meta_row(k, "Valid Until", &cm.not_after))
-        .child(meta_row(k, "SHA-256", &cm.fingerprint));
-
-    if let Some(key_id) = s.backend.linked_cert_key_id(detail) {
-        let key_summary = s
-            .backend
-            .all_vault_secrets()
-            .iter()
-            .find(|item| item.id == key_id);
-        let key_label = key_summary
-            .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
-            .unwrap_or("Linked Private Key");
-        card = card.child(
-            row()
-                .key("cert-linked-key-card")
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    text(format!("Linked Private Key: {key_label}"))
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("Open Private Key")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, key_id))
-                        .build(k)
-                        .key("open-linked-private-key-btn"),
-                ),
-        );
-    }
-
-    card = card.child(build_passphrase_link_row(
-        s, k, overlays, detail, vault_id, secret_id,
-    ));
-
-    card
-}
-
-fn build_passphrase_link_row(
-    s: &DesktopApp,
-    k: &Kit,
-    overlays: &mut Vec<El>,
-    detail: &SecretDetailDto,
-    vault_id: Id,
-    secret_id: Id,
-) -> El {
-    let linked_id = s.backend.linked_passphrase_secret_id(detail);
-    let candidates = s.backend.passphrase_secret_candidates();
-    let mut labels = vec!["(No linked passphrase secret)".to_owned()];
-    let mut ids: Vec<Option<Id>> = vec![None];
-    for cand in candidates {
-        if cand.id == secret_id {
-            continue;
-        }
-        let title = cand.title.as_deref().unwrap_or(&cand.path);
-        labels.push(format!("{title} ({})", cand.path));
-        ids.push(Some(cand.id));
-    }
-    let current_idx = ids.iter().position(|id| *id == linked_id).unwrap_or(0);
-    let current_lbl = labels[current_idx].clone();
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let labels_for_choose = labels.clone();
-    let ids_for_choose = ids.clone();
-
-    let mut r = row().w_full().gap(8.0).items_end().flex_wrap().child(
-        Field::new()
-            .label("Linked Passphrase Secret")
-            .control(
-                Select::new("detail-passphrase-link-select", &label_refs)
-                    .label("Linked Passphrase Secret")
-                    .current(Some(current_lbl.as_str()))
-                    .appearance(SelectAppearance::Field)
-                    .width(260.0)
-                    .open(s.open_dropdown == OpenDropdown::DetailPassphraseSecret)
-                    .on_toggle(|s: &mut DesktopApp| {
-                        s.open_dropdown = if s.open_dropdown == OpenDropdown::DetailPassphraseSecret
-                        {
-                            OpenDropdown::None
-                        } else {
-                            OpenDropdown::DetailPassphraseSecret
-                        };
-                    })
-                    .on_close(|s: &mut DesktopApp| {
-                        if s.open_dropdown == OpenDropdown::DetailPassphraseSecret {
-                            s.open_dropdown = OpenDropdown::None;
-                        }
-                    })
-                    .on_choose(move |s: &mut DesktopApp, val: &str, _| {
-                        let chosen = labels_for_choose
-                            .iter()
-                            .position(|l| l == val)
-                            .and_then(|pos| ids_for_choose[pos]);
-                        s.link_selected_passphrase_secret(vault_id, secret_id, chosen);
-                        s.open_dropdown = OpenDropdown::None;
-                    })
-                    .build(k, overlays),
-            )
-            .build(k)
-            .w(260.0),
-    );
-
-    if let Some(pid) = linked_id {
-        r = r.child(
-            Button::new("Open Secret")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Mini)
-                .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, pid))
-                .build(k)
-                .key("open-linked-passphrase-btn"),
-        );
-    }
-    r
-}
-
-fn build_login_otp_card(s: &DesktopApp, k: &Kit) -> El {
-    let c = &k.c;
-    let is_remote = s.backend.is_remote_mode();
-    let mut otp_panel = col()
-        .key("otp-panel")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text("One-Time Passwords (TOTP / HOTP)")
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("Compute TOTP")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(is_remote)
-                        .on_press(|s: &mut DesktopApp| s.compute_selected_totp())
-                        .build(k)
-                        .key("compute-totp-btn"),
-                )
-                .child(
-                    Button::new("Next HOTP")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(is_remote)
-                        .on_press(|s: &mut DesktopApp| s.advance_selected_hotp())
-                        .build(k)
-                        .key("advance-hotp-btn"),
-                ),
-        );
-    if is_remote {
-        otp_panel = otp_panel.child(
-            text("Live TOTP/HOTP computation requires Local/Daemon mode (click Reveal Secret to inspect OTP parameters).")
-                .font(k.ty.small)
-                .color(c.text_muted),
-        );
-    }
-
-    if let Some(totp) = s.backend.totp_code() {
-        otp_panel = otp_panel.child(
-            row()
-                .key("totp-code-box")
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(secure_revealed_text(
-                            totp.code.as_str(),
-                            "Live TOTP Code",
-                            k.ty.body.mono(),
-                            c.text_base,
-                        ))
-                        .child(
-                            text(s.backend.totp_ttl_label())
-                                .font(k.ty.small)
-                                .color(c.text_muted),
-                        ),
-                )
-                .child(
-                    Button::new("Copy TOTP")
-                        .icon(&glyphs::COPY)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
-                            if let Some(t) = s.backend.totp_code().map(|c| c.code.clone()) {
-                                s.copy_secret_with_ttl(
-                                    tx,
-                                    &t,
-                                    "TOTP code copied to clipboard (30s).",
-                                );
-                            }
-                        })
-                        .build(k)
-                        .key("copy-totp-btn"),
-                ),
-        );
-    }
-
-    if let Some(hotp) = s.backend.hotp_code() {
-        otp_panel = otp_panel.child(
-            row()
-                .key("hotp-code-box")
-                .w_full()
-                .padding(8.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(secure_revealed_text(
-                            hotp.as_str(),
-                            "Live HOTP Code",
-                            k.ty.body.mono(),
-                            c.text_base,
-                        ))
-                        .child(
-                            text("HOTP counter advanced on server/vault")
-                                .font(k.ty.small)
-                                .color(c.text_muted),
-                        ),
-                )
-                .child(
-                    Button::new("Copy HOTP")
-                        .icon(&glyphs::COPY)
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
-                            if let Some(h) = s.backend.hotp_code().cloned() {
-                                s.copy_secret_with_ttl(
-                                    tx,
-                                    &h,
-                                    "HOTP code copied to clipboard (30s).",
-                                );
-                            }
-                        })
-                        .build(k)
-                        .key("copy-hotp-btn"),
-                ),
-        );
-    }
-
-    otp_panel
-}
-
-fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) -> El {
-    let c = &k.c;
-    let vault_id = detail.secret.vault_id;
-    let login_id = detail.secret.id;
-    let linked_ids = s.backend.linked_login_passkey_ids(detail);
-
-    let is_remote = s.backend.is_remote_mode();
-    let mut card = col()
-        .key("login-passkeys-card")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text("Passkeys Linked to This Login")
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .wrap()
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("+ Create & Link Passkey")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Mini)
-                        .disabled(is_remote)
-                        .on_press(move |s: &mut DesktopApp| {
-                            s.passkey_modal = PasskeyLinkModalState::default();
-                            s.active_modal = ActiveModal::CreateAndLinkPasskey { login_id };
-                        })
-                        .build(k)
-                        .key("create-link-passkey-btn"),
-                )
-                .child(
-                    Button::new("Link Existing Passkey")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Mini)
-                        .disabled(is_remote)
-                        .on_press(move |s: &mut DesktopApp| {
-                            s.passkey_modal = PasskeyLinkModalState::default();
-                            s.active_modal = ActiveModal::LinkExistingPasskey { login_id };
-                        })
-                        .build(k)
-                        .key("link-existing-passkey-btn"),
-                ),
-        );
-
-    if linked_ids.is_empty() {
-        card = card.child(
-            text("No passkeys linked to this login yet.")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    } else {
-        for pk_id in linked_ids {
-            let pk_summary = s
-                .backend
-                .all_vault_secrets()
-                .iter()
-                .find(|item| item.id == pk_id);
-            let label = pk_summary
-                .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
-                .unwrap_or("Passkey");
-            let path = pk_summary.map(|item| item.path.as_str()).unwrap_or("");
-            card = card.child(
-                row()
-                    .key(format!("linked-passkey-{pk_id}"))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_base)
-                    .child(render_entry_icon(
-                        s,
-                        Some("passkey"),
-                        "passkey",
-                        14.0,
-                        c.text_base,
-                    ))
-                    .child(
-                        text(format!("{label} ({path})"))
-                            .font(k.ty.small_medium)
-                            .color(c.text_base)
-                            .grow(1.0)
-                            .truncate(),
-                    )
-                    .child(
-                        Button::new("Open")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, pk_id))
-                            .build(k)
-                            .key(format!("open-linked-passkey-{pk_id}")),
-                    )
-                    .child(
-                        Button::new("Unlink")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| {
-                                s.unlink_secret_link_action(
-                                    vault_id,
-                                    login_id,
-                                    pk_id,
-                                    SecretLinkKind::LoginPasskey,
-                                );
-                            })
-                            .build(k)
-                            .key(format!("unlink-passkey-{pk_id}")),
-                    ),
-            );
-        }
-    }
-
-    card
-}
-
-fn build_passkey_linked_logins_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) -> El {
-    let c = &k.c;
-    let vault_id = detail.secret.vault_id;
-    let passkey_id = detail.secret.id;
-    let linked_ids = s.backend.linked_passkey_login_ids(detail);
-
-    let mut card = col()
-        .key("passkey-linked-logins-card")
-        .w_full()
-        .padding(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(
-            text("Logins Linked to This Passkey")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        );
-
-    if linked_ids.is_empty() {
-        card = card.child(
-            text("No logins linked to this passkey yet.")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    } else {
-        for login_id in linked_ids {
-            let login_summary = s
-                .backend
-                .all_vault_secrets()
-                .iter()
-                .find(|item| item.id == login_id);
-            let label = login_summary
-                .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
-                .unwrap_or("Login");
-            let path = login_summary.map(|item| item.path.as_str()).unwrap_or("");
-            card = card.child(
-                row()
-                    .key(format!("linked-login-{login_id}"))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .radius(k.radius.sm)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_base)
-                    .child(render_entry_icon(
-                        s,
-                        Some("login"),
-                        "login",
-                        14.0,
-                        c.text_base,
-                    ))
-                    .child(
-                        text(format!("{label} ({path})"))
-                            .font(k.ty.small_medium)
-                            .color(c.text_base)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        Button::new("Open")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, login_id))
-                            .build(k)
-                            .key(format!("open-linked-login-{login_id}")),
-                    )
-                    .child(
-                        Button::new("Unlink")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| {
-                                s.unlink_secret_link_action(
-                                    vault_id,
-                                    login_id,
-                                    passkey_id,
-                                    SecretLinkKind::LoginPasskey,
-                                );
-                            })
-                            .build(k)
-                            .key(format!("unlink-login-passkey-{login_id}")),
-                    ),
-            );
-        }
-    }
-
-    card
-}
-
-fn render_revealed_payload_card(
-    _s: &DesktopApp,
-    k: &Kit,
-    revealed: &RevealedSecret,
-    is_revoked_key: bool,
-) -> El {
-    let c = &k.c;
-    let body_font = match revealed.secret_kind {
-        VaultSecretKind::Note => k.ty.body,
-        _ => k.ty.body.mono(),
+    let Some(detail) = s.backend.selected_detail() else {
+        return col().w_full();
     };
-
-    let mut box_col = col()
-        .key("revealed-payload-box")
+    let secret_id = detail.secret.id;
+    let mut section = col()
         .w_full()
-        .padding(12.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_02)
-        .border(1.0, c.warning.border);
-
-    match &revealed.payload {
-        RevealedPayload::SecretOpaque { .. } | RevealedPayload::SecretKv { .. } => {
-            if let RevealedPayload::SecretKv { fields } = &revealed.payload {
-                for (idx, field) in fields.iter().enumerate() {
-                    let val_copy = SecretText::from_utf8(field.value.expose()).unwrap_or_default();
-                    let label_copy = field.name.clone();
-                    box_col = box_col.child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(format!("{}:", field.name))
-                                    .font(k.ty.small_medium)
-                                    .color(c.text_muted)
-                                    .w(110.0),
-                            )
-                            .child(
-                                secure_revealed_text(
-                                    val_copy.as_str(),
-                                    &field.name,
-                                    k.ty.body.mono(),
-                                    c.text_base,
-                                )
-                                .grow(1.0),
-                            )
-                            .child(
-                                Button::new("Copy")
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                        s.copy_secret_with_ttl(
-                                            tx,
-                                            &val_copy,
-                                            &format!("Copied '{label_copy}' to clipboard (30s)."),
-                                        );
-                                    })
-                                    .build(k)
-                                    .key(format!("copy-secret-field-{idx}")),
-                            ),
-                    );
-                }
-            } else {
-                box_col = box_col.child(secure_revealed_text(
-                    revealed.as_display_text(),
-                    "Revealed secret payload",
-                    body_font,
-                    c.text_base,
-                ));
-            }
-            for (idx, u) in revealed.secret_urls.iter().enumerate() {
-                let u_copy = u.clone();
-                box_col = box_col.child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text(format!("URL {}:", idx + 1))
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted),
-                        )
-                        .child(
-                            secure_revealed_text(
-                                u.as_str(),
-                                &format!("URL {}", idx + 1),
-                                k.ty.small,
-                                c.text_base,
-                            )
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                        )
-                        .child(
-                            Button::new("Copy URL")
-                                .variant(ButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_secret_with_ttl(
-                                        tx,
-                                        &u_copy,
-                                        "URL copied to clipboard (30s).",
-                                    );
-                                })
-                                .build(k)
-                                .key(format!("copy-secret-url-{idx}")),
-                        ),
-                );
-            }
-            if !revealed.secret_notes.as_str().is_empty() {
-                box_col = box_col.child(secure_revealed_text(
-                    revealed.secret_notes.as_str(),
-                    "Secret notes",
-                    k.ty.body,
-                    c.text_base,
-                ));
-            }
-        }
-        RevealedPayload::Login {
-            username,
-            password,
-            urls,
-            notes,
-            ..
-        } => {
-            let user_copy = username.clone();
-            let pw_copy = password.clone();
-            box_col = box_col
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text("Username:")
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted)
-                                .w(100.0),
-                        )
-                        .child(
-                            secure_revealed_text(
-                                username.as_str(),
-                                "Login username",
-                                k.ty.body.mono(),
-                                c.text_base,
-                            )
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                        )
-                        .child(
-                            Button::new("Copy User")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_secret_with_ttl(
-                                        tx,
-                                        &user_copy,
-                                        "Username copied (30s).",
-                                    );
-                                })
-                                .build(k)
-                                .key("copy-login-user-btn"),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text("Password:")
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted)
-                                .w(100.0),
-                        )
-                        .child(
-                            secure_revealed_text(
-                                password.as_str(),
-                                "Login password",
-                                k.ty.body.mono(),
-                                c.text_base,
-                            )
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                        )
-                        .child(
-                            Button::new("Copy Password")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_secret_with_ttl(tx, &pw_copy, "Password copied (30s).");
-                                })
-                                .build(k)
-                                .key("copy-login-password-btn"),
-                        ),
-                );
-            for (idx, u) in urls.iter().enumerate() {
-                let u_copy = u.clone();
-                box_col = box_col.child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .flex_wrap()
-                        .child(
-                            text(format!("Website {}:", idx + 1))
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted),
-                        )
-                        .child(
-                            secure_revealed_text(
-                                u.as_str(),
-                                &format!("Website {}", idx + 1),
-                                k.ty.small,
-                                c.text_base,
-                            )
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                        )
-                        .child(
-                            Button::new("Copy URL")
-                                .variant(ButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Mini)
-                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_secret_with_ttl(
-                                        tx,
-                                        &u_copy,
-                                        "URL copied to clipboard (30s).",
-                                    );
-                                })
-                                .build(k)
-                                .key(format!("copy-login-url-{idx}")),
-                        ),
-                );
-            }
-            if !notes.as_str().is_empty() {
-                box_col = box_col.child(secure_revealed_text(
-                    notes.as_str(),
-                    "Login notes",
-                    k.ty.body,
-                    c.text_base,
-                ));
-            }
-        }
-        RevealedPayload::Key { .. } => {
-            if is_revoked_key {
-                box_col = box_col.child(
-                    text("Private key display suppressed (key revoked).")
-                        .font(k.ty.small_medium)
-                        .color(c.danger.fg),
-                );
-            } else if let Some(priv_txt) = revealed.private_key_display() {
-                let priv_copy = priv_txt.clone();
-                box_col = box_col
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .child(
-                                text("Private Key Material")
-                                    .font(k.ty.small_medium)
-                                    .color(c.text_muted)
-                                    .grow(1.0),
-                            )
-                            .child(
-                                Button::new("Copy Private Key (30s)")
-                                    .icon(&glyphs::COPY)
-                                    .variant(ButtonVariant::Outline)
-                                    .control_size(ControlSize::Mini)
-                                    .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                        s.copy_secret_with_ttl(
-                                            tx,
-                                            &priv_copy,
-                                            "Private key copied to clipboard (30s).",
-                                        );
-                                    })
-                                    .build(k)
-                                    .key("copy-private-key-btn"),
-                            ),
-                    )
-                    .child(secure_revealed_text(
-                        priv_txt.as_str(),
-                        "Revealed private key material",
-                        k.ty.small.mono(),
-                        c.text_base,
-                    ));
-            } else {
-                box_col = box_col.child(secure_revealed_text(
-                    revealed.as_display_text(),
-                    "Revealed key payload",
-                    body_font,
-                    c.text_base,
-                ));
-            }
-        }
-        _ => {
-            box_col = box_col.child(secure_revealed_text(
-                revealed.as_display_text(),
-                "Revealed secret payload",
-                body_font,
-                c.text_base,
-            ));
-        }
-    }
-
-    box_col
-}
-
-fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
-    let c = &k.c;
-    let is_remote = s.backend.is_remote_mode();
-    let mut tags_row = row().w_full().gap(6.0).center_y().flex_wrap();
-    if s.backend.selected_secret_tags().is_empty() {
-        tags_row = tags_row.child(text("No KV tags").font(k.ty.small).color(c.text_faint));
-    } else {
-        for tag in s.backend.selected_secret_tags() {
-            let tk = tag.tag_key.clone();
-            let label = match &tag.tag_value {
-                Some(v) if !v.is_empty() => format!("{}={v}", tag.tag_key),
-                _ => tag.tag_key.clone(),
-            };
-            tags_row = tags_row.child(
-                Button::new(format!("{label} ×"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Mini)
-                    .disabled(is_remote)
-                    .on_press(move |s: &mut DesktopApp| {
-                        s.remove_kv_tag_from_selected_secret(&tk);
-                    })
-                    .build(k)
-                    .key(format!("remove-tag-{}", tag.tag_key)),
-            );
-        }
-    }
-
-    let mut card = col()
-        .key("detail-tags-card")
-        .w_full()
-        .py(14.0)
-        .gap(8.0)
-        .fill(c.layer_01.alpha(0.20))
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(text("KV Tags").font(k.ty.ui_medium).color(c.text_base))
-        .child(tags_row)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    TextInput::new(&s.detail_tag_key_edit)
-                        .placeholder("Tag key")
-                        .width(Some(140.0))
-                        .on_edit(|s: &mut DesktopApp| &mut s.detail_tag_key_edit)
-                        .build(k)
-                        .key("detail-tag-key-input"),
-                )
-                .child(
-                    TextInput::new(&s.detail_tag_value_edit)
-                        .placeholder("Value (optional)")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.detail_tag_value_edit)
-                        .build(k)
-                        .key("detail-tag-value-input")
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(100.0),
-                )
-                .child(
-                    Button::new("Add Tag")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(is_remote)
-                        .on_press(|s: &mut DesktopApp| s.add_kv_tag_to_selected_secret())
-                        .build(k)
-                        .key("add-kv-tag-btn"),
-                ),
-        );
-    if is_remote {
-        card = card.child(
-            text("KV tag edits require local mode.")
+        .child(section_heading(k, "Custom Fields"));
+    if detail.fields.is_empty() {
+        section = section.child(
+            text("No custom fields.")
                 .font(k.ty.small)
                 .color(c.text_faint),
         );
     }
-    card
-}
-
-fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
-    let c = &k.c;
-    let is_remote = s.backend.is_remote_mode();
-    let mut card = col()
-        .key("detail-custom-fields-card")
-        .w_full()
-        .py(14.0)
-        .gap(8.0)
-        .fill(c.layer_01.alpha(0.20))
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(
-            text("Encrypted Custom Fields")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        );
-
-    if is_revealed && let Some(rev) = s.backend.revealed() {
-        if rev.custom_fields.is_empty() {
-            card = card.child(
-                text("No custom fields on this version.")
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            );
-        } else {
-            for cf in &rev.custom_fields {
-                let name_owned = cf.name.clone();
-                let copy_txt = cf.copyable_text();
-                let is_hidden = cf.kind == CustomFieldKind::Hidden;
-                let show_plain = !is_hidden || s.revealed_hidden_fields.contains(&cf.name);
-                let mut r = row()
-                    .key(format!("custom-field-{}", cf.name))
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        Badge::new(if is_hidden { "Hidden" } else { "Text" })
-                            .variant(BadgeVariant::Subtle)
-                            .build(k),
-                    )
-                    .child(
-                        text(format!("{}:", cf.name))
-                            .font(k.ty.small_medium)
-                            .color(c.text_muted)
-                            .w(110.0),
-                    )
-                    .child(if show_plain {
-                        secure_revealed_text(
-                            cf.as_display_text(),
-                            &cf.name,
-                            k.ty.small.mono(),
-                            c.text_base,
-                        )
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
+    let revealed_id = s
+        .backend
+        .revealed()
+        .filter(|r| r.secret_id == secret_id)
+        .map(|r| r.secret_id);
+    for field in &detail.fields {
+        let name = field.name.clone();
+        let label = field.label.clone().unwrap_or_else(|| field.name.clone());
+        let mut row_col = col().w_full().gap(3.0).child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(text(label).font(k.ty.small_medium).color(c.text_base))
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        field.name,
+                        field_type_label(field.type_hint)
+                    ))
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted),
+                )
+                .child(
+                    text(if field.encrypted || field.type_hint.must_be_sealed() {
+                        "Encrypted"
                     } else {
-                        text("••••••••••••")
-                            .font(k.ty.small.mono())
-                            .color(c.text_muted)
-                            .grow(1.0)
-                    });
-                if is_hidden {
-                    let toggle_name = cf.name.clone();
-                    r = r.child(
-                        Button::new(if show_plain { "Hide" } else { "Show" })
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Mini)
-                            .on_press(move |s: &mut DesktopApp| {
-                                if !s.revealed_hidden_fields.remove(&toggle_name) {
-                                    s.revealed_hidden_fields.insert(toggle_name.clone());
-                                }
-                            })
-                            .build(k)
-                            .key(format!("toggle-cf-{}", cf.name)),
-                    );
-                }
-                if let Some(sec) = copy_txt {
-                    let lbl = cf.name.clone();
-                    r = r.child(
-                        Button::new("Copy")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Mini)
-                            .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                s.copy_secret_with_ttl(
-                                    tx,
-                                    &sec,
-                                    &format!("Copied custom field '{lbl}' (30s)."),
-                                );
-                            })
-                            .build(k)
-                            .key(format!("copy-cf-{}", cf.name)),
-                    );
-                }
-                r = r.child(
+                        "Plaintext"
+                    })
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+                )
+                .child(el().grow(1.0))
+                .child(
                     Button::new("Remove")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
-                        .disabled(is_remote)
-                        .on_press(move |s: &mut DesktopApp| {
-                            s.remove_custom_field_from_selected_secret(&name_owned);
+                        .on_press({
+                            let name = name.clone();
+                            move |s: &mut DesktopApp| s.delete_custom_field_action(&name)
                         })
                         .build(k)
-                        .key(format!("remove-cf-{}", cf.name)),
-                );
-                card = card.child(r);
-            }
-        }
-    } else {
-        card = card.child(
-            text("Reveal entry to inspect custom fields, or add one below.")
-                .font(k.ty.small)
-                .color(c.text_faint),
+                        .key(format!("detail-field-remove-{name}")),
+                ),
         );
+        if field.type_hint == FieldTypeHint::Passkey {
+            // Never render raw passkey JSON (contains private material).
+            if let Some(rev) = s.backend.revealed().filter(|r| r.secret_id == secret_id)
+                && let Some(pk) = rev.passkey_json()
+            {
+                for key in ["rp_id", "rp_name", "user_name"] {
+                    if let Some(v) = pk.get(key).and_then(serde_json::Value::as_str) {
+                        row_col = row_col.child(meta_row(k, key, v));
+                    }
+                }
+            }
+            row_col = row_col.child(
+                text("Private key material is sealed and is not shown.")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        } else if let Some(rev) = s.backend.revealed().filter(|r| r.secret_id == secret_id) {
+            if let Some(fv) = rev.field(&field.name) {
+                let hidden = field.encrypted && s.revealed_hidden_fields.contains(&field.name);
+                if hidden {
+                    row_col = row_col.child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text("••••••••").font(k.ty.body.mono()).color(c.text_muted))
+                            .child(
+                                Button::new("Show")
+                                    .variant(ButtonVariant::GhostMuted)
+                                    .control_size(ControlSize::Mini)
+                                    .on_press({
+                                        let n = field.name.clone();
+                                        move |s: &mut DesktopApp| {
+                                            s.revealed_hidden_fields.remove(&n);
+                                        }
+                                    })
+                                    .build(k)
+                                    .key(format!("detail-field-show-{name}")),
+                            ),
+                    );
+                } else {
+                    let copy_text = fv.copyable_text();
+                    let mut actions = row().gap(8.0).flex_wrap();
+                    if let Some(txt) = copy_text {
+                        actions = actions.child(
+                            Button::new("Copy (30s)")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Mini)
+                                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                                    s.copy_secret_with_ttl(
+                                        tx,
+                                        &txt,
+                                        "Field copied to clipboard (30s).",
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("detail-field-copy-{name}")),
+                        );
+                    }
+                    if field.encrypted {
+                        let n = field.name.clone();
+                        actions = actions.child(
+                            Button::new("Hide")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Mini)
+                                .on_press(move |s: &mut DesktopApp| {
+                                    s.revealed_hidden_fields.insert(n.clone());
+                                })
+                                .build(k)
+                                .key(format!("detail-field-hide-{name}")),
+                        );
+                    }
+                    row_col = row_col
+                        .child(secure_revealed_text(
+                            fv.as_display_text(),
+                            &format!("Field {name}"),
+                            k.ty.ui,
+                            c.text_base,
+                        ))
+                        .child(actions);
+                }
+            } else {
+                row_col =
+                    row_col.child(text("••••••••").font(k.ty.body.mono()).color(c.text_muted));
+            }
+        } else {
+            row_col = row_col.child(text("••••••••").font(k.ty.body.mono()).color(c.text_muted));
+        }
+        let _ = revealed_id;
+        section = section.child(row_col);
     }
 
-    card = card.child(
+    section.child(
         row()
             .w_full()
-            .gap(6.0)
+            .gap(8.0)
             .center_y()
             .flex_wrap()
             .child(
                 TextInput::new(&s.custom_field_name_edit)
-                    .placeholder("Field name")
-                    .width(Some(140.0))
+                    .label("New field name")
+                    .placeholder("field_name")
+                    .width(Some(150.0))
                     .on_edit(|s: &mut DesktopApp| &mut s.custom_field_name_edit)
                     .build(k)
-                    .key("custom-field-name-input"),
+                    .key("detail-add-field-name"),
             )
             .child(
                 TextInput::new(&s.custom_field_value_edit)
-                    .placeholder("Field value")
+                    .label("New field value")
+                    .placeholder("Value")
                     .secure()
                     .width(None)
                     .on_edit(|s: &mut DesktopApp| &mut s.custom_field_value_edit)
                     .build(k)
-                    .key("custom-field-value-input")
+                    .key("detail-add-field-value")
                     .grow(1.0)
-                    .shrink()
-                    .min_w(100.0),
+                    .shrink(),
             )
             .child(
-                Checkbox::new(s.custom_field_hidden)
-                    .label("Hidden")
+                Checkbox::new(s.custom_field_encrypted)
+                    .label("Encrypted")
                     .on_toggle(|s: &mut DesktopApp| {
-                        s.custom_field_hidden = !s.custom_field_hidden;
+                        s.custom_field_encrypted = !s.custom_field_encrypted;
                     })
                     .build(k)
-                    .key("custom-field-hidden-chk"),
+                    .key("detail-add-field-encrypted"),
             )
             .child(
                 Button::new("Add Field")
                     .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(is_remote)
-                    .on_press(|s: &mut DesktopApp| s.add_custom_field_to_selected_secret())
+                    .on_press(|s: &mut DesktopApp| s.add_custom_field_action())
                     .build(k)
-                    .key("add-custom-field-btn"),
-            ),
-    );
-    if is_remote {
-        card = card.child(
-            text("In-place custom field edits require local mode (use New Version to update payload).")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    }
-    card
-}
-
-fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> El {
-    let c = &k.c;
-    let has_local = s.backend.has_direct_local_client();
-    let mut icon_row = row().w_full().gap(4.0).center_y().flex_wrap();
-    for slug in BUILTIN_ICONS.iter().take(8) {
-        let slug_owned = (*slug).to_owned();
-        let active = active_icon == Some(*slug);
-        icon_row = icon_row.child(
-            Button::new(*slug)
-                .chip(active)
-                .disabled(!has_local)
-                .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&slug_owned)))
-                .build(k)
-                .key(format!("entry-icon-{slug}")),
-        );
-    }
-    for ic in s
-        .backend
-        .icons()
-        .iter()
-        .filter(|i| i.kind == VaultIconKind::CustomPng)
-    {
-        let id_owned = ic.id.clone();
-        let active = active_icon == Some(ic.id.as_str());
-        icon_row = icon_row.child(
-            Button::new(ic.id.as_str())
-                .chip(active)
-                .disabled(!has_local)
-                .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&id_owned)))
-                .build(k)
-                .key(format!("entry-custom-icon-{}", ic.id)),
-        );
-    }
-
-    let mut card = col()
-        .w_full()
-        .py(14.0)
-        .gap(6.0)
-        .fill(c.layer_01.alpha(0.20))
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(
-            text("Entry Icon")
-                .font(k.ty.small_medium)
-                .color(c.text_muted),
-        )
-        .child(icon_row);
-    if !has_local {
-        card = card.child(
-            text("Entry icon updates require direct local unlock.")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    }
-    card
-}
-
-fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
-    let c = &k.c;
-    let mut card = col()
-        .key("attachments-card")
-        .w_full()
-        .py(14.0)
-        .gap(8.0)
-        .fill(c.layer_01.alpha(0.20))
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(
-            text("Encrypted Attachments (<= 2 MiB)")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        );
-
-    for att in s.backend.selected_attachments() {
-        let aid = att.id;
-        card = card.child(
-            row()
-                .key(format!("attachment-{aid}"))
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(secure_revealed_text(
-                    att.filename.as_str(),
-                    "Attachment filename",
-                    k.ty.small.mono(),
-                    c.text_base,
-                ))
-                .child(
-                    Badge::new(format!("{} B", att.byte_len))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                )
-                .child(
-                    Button::new("Export")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.export_attachment_to_path(aid))
-                        .build(k)
-                        .key(format!("export-att-{aid}")),
-                )
-                .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Mini)
-                        .on_press(move |s: &mut DesktopApp| s.delete_attachment_by_id(aid))
-                        .build(k)
-                        .key(format!("delete-att-{aid}")),
-                ),
-        );
-    }
-
-    card.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(
-                TextInput::new(&s.attachment_src_path_edit)
-                    .placeholder("File path to attach…")
-                    .width(None)
-                    .on_edit(|s: &mut DesktopApp| &mut s.attachment_src_path_edit)
-                    .build(k)
-                    .key("attachment-src-input")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(120.0),
-            )
-            .child(
-                TextInput::new(&s.attachment_export_path_edit)
-                    .placeholder("Export destination path…")
-                    .width(None)
-                    .on_edit(|s: &mut DesktopApp| &mut s.attachment_export_path_edit)
-                    .build(k)
-                    .key("attachment-export-input")
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(120.0),
-            )
-            .child(
-                Button::new("Attach File")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut DesktopApp| s.attach_file_to_selected_secret())
-                    .build(k)
-                    .key("attach-file-btn"),
+                    .key("detail-add-field-btn"),
             ),
     )
 }
 
-fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) -> El {
+fn build_otp_section(s: &DesktopApp, k: &Kit, detail: &vaelguard_core::api::SecretDetailDto) -> El {
     let c = &k.c;
-    let vault_id = detail.secret.vault_id;
-    let secret_id = detail.secret.id;
-    let current_ver = detail.secret.current_version_num;
-    let is_revoked_key = detail
-        .key_meta
-        .as_ref()
-        .is_some_and(|km| km.revoked_at.is_some());
-
-    let mut card = col()
-        .key("version-history-card")
+    let has_totp = detail
+        .fields
+        .iter()
+        .any(|f| f.type_hint == FieldTypeHint::Totp);
+    let has_hotp = detail
+        .fields
+        .iter()
+        .any(|f| f.type_hint == FieldTypeHint::Hotp);
+    if !has_totp && !has_hotp {
+        return col().w_full();
+    }
+    let mut section = col()
         .w_full()
-        .py(14.0)
         .gap(8.0)
-        .fill(c.layer_01.alpha(0.20))
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
-        .child(
-            text(format!(
-                "Version History ({})",
-                s.backend.selected_versions().len()
+        .child(section_heading(k, "One-Time Codes"));
+    let mut actions = row().gap(8.0).flex_wrap();
+    if has_totp {
+        actions = actions.child(
+            Button::new("Compute TOTP")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut DesktopApp| s.compute_totp_action())
+                .build(k)
+                .key("detail-totp-btn"),
+        );
+    }
+    if has_hotp {
+        actions = actions.child(
+            Button::new("Advance HOTP")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut DesktopApp| s.advance_hotp_action())
+                .build(k)
+                .key("detail-hotp-btn"),
+        );
+    }
+    section = section.child(actions);
+    if let Some(totp) = s.backend.totp_code() {
+        let remaining = s.backend.totp_remaining_secs();
+        let ttl_text = remaining.map_or_else(
+            || s.backend.totp_ttl_label().to_owned(),
+            |secs| format!("expires in {secs}s"),
+        );
+        section = section
+            .child(secure_revealed_text(
+                totp.code.as_str(),
+                "TOTP code",
+                k.ty.body.mono(),
+                c.text_base,
             ))
-            .font(k.ty.ui_medium)
-            .color(c.text_base),
-        );
+            .child(text(ttl_text).font(k.ty.small.mono()).color(c.text_muted));
+    }
+    if let Some(hotp) = s.backend.hotp_code() {
+        section = section.child(secure_revealed_text(
+            hotp.as_str(),
+            "HOTP code",
+            k.ty.body.mono(),
+            c.text_base,
+        ));
+    }
+    section
+}
 
-    if s.backend.selected_versions().is_empty() {
-        card = card.child(
-            text("No version history recorded.")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-    } else {
-        for v in s.backend.selected_versions() {
-            let vnum = v.version_num;
-            let is_current = vnum == current_ver;
-            let mut r = row()
-                .key(format!("version-row-{vnum}"))
+fn build_tags_section(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut section = col().w_full().gap(8.0).child(section_heading(k, "Tags"));
+    let tags = s.backend.selected_secret_tags().to_vec();
+    if tags.is_empty() {
+        section = section.child(text("No tags.").font(k.ty.small).color(c.text_faint));
+    }
+    for tag in &tags {
+        let pair = tag.as_pair();
+        let tag_owned = tag.clone();
+        section = section.child(
+            row()
                 .w_full()
-                .padding(6.0)
-                .gap(6.0)
+                .gap(8.0)
                 .center_y()
-                .flex_wrap()
-                .fill(c.layer_01.alpha(0.30))
                 .child(
-                    Badge::new(format!("v{vnum}"))
-                        .variant(if is_current {
-                            BadgeVariant::Accent
-                        } else {
-                            BadgeVariant::Neutral
-                        })
-                        .build(k),
-                );
-            if is_current {
-                r = r.child(Badge::new("Current").variant(BadgeVariant::Subtle).build(k));
-            }
-            r = r
-                .child(
-                    text(v.created_at.as_str())
+                    text(pair.clone())
                         .font(k.ty.small.mono())
-                        .color(c.text_muted)
+                        .color(c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.remove_tag_action(&tag_owned))
+                        .build(k)
+                        .key(format!("detail-tag-remove-{pair}")),
+                ),
+        );
+    }
+    section.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.detail_tag_key_edit)
+                    .label("Tag key")
+                    .placeholder("key")
+                    .width(Some(140.0))
+                    .on_edit(|s: &mut DesktopApp| &mut s.detail_tag_key_edit)
+                    .build(k)
+                    .key("detail-tag-key-input"),
+            )
+            .child(
+                TextInput::new(&s.detail_tag_value_edit)
+                    .label("Tag value")
+                    .placeholder("value")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.detail_tag_value_edit)
+                    .build(k)
+                    .key("detail-tag-value-input")
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                Button::new("Add Tag")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut DesktopApp| s.add_tag_action())
+                    .build(k)
+                    .key("detail-add-tag-btn"),
+            ),
+    )
+}
+
+fn build_attachments_section(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut section = col()
+        .w_full()
+        .gap(8.0)
+        .child(section_heading(k, "Attachments"));
+    let attachments = s.backend.selected_attachments().to_vec();
+    if attachments.is_empty() {
+        section = section.child(text("No attachments.").font(k.ty.small).color(c.text_faint));
+    }
+    for att in &attachments {
+        let att_id = att.attachment_id;
+        let label = att.filename.clone().unwrap_or_else(|| att.name.clone());
+        let media = att.media_type.clone().unwrap_or_default();
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .truncate(),
+                        .child(
+                            text(label.clone())
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} bytes{}",
+                                att.byte_len,
+                                if media.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {media}")
+                                }
+                            ))
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted)
+                            .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    Button::new("Export")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.export_attachment_action(att_id))
+                        .build(k)
+                        .key(format!("detail-attachment-export-{att_id}")),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.delete_attachment_action(att_id))
+                        .build(k)
+                        .key(format!("detail-attachment-delete-{att_id}")),
+                ),
+        );
+    }
+    section.child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.attachment_src_path_edit)
+                            .label("Attachment file path")
+                            .placeholder("/path/to/file")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.attachment_src_path_edit)
+                            .build(k)
+                            .key("detail-attachment-src-input")
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        TextInput::new(&s.attachment_export_path_edit)
+                            .label("Export destination path")
+                            .placeholder("/path/to/save")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.attachment_export_path_edit)
+                            .build(k)
+                            .key("detail-attachment-export-input")
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.attachment_content_type_edit)
+                            .label("Content type")
+                            .width(Some(220.0))
+                            .on_edit(|s: &mut DesktopApp| &mut s.attachment_content_type_edit)
+                            .build(k)
+                            .key("detail-attachment-type-input"),
+                    )
+                    .child(
+                        Button::new("Attach File")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut DesktopApp| s.attach_file_action())
+                            .build(k)
+                            .key("detail-attachment-attach-btn"),
+                    ),
+            ),
+    )
+}
+
+fn build_versions_section(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(detail) = s.backend.selected_detail() else {
+        return col().w_full();
+    };
+    let secret_id = detail.secret.id;
+    let mut section = col()
+        .w_full()
+        .gap(8.0)
+        .child(section_heading(k, "Version History"));
+    let versions = s.backend.selected_versions().to_vec();
+    if versions.is_empty() {
+        section = section.child(
+            text("No version history.")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    for v in &versions {
+        let row_version = v.row_version;
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("v{row_version} · {}", v.recorded_at))
+                        .font(k.ty.small.mono())
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .truncate()
+                        .a11y_hidden(),
                 )
                 .child(
                     Button::new("Inspect")
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
-                        .disabled(is_revoked_key)
                         .on_press(move |s: &mut DesktopApp| {
-                            s.inspect_version_action(vault_id, secret_id, vnum);
+                            s.inspect_version_action(secret_id, row_version);
                         })
                         .build(k)
-                        .key(format!("inspect-version-{vnum}")),
+                        .key(format!("detail-version-inspect-{row_version}")),
                 )
                 .child(
-                    Button::new("Copy")
-                        .variant(ButtonVariant::Outline)
+                    Button::new("Copy (30s)")
+                        .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
-                        .disabled(is_revoked_key)
                         .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                            s.copy_version_action(vault_id, secret_id, vnum, tx);
+                            s.copy_version_action(secret_id, row_version, tx);
                         })
                         .build(k)
-                        .key(format!("copy-version-{vnum}")),
+                        .key(format!("detail-version-copy-{row_version}")),
                 )
                 .child(
                     Button::new("Restore")
-                        .variant(ButtonVariant::Contrast)
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
-                        .disabled(is_current || is_revoked_key)
                         .on_press(move |s: &mut DesktopApp| {
-                            s.restore_version_action(vault_id, secret_id, vnum);
+                            s.restore_version_action(secret_id, row_version);
                         })
                         .build(k)
-                        .key(format!("restore-version-{vnum}")),
+                        .key(format!("detail-version-restore-{row_version}")),
+                ),
+        );
+    }
+    section
+}
+
+fn build_icon_section(_s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> El {
+    let c = &k.c;
+    let mut section = col().w_full().gap(8.0).child(section_heading(k, "Icon"));
+    let mut grid = row().w_full().gap(6.0).flex_wrap();
+    grid = grid.child(
+        Button::new("None")
+            .variant(if active_icon.is_none() {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::GhostMuted
+            })
+            .control_size(ControlSize::Mini)
+            .on_press(|s: &mut DesktopApp| s.set_selected_secret_icon(None))
+            .build(k)
+            .key("detail-icon-none-btn"),
+    );
+    for slug in BUILTIN_ICONS {
+        let active = active_icon == Some(slug);
+        grid = grid.child(
+            Button::new(slug)
+                .icon(super::builtin_svg_icon(slug))
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Mini)
+                .on_press(move |s: &mut DesktopApp| {
+                    s.set_selected_secret_icon(Some(slug.to_owned()));
+                })
+                .build(k)
+                .key(format!("detail-icon-{slug}")),
+        );
+    }
+    section = section.child(grid);
+    let _ = c;
+    section
+}
+
+fn shareable(s: &DesktopApp) -> bool {
+    s.backend.mode() == BackendMode::Remote
+        && s.backend
+            .selected_vault()
+            .is_some_and(|v| v.encryption_mode == EncryptionMode::ServerSealed)
+}
+
+fn build_share_section(
+    s: &DesktopApp,
+    k: &Kit,
+    item_id: Id,
+    _row_version: u64,
+    _label: &str,
+) -> El {
+    let c = &k.c;
+    if !shareable(s) {
+        return col().w_full();
+    }
+    let mut section = col()
+        .w_full()
+        .gap(8.0)
+        .child(section_heading(k, "Expiring Member Share Links"));
+    section = section.child(
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                Button::new("Create Share Link…")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |s: &mut DesktopApp| {
+                        s.member_share_modal
+                            .item_id_edit
+                            .replace_text(item_id.to_string());
+                        if let Some(vid) = s.backend.selected_vault_id() {
+                            s.member_share_modal
+                                .vault_id_edit
+                                .replace_text(vid.to_string());
+                        }
+                        s.member_share_modal.domain = ShareDomain::Secret;
+                        s.active_modal = ActiveModal::MemberShareCreate;
+                    })
+                    .build(k)
+                    .key("detail-create-share-btn"),
+            )
+            .child(
+                Button::new("Refresh Shares")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut DesktopApp| s.refresh_member_shares_action())
+                    .build(k)
+                    .key("detail-refresh-shares-btn"),
+            ),
+    );
+    for share in s.backend.member_shares() {
+        if share.item_id != item_id || share.revoked_at.is_some() {
+            continue;
+        }
+        let share_id = share.share_id;
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "Expires {} · {} views",
+                        share.expires_at, share.view_count
+                    ))
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .truncate()
+                    .a11y_hidden(),
+                )
+                .child(
+                    Button::new("Revoke")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.revoke_share_action(share_id))
+                        .build(k)
+                        .key(format!("detail-share-revoke-{share_id}")),
+                ),
+        );
+    }
+    section
+}
+
+// ---------------------------------------------------------------------------
+// Certificates
+// ---------------------------------------------------------------------------
+
+fn build_cert_detail(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let selected = s
+        .selected_cert_id
+        .and_then(|id| s.certs.iter().find(|cert| cert.id == id).cloned());
+    let mut body = col().w_full().gap(12.0);
+    if let Some(cert) = selected {
+        let cert_id = cert.id;
+        body = body
+            .child(
+                text(cert.name.as_str())
+                    .role("heading")
+                    .level(2)
+                    .font(heading_style())
+                    .color(c.text_base),
+            )
+            .child(meta_row(k, "Subject", &cert.subject))
+            .child(meta_row(k, "Issuer", &cert.issuer))
+            .child(meta_row(k, "Serial", &cert.serial))
+            .child(meta_row(k, "Fingerprint (SHA-256)", &cert.fingerprint))
+            .child(meta_row(k, "Valid from", &cert.not_before))
+            .child(meta_row(k, "Valid until", &cert.not_after));
+        if cert.disabled {
+            body = body.child(meta_row(k, "Status", "Disabled"));
+        }
+        let paired = cert.key_id.and_then(|kid| {
+            s.keys
+                .iter()
+                .find(|key| key.id == kid)
+                .map(|key| key.name.as_str())
+        });
+        if let Some(name) = paired {
+            body = body.child(meta_row(k, "Paired key", name));
+        }
+        if let Some(revealed_cert) = s.backend.revealed_cert().filter(|d| d.cert.id == cert_id)
+            && let Some(leaf) = &revealed_cert.leaf
+        {
+            let leaf_text = cert_leaf_text(&leaf.0);
+            body = body.child(section_heading(k, "Certificate")).child(
+                text(leaf_text)
+                    .font(k.ty.small.mono())
+                    .color(c.text_base)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        body = body
+            .child(Divider::horizontal().build(k))
+            .child(section_heading(k, "Edit Certificate"))
+            .child(cert_key_edit_fields(s, k))
+            .child(
+                row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        Button::new("Save Changes")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(move |s: &mut DesktopApp| s.save_cert_edit_action(cert_id))
+                            .build(k)
+                            .key("cert-save-btn"),
+                    )
+                    .child(
+                        Button::new(if cert.disabled { "Enable" } else { "Disable" })
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.set_cert_disabled_action(cert_id, !cert.disabled)
+                            })
+                            .build(k)
+                            .key("cert-toggle-disabled-btn"),
+                    )
+                    .child(
+                        Button::new("Export…")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut DesktopApp| s.open_export_modal(cert_id, true))
+                            .build(k)
+                            .key("cert-export-btn"),
+                    )
+                    .child(
+                        Button::new("Trash")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |s: &mut DesktopApp| {
+                                let label = s
+                                    .certs
+                                    .iter()
+                                    .find(|cert| cert.id == cert_id)
+                                    .map_or_else(String::new, |cert| cert.name.clone());
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::DeleteCert { cert_id, label },
+                                );
+                            })
+                            .build(k)
+                            .key("cert-trash-btn"),
+                    ),
+            )
+            .child(share_button_row(
+                s,
+                k,
+                cert_id,
+                ShareDomain::Cert,
+                "cert-create-share-btn",
+            ));
+        if !s.keys.is_empty() {
+            let mut pair_row = row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .child(section_heading(k, "Pair with Key"));
+            for key in &s.keys {
+                let key_id = key.id;
+                let key_name = key.name.clone();
+                pair_row = pair_row.child(
+                    Button::new(format!("Pair {key_name}"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.pair_cert_key_action(cert_id, key_id))
+                        .build(k)
+                        .key(format!("cert-pair-key-{key_id}")),
                 );
-            card = card.child(r);
+            }
+            body = body.child(pair_row);
+        }
+    } else {
+        body = body
+            .child(
+                text("Certificates")
+                    .role("heading")
+                    .level(2)
+                    .font(heading_style())
+                    .color(c.text_base),
+            )
+            .child(text("Select a certificate, or add one below. Importing a PEM or PFX file is also available from the list.").font(k.ty.small).color(c.text_muted).wrap().w_full())
+            .child(cert_key_edit_fields(s, k))
+            .child(
+                Field::new()
+                    .label("Certificate PEM")
+                    .control(
+                        TextArea::new(&s.cert_leaf_pem_edit)
+                            .label("Certificate PEM")
+                            .placeholder("-----BEGIN CERTIFICATE-----")
+                            .rows(8)
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.cert_leaf_pem_edit)
+                            .build(k)
+                            .key("cert-pem-input"),
+                    )
+                    .build(k),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Create Certificate")
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(s.backend.selected_vault_id().is_none() || s.cert_leaf_pem_edit.text.trim().is_empty())
+                            .on_press(|s: &mut DesktopApp| s.create_cert_from_pem_action())
+                            .build(k)
+                            .key("cert-create-btn"),
+                    )
+                    .child(
+                        Button::new("Import File…")
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!s.backend.has_direct_local_client())
+                            .on_press(|s: &mut DesktopApp| {
+                                s.open_import_modal(ImportModalKind::CertificateOrPfx);
+                            })
+                            .build(k)
+                            .key("cert-import-btn"),
+                    ),
+            );
+    }
+    shell(k, "cert-detail-view", body)
+}
+
+fn cert_leaf_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => format!("<{} bytes>", bytes.len()),
+    }
+}
+
+fn cert_key_edit_fields(s: &DesktopApp, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            Field::new()
+                .label("Name")
+                .control(
+                    TextInput::new(&s.cert_key_name_edit)
+                        .label("Name")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.cert_key_name_edit)
+                        .build(k)
+                        .key("cert-key-name-input"),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Description")
+                .control(
+                    TextInput::new(&s.cert_key_desc_edit)
+                        .label("Description")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.cert_key_desc_edit)
+                        .build(k)
+                        .key("cert-key-desc-input"),
+                )
+                .build(k),
+        )
+}
+
+fn share_button_row(
+    s: &DesktopApp,
+    k: &Kit,
+    item_id: Id,
+    domain: ShareDomain,
+    key: &'static str,
+) -> El {
+    if !shareable(s) {
+        return col().w_full();
+    }
+    row().gap(8.0).child(
+        Button::new("Create Share Link…")
+            .variant(ButtonVariant::Outline)
+            .on_press(move |s: &mut DesktopApp| {
+                s.member_share_modal
+                    .item_id_edit
+                    .replace_text(item_id.to_string());
+                if let Some(vid) = s.backend.selected_vault_id() {
+                    s.member_share_modal
+                        .vault_id_edit
+                        .replace_text(vid.to_string());
+                }
+                s.member_share_modal.domain = domain;
+                s.active_modal = ActiveModal::MemberShareCreate;
+            })
+            .build(k)
+            .key(key.to_owned()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+fn build_key_detail(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let selected = s
+        .selected_key_id
+        .and_then(|id| s.keys.iter().find(|key| key.id == id).cloned());
+    let mut body = col().w_full().gap(12.0);
+    if let Some(key) = selected {
+        let key_id = key.id;
+        let revoked = key.revoked_at.is_some();
+        let kind_text = match key.key_kind {
+            Some(kk) => crate::state::key_kind_label(kk).to_owned(),
+            None => key.algorithm.clone(),
+        };
+        body = body
+            .child(
+                text(key.name.as_str())
+                    .role("heading")
+                    .level(2)
+                    .font(heading_style())
+                    .color(c.text_base),
+            )
+            .child(meta_row(k, "Usage", key_usage_label(key.key_usage)))
+            .child(meta_row(k, "Kind", &kind_text))
+            .child(meta_row(k, "Algorithm", &key.algorithm))
+            .child(meta_row(k, "Fingerprint (SHA-256)", &key.fingerprint));
+        if let Some(comment) = &key.comment
+            && !comment.is_empty()
+        {
+            body = body.child(meta_row(k, "Comment", comment));
+        }
+        if let Some(at) = &key.revoked_at {
+            body = body.child(meta_row(k, "Revoked", at));
+        }
+        if let Some(exp) = &key.expires_at {
+            body = body.child(meta_row(k, "Expires", exp));
+        }
+        if let Some(pub_blob) = &key.public_blob
+            && let Some(line) = format_public_key_bytes(
+                key.key_usage,
+                key.key_kind,
+                &pub_blob.0,
+                key.comment.as_deref(),
+            )
+        {
+            let copy_line = line.clone();
+            body = body
+                .child(section_heading(k, "Public Key"))
+                .child(
+                    text(line)
+                        .font(k.ty.small.mono())
+                        .color(c.text_base)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row().gap(8.0).child(
+                        Button::new("Copy Public Key")
+                            .variant(ButtonVariant::GhostMuted)
+                            .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                                s.copy_non_secret_with_ttl(
+                                    tx,
+                                    &copy_line,
+                                    "Public key copied (30s).",
+                                );
+                            })
+                            .build(k)
+                            .key("key-copy-pubkey-btn"),
+                    ),
+                );
+        }
+        // Private material.
+        if revoked {
+            body = body.child(
+                text("Revoked keys cannot be revealed or exported.")
+                    .font(k.ty.small)
+                    .color(c.danger.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        } else if let Some(revealed_key) = s.backend.revealed_key().filter(|d| d.key.id == key_id) {
+            let mut priv_section = col()
+                .w_full()
+                .gap(6.0)
+                .child(section_heading(k, "Private Key"));
+            match &revealed_key.private_key {
+                Some(bytes) => {
+                    let raw = bytes.as_secret().expose();
+                    match std::str::from_utf8(raw) {
+                        Ok(text) => {
+                            priv_section = priv_section.child(secure_revealed_text(
+                                text,
+                                "Private key",
+                                k.ty.small.mono(),
+                                c.text_base,
+                            ));
+                        }
+                        Err(_) => {
+                            priv_section = priv_section.child(
+                                text(format!("Binary key material ({} bytes)", raw.len()))
+                                    .font(k.ty.small.mono())
+                                    .color(c.text_muted),
+                            );
+                        }
+                    }
+                }
+                None => {
+                    priv_section = priv_section.child(
+                        text("No plaintext private key in this reveal.")
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    );
+                }
+            }
+            priv_section = priv_section.child(
+                row().gap(8.0).child(
+                    Button::new("Hide Private Key")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut DesktopApp| {
+                            s.backend.hide_revealed();
+                            s.set_info("Private key hidden and wiped from memory.");
+                        })
+                        .build(k)
+                        .key("key-hide-private-btn"),
+                ),
+            );
+            body = body.child(priv_section);
+        } else {
+            body = body.child(
+                row().gap(8.0).child(
+                    Button::new("Reveal Private Key")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut DesktopApp| s.reveal_key_action(key_id))
+                        .build(k)
+                        .key("key-reveal-private-btn"),
+                ),
+            );
+        }
+        body =
+            body.child(Divider::horizontal().build(k))
+                .child(section_heading(k, "Edit Key"))
+                .child(cert_key_edit_fields(s, k))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            Button::new("Save Changes")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press(move |s: &mut DesktopApp| s.save_key_edit_action(key_id))
+                                .build(k)
+                                .key("key-save-btn"),
+                        )
+                        .child(
+                            Button::new("Export…")
+                                .variant(ButtonVariant::Outline)
+                                .disabled(revoked)
+                                .on_press(move |s: &mut DesktopApp| {
+                                    s.open_export_modal(key_id, false)
+                                })
+                                .build(k)
+                                .key("key-export-btn"),
+                        )
+                        .child(
+                            Button::new("Revoke Key")
+                                .variant(ButtonVariant::Danger)
+                                .disabled(revoked)
+                                .on_press(move |s: &mut DesktopApp| {
+                                    let label = s
+                                        .keys
+                                        .iter()
+                                        .find(|key| key.id == key_id)
+                                        .map_or_else(String::new, |key| key.name.clone());
+                                    s.active_modal = ActiveModal::ConfirmDestructive(
+                                        DestructiveAction::RevokeKey { key_id, label },
+                                    );
+                                })
+                                .build(k)
+                                .key("key-revoke-btn"),
+                        )
+                        .child(
+                            Button::new("Trash")
+                                .variant(ButtonVariant::Danger)
+                                .on_press(move |s: &mut DesktopApp| {
+                                    let label = s
+                                        .keys
+                                        .iter()
+                                        .find(|key| key.id == key_id)
+                                        .map_or_else(String::new, |key| key.name.clone());
+                                    s.active_modal = ActiveModal::ConfirmDestructive(
+                                        DestructiveAction::DeleteKey { key_id, label },
+                                    );
+                                })
+                                .build(k)
+                                .key("key-trash-btn"),
+                        ),
+                )
+                .child(share_button_row(
+                    s,
+                    k,
+                    key_id,
+                    ShareDomain::Key,
+                    "key-create-share-btn",
+                ));
+    } else {
+        body = body
+            .child(
+                text("Keys")
+                    .role("heading")
+                    .level(2)
+                    .font(heading_style())
+                    .color(c.text_base),
+            )
+            .child(empty_state(k, "Select a key to view its details."))
+            .child(
+                row()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        Button::new("Generate Key…")
+                            .variant(ButtonVariant::Contrast)
+                            .disabled(s.backend.selected_vault_id().is_none())
+                            .on_press(|s: &mut DesktopApp| s.open_keygen_modal(false))
+                            .build(k)
+                            .key("key-generate-btn"),
+                    )
+                    .child(
+                        Button::new("Import File…")
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!s.backend.has_direct_local_client())
+                            .on_press(|s: &mut DesktopApp| {
+                                s.open_import_modal(ImportModalKind::Key);
+                            })
+                            .build(k)
+                            .key("key-import-btn"),
+                    ),
+            );
+    }
+    shell(k, "key-detail-view", body)
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+impl DesktopApp {
+    pub(crate) fn select_cert(&mut self, cert_id: Id) {
+        self.selected_cert_id = Some(cert_id);
+        if let Some(cert) = self.certs.iter().find(|cert| cert.id == cert_id) {
+            self.cert_key_name_edit.replace_text(cert.name.as_str());
+            self.cert_key_desc_edit
+                .replace_text(cert.description.as_deref().unwrap_or(""));
+        }
+        self.pane = RightPaneView::Detail;
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.reveal_cert(cert_id)) {
+            Ok(_) => {}
+            Err(e) => self.set_error(e),
         }
     }
 
-    card
-}
+    pub(crate) fn select_key(&mut self, key_id: Id) {
+        self.selected_key_id = Some(key_id);
+        if let Some(key) = self.keys.iter().find(|key| key.id == key_id) {
+            self.cert_key_name_edit.replace_text(key.name.as_str());
+            self.cert_key_desc_edit
+                .replace_text(key.description.as_deref().unwrap_or(""));
+        }
+        self.pane = RightPaneView::Detail;
+    }
 
-impl DesktopApp {
     pub(crate) fn toggle_detail_move(&mut self) {
         if self.detail_move.open {
             self.detail_move.open = false;
             return;
         }
         if let Some(detail) = self.backend.selected_detail() {
-            let title = detail.secret.title.clone().unwrap_or_default();
+            let key_text = match self.secret_view_mode {
+                SecretViewMode::Tree => detail.secret.leaf_key.clone(),
+                SecretViewMode::FlatKv => detail.secret.key.clone(),
+            };
             self.detail_move = DetailMoveState {
                 open: true,
-                folder_id: detail.secret.folder_id,
-                title_edit: rune::TextEdit::new(title),
+                group_id: detail.secret.group_id,
+                key_edit: rune::TextEdit::new(key_text),
+                view_mode: self.secret_view_mode,
             };
         }
     }
@@ -2054,121 +1706,69 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id, rv) = (
-            detail.secret.vault_id,
-            detail.secret.id,
-            detail.secret.row_version,
-        );
-        let folder_id = self.detail_move.folder_id;
-        let new_title = self.detail_move.title_edit.text.trim().to_owned();
-        if new_title.is_empty() {
-            self.set_error("Title is required for move/rename.");
+        let secret_id = detail.secret.id;
+        let raw = self.detail_move.key_edit.text.trim().to_owned();
+        if raw.is_empty() {
+            self.set_error("Key is required for move/rename.");
             return;
         }
+        let address = match self.detail_move.view_mode {
+            SecretViewMode::Tree => match PathSegment::parse(&raw) {
+                Ok(leaf) => SecretAddressWrite::ByGroup {
+                    group_id: self.detail_move.group_id,
+                    leaf_key: leaf,
+                },
+                Err(e) => {
+                    self.set_error(format!("Invalid leaf key: {e}"));
+                    return;
+                }
+            },
+            SecretViewMode::FlatKv => match SecretKey::parse(&raw) {
+                Ok(key) => SecretAddressWrite::ByKey {
+                    key,
+                    create_missing_groups: true,
+                },
+                Err(e) => {
+                    self.set_error(format!("Invalid full key: {e}"));
+                    return;
+                }
+            },
+        };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .move_or_rename_secret(vault_id, secret_id, folder_id, &new_title, rv),
-        ) {
+        match rt.block_on(self.backend.move_or_rename_secret(secret_id, address)) {
             Ok(updated) => {
                 self.detail_move.open = false;
-                self.set_info(format!("Moved/renamed to '{}'.", updated.path));
+                self.backend.hide_revealed();
+                self.set_info(format!("Moved/renamed to '{}'.", updated.key));
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn link_selected_passphrase_secret(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        passphrase_secret_id: Option<Id>,
-    ) {
+    pub(crate) fn inspect_version_action(&mut self, secret_id: Id, row_version: u64) {
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.link_passphrase_secret(
-            vault_id,
-            secret_id,
-            passphrase_secret_id,
-        )) {
-            Ok(()) => self.set_info(if passphrase_secret_id.is_some() {
-                "Linked passphrase secret updated."
-            } else {
-                "Passphrase secret unlinked."
-            }),
-            Err(e) => self.set_error(e),
-        }
-    }
-
-    pub(crate) fn unlink_secret_link_action(
-        &mut self,
-        vault_id: Id,
-        source_id: Id,
-        target_id: Id,
-        kind: SecretLinkKind,
-    ) {
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .unlink_secret_link(vault_id, kind, source_id, target_id, source_id),
-        ) {
-            Ok(()) => self.set_info("Secret link removed."),
-            Err(e) => self.set_error(e),
-        }
-    }
-
-    pub(crate) fn inspect_version_action(&mut self, vault_id: Id, secret_id: Id, version_num: u64) {
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .inspect_secret_version(vault_id, secret_id, version_num),
-        ) {
+        match rt.block_on(self.backend.inspect_secret_version(secret_id, row_version)) {
             Ok(_) => {
                 self.active_modal = ActiveModal::VersionInspect {
                     secret_id,
-                    version_num,
+                    version_num: row_version,
                 };
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn restore_version_action(&mut self, vault_id: Id, secret_id: Id, version_num: u64) {
-        let Some(expected_rv) = self
-            .backend
-            .selected_detail()
-            .filter(|d| d.secret.id == secret_id)
-            .map(|d| d.secret.row_version)
-        else {
-            self.set_error("Entry not selected.");
-            return;
-        };
+    pub(crate) fn restore_version_action(&mut self, secret_id: Id, row_version: u64) {
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.restore_secret_version(
-            vault_id,
-            secret_id,
-            version_num,
-            expected_rv,
-        )) {
-            Ok(updated) => self.set_info(format!(
-                "Restored v{version_num} as new current version v{}.",
-                updated.current_version_num
-            )),
+        match rt.block_on(self.backend.restore_secret_version(secret_id, row_version)) {
+            Ok(()) => self.set_info(format!("Restored v{row_version} as the current version.")),
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn copy_version_action(
-        &mut self,
-        vault_id: Id,
-        secret_id: Id,
-        version_num: u64,
-        tx: &mut Tx,
-    ) {
+    pub(crate) fn copy_version_action(&mut self, secret_id: Id, row_version: u64, tx: &mut Tx) {
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .inspect_secret_version(vault_id, secret_id, version_num),
-        ) {
+        match rt.block_on(self.backend.inspect_secret_version(secret_id, row_version)) {
             Ok(rev) => {
                 let sec = rev.primary_secret_text();
                 self.backend.clear_inspected_version();
@@ -2176,185 +1776,145 @@ impl DesktopApp {
                     self.copy_secret_with_ttl(
                         tx,
                         &val,
-                        &format!("Copied v{version_num} secret to clipboard (30s)."),
+                        &format!("Copied v{row_version} secret to clipboard (30s)."),
                     );
                 } else {
-                    self.set_info(format!("No copyable secret text on v{version_num}."));
+                    self.set_info(format!("No copyable secret text on v{row_version}."));
                 }
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn set_selected_secret_icon(&mut self, icon_id: Option<&str>) {
+    pub(crate) fn set_selected_secret_icon(&mut self, icon_id: Option<String>) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_secret_icon(vault_id, secret_id, icon_id)) {
+        match rt.block_on(self.backend.set_secret_icon(secret_id, icon_id.as_deref())) {
             Ok(()) => self.set_info("Entry icon updated."),
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn add_kv_tag_to_selected_secret(&mut self) {
+    pub(crate) fn add_tag_action(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let key = self.detail_tag_key_edit.text.trim().to_owned();
-        let val_raw = self.detail_tag_value_edit.text.trim().to_owned();
-        if key.is_empty() {
-            self.set_error("Tag key is required.");
+        let value = self.detail_tag_value_edit.text.trim().to_owned();
+        if key.is_empty() || value.is_empty() {
+            self.set_error("Tag key and value are required (key=value).");
             return;
         }
-        let mut combined: Vec<(String, Option<String>)> = self
-            .backend
-            .selected_secret_tags()
-            .iter()
-            .filter(|t| t.tag_key != key)
-            .map(|t| (t.tag_key.clone(), t.tag_value.clone()))
-            .collect();
-        combined.push((key, (!val_raw.is_empty()).then_some(val_raw)));
-        let borrowed: Vec<(&str, Option<&str>)> = combined
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_deref()))
-            .collect();
+        let new_tag = match SecretTagDto::parse_pair(&format!("{key}={value}")) {
+            Ok(tag) => tag,
+            Err(_) => {
+                self.set_error("Invalid tag: key must match [a-z0-9][a-z0-9._-]{0,63} and value 1..=128 bytes.");
+                return;
+            }
+        };
+        let mut tags = self.backend.selected_secret_tags().to_vec();
+        tags.retain(|t| t.key != new_tag.key);
+        tags.push(new_tag);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_secret_tags(vault_id, secret_id, &borrowed)) {
+        match rt.block_on(self.backend.set_secret_tags(secret_id, &tags)) {
             Ok(()) => {
                 self.detail_tag_key_edit.replace_text("");
                 self.detail_tag_value_edit.replace_text("");
-                self.set_info("KV tags updated.");
+                self.set_info("Tag added.");
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn remove_kv_tag_from_selected_secret(&mut self, tag_key: &str) {
+    pub(crate) fn remove_tag_action(&mut self, tag: &SecretTagDto) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
-        let remaining: Vec<(String, Option<String>)> = self
+        let secret_id = detail.secret.id;
+        let tags: Vec<SecretTagDto> = self
             .backend
             .selected_secret_tags()
             .iter()
-            .filter(|t| t.tag_key != tag_key)
-            .map(|t| (t.tag_key.clone(), t.tag_value.clone()))
-            .collect();
-        let borrowed: Vec<(&str, Option<&str>)> = remaining
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_deref()))
+            .filter(|t| *t != tag)
+            .cloned()
             .collect();
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_secret_tags(vault_id, secret_id, &borrowed)) {
-            Ok(()) => self.set_info("KV tag removed."),
+        match rt.block_on(self.backend.set_secret_tags(secret_id, &tags)) {
+            Ok(()) => self.set_info("Tag removed."),
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn add_custom_field_to_selected_secret(&mut self) {
+    pub(crate) fn add_custom_field_action(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let name = self.custom_field_name_edit.text.trim().to_owned();
         if name.is_empty() {
             self.set_error("Custom field name is required.");
             return;
         }
-        let val = SecretBytes::from_slice(self.custom_field_value_edit.text.as_bytes());
-        let kind = if self.custom_field_hidden {
-            CustomFieldKind::Hidden
-        } else {
-            CustomFieldKind::Text
-        };
-
-        let rt = Arc::clone(&self.tokio_rt);
-        let res = rt.block_on(async {
-            let mut fields: Vec<CustomField> = if let Some(r) = self.backend.revealed()
-                && r.secret_id == secret_id
-            {
-                r.custom_fields
-                    .iter()
-                    .map(|cf| CustomField {
-                        name: cf.name.clone(),
-                        kind: cf.kind,
-                        value: SecretBytes::from_slice(cf.value.expose()),
-                    })
-                    .collect()
+        if vaelguard_core::FieldKey::parse(&name).is_err() {
+            self.set_error(format!(
+                "Invalid field key '{name}': must match [a-z][a-z0-9_]{{0,63}}."
+            ));
+            return;
+        }
+        let value_text = self.custom_field_value_edit.text.clone();
+        let encrypted = self.custom_field_encrypted;
+        let dto = SecretFieldDto {
+            field_id: None,
+            name: name.clone(),
+            label: None,
+            type_hint: if encrypted {
+                FieldTypeHint::Secret
             } else {
-                let r = self
-                    .backend
-                    .reveal_secret(vault_id, secret_id, None)
-                    .await?;
-                let list = r
-                    .custom_fields
-                    .iter()
-                    .map(|cf| CustomField {
-                        name: cf.name.clone(),
-                        kind: cf.kind,
-                        value: SecretBytes::from_slice(cf.value.expose()),
-                    })
-                    .collect();
-                self.backend.hide_revealed();
-                list
-            };
-            fields.retain(|f| f.name != name);
-            fields.push(CustomField {
-                name,
-                kind,
-                value: val,
-            });
-            self.backend
-                .set_secret_custom_fields(vault_id, secret_id, fields)
-                .await
-        });
-        match res {
+                FieldTypeHint::Text
+            },
+            encrypted,
+            sort_order: i64::try_from(detail.fields.len()).unwrap_or(i64::MAX),
+            value: Some(WireSecretText::from_str_slice(&value_text)),
+            sealed_value: None,
+            seal_id: None,
+            key_id: None,
+            outer_key_id: None,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.put_secret_field(secret_id, dto)) {
             Ok(()) => {
                 self.custom_field_name_edit.replace_text("");
                 self.custom_field_value_edit.replace_text("");
-                self.set_info("Encrypted custom field saved.");
+                self.set_info("Custom field saved.");
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn remove_custom_field_from_selected_secret(&mut self, field_name: &str) {
+    pub(crate) fn delete_custom_field_action(&mut self, field_name: &str) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
-        let Some(r) = self.backend.revealed() else {
-            return;
-        };
-        let fields: Vec<CustomField> = r
-            .custom_fields
-            .iter()
-            .filter(|cf| cf.name != field_name)
-            .map(|cf| CustomField {
-                name: cf.name.clone(),
-                kind: cf.kind,
-                value: SecretBytes::from_slice(cf.value.expose()),
-            })
-            .collect();
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .set_secret_custom_fields(vault_id, secret_id, fields),
-        ) {
-            Ok(()) => self.set_info("Custom field removed."),
+        match rt.block_on(self.backend.delete_secret_field(secret_id, field_name)) {
+            Ok(()) => {
+                self.revealed_hidden_fields.remove(field_name);
+                self.set_info("Custom field removed.");
+            }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn attach_file_to_selected_secret(&mut self) {
+    pub(crate) fn attach_file_action(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let src_path = PathBuf::from(self.attachment_src_path_edit.text.trim());
         let content_type = if self.attachment_content_type_edit.text.trim().is_empty() {
             "application/octet-stream".to_owned()
@@ -2364,7 +1924,7 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
-                .attach_file(vault_id, secret_id, &src_path, &content_type),
+                .attach_file(secret_id, &src_path, &content_type),
         ) {
             Ok(meta) => self.set_info(format!(
                 "Encrypted attachment stored ({} bytes).",
@@ -2374,16 +1934,20 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn export_attachment_to_path(&mut self, attachment_id: Id) {
+    pub(crate) fn export_attachment_action(&mut self, attachment_id: Id) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let vault_id = detail.secret.vault_id;
+        let secret_id = detail.secret.id;
         let dest = PathBuf::from(self.attachment_export_path_edit.text.trim());
+        if dest.as_os_str().is_empty() {
+            self.set_error("Export destination path is required.");
+            return;
+        }
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
-                .export_attachment(vault_id, attachment_id, &dest),
+                .export_attachment(secret_id, attachment_id, &dest),
         ) {
             Ok(meta) => self.set_info(format!(
                 "Saved decrypted attachment ({} bytes) to {}.",
@@ -2394,41 +1958,248 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn delete_attachment_by_id(&mut self, attachment_id: Id) {
+    pub(crate) fn delete_attachment_action(&mut self, attachment_id: Id) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .delete_attachment(vault_id, attachment_id, secret_id),
-        ) {
+        match rt.block_on(self.backend.delete_attachment(secret_id, attachment_id)) {
             Ok(()) => self.set_info("Attachment deleted."),
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn compute_selected_totp(&mut self) {
+    pub(crate) fn compute_totp_action(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.compute_totp(vault_id, secret_id)) {
+        match rt.block_on(self.backend.compute_totp(secret_id)) {
             Ok(_) => self.set_info("Computed live TOTP code."),
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn advance_selected_hotp(&mut self) {
+    pub(crate) fn advance_hotp_action(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
+        let secret_id = detail.secret.id;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.advance_hotp(vault_id, secret_id)) {
+        match rt.block_on(self.backend.advance_hotp(secret_id)) {
             Ok(_) => self.set_info("Generated next HOTP code (counter persisted)."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn save_cert_edit_action(&mut self, cert_id: Id) {
+        let Some(cert) = self.certs.iter().find(|cert| cert.id == cert_id).cloned() else {
+            return;
+        };
+        let name = self.cert_key_name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.set_error("Certificate name is required.");
+            return;
+        }
+        let desc = self.cert_key_desc_edit.text.trim().to_owned();
+        let dto = UpdateCertDto {
+            expected_row_version: cert.row_version,
+            name: Some(name),
+            description: (!desc.is_empty()).then_some(desc),
+            encoding: None,
+            fingerprint: None,
+            subject: None,
+            issuer: None,
+            serial: None,
+            not_before: None,
+            not_after: None,
+            key_id: None,
+            leaf: None,
+            chain: None,
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: None,
+            expires_at: None,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.update_cert(cert_id, dto)) {
+            Ok(_) => {
+                let _ = rt.block_on(self.backend.reveal_cert(cert_id));
+                self.set_info("Certificate updated.");
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn set_cert_disabled_action(&mut self, cert_id: Id, disabled: bool) {
+        let Some(cert) = self.certs.iter().find(|cert| cert.id == cert_id).cloned() else {
+            return;
+        };
+        let dto = UpdateCertDto {
+            expected_row_version: cert.row_version,
+            name: None,
+            description: None,
+            encoding: None,
+            fingerprint: None,
+            subject: None,
+            issuer: None,
+            serial: None,
+            not_before: None,
+            not_after: None,
+            key_id: None,
+            leaf: None,
+            chain: None,
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: Some(disabled),
+            expires_at: None,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.update_cert(cert_id, dto)) {
+            Ok(_) => self.set_info(if disabled {
+                "Certificate disabled."
+            } else {
+                "Certificate enabled."
+            }),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn pair_cert_key_action(&mut self, cert_id: Id, key_id: Id) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.link_cert_key(cert_id, key_id)) {
+            Ok(()) => {
+                let _ = rt.block_on(self.backend.reveal_cert(cert_id));
+                self.set_info("Certificate paired with key.");
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn create_cert_from_pem_action(&mut self) {
+        let name = self.cert_key_name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.set_error("Certificate name is required.");
+            return;
+        }
+        let pem = self.cert_leaf_pem_edit.text.clone();
+        let raw = zeroize::Zeroizing::new(pem.into_bytes());
+        let preview = match crate::backend::DesktopBackend::inspect_import_bytes(raw.clone()) {
+            Ok(preview) => preview,
+            Err(e) => {
+                self.set_error(e);
+                return;
+            }
+        };
+        let Some(meta) = preview.cert_meta.clone() else {
+            self.set_error("No certificate metadata found in the PEM text.");
+            return;
+        };
+        let encoding = preview
+            .cert_encoding
+            .unwrap_or(vaelguard_core::CertEncoding::Pem);
+        let chain: Vec<Base64Bytes> = preview
+            .cert_chain_pems
+            .iter()
+            .map(|bytes| Base64Bytes(bytes.clone()))
+            .collect();
+        let desc = self.cert_key_desc_edit.text.trim().to_owned();
+        let dto = CreateCertDto {
+            id: None,
+            name,
+            description: (!desc.is_empty()).then_some(desc),
+            encoding,
+            fingerprint: Some(meta.fingerprint.clone()),
+            subject: meta.subject.clone(),
+            issuer: meta.issuer.clone(),
+            serial: meta.serial.clone(),
+            not_before: crate::backend::DesktopBackend::format_cert_timestamp(meta.not_before),
+            not_after: crate::backend::DesktopBackend::format_cert_timestamp(meta.not_after),
+            key_id: self.selected_key_id,
+            leaf: Some(Base64Bytes(raw.to_vec())),
+            chain,
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.create_cert(dto)) {
+            Ok(detail) => {
+                self.selected_cert_id = Some(detail.cert.id);
+                self.cert_leaf_pem_edit.replace_text("");
+                self.sync_domain_state();
+                let _ = rt.block_on(self.backend.reveal_cert(detail.cert.id));
+                self.set_info("Certificate created.");
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn save_key_edit_action(&mut self, key_id: Id) {
+        let Some(key) = self.keys.iter().find(|key| key.id == key_id).cloned() else {
+            return;
+        };
+        let name = self.cert_key_name_edit.text.trim().to_owned();
+        if name.is_empty() {
+            self.set_error("Key name is required.");
+            return;
+        }
+        let desc = self.cert_key_desc_edit.text.trim().to_owned();
+        let dto = UpdateKeyDto {
+            expected_row_version: key.row_version,
+            name: Some(name),
+            description: (!desc.is_empty()).then_some(desc),
+            key_usage: None,
+            key_kind: None,
+            visibility: None,
+            algorithm: None,
+            fingerprint: None,
+            public_blob: None,
+            comment: None,
+            private_key: None,
+            private_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: None,
+            expires_at: None,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.update_key(key_id, dto)) {
+            Ok(_) => self.set_info("Key updated."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn reveal_key_action(&mut self, key_id: Id) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.reveal_key(key_id)) {
+            Ok(_) => self.set_info("Private key decrypted into zeroizing buffer."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn refresh_member_shares_action(&mut self) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.list_member_shares()) {
+            Ok(_) => self.set_info("Share links refreshed."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn revoke_share_action(&mut self, share_id: Id) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.revoke_member_share(share_id)) {
+            Ok(()) => self.set_info("Share link revoked."),
             Err(e) => self.set_error(e),
         }
     }
@@ -2439,13 +2210,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_uri_includes_kind_and_path() {
-        assert_eq!(
-            canonical_entry_uri("work", VaultSecretKind::Login, "team/service").as_deref(),
-            Some("vg://work/logins/team/service")
-        );
-        assert!(
-            canonical_entry_uri("invalid slug", VaultSecretKind::Login, "team/service").is_none()
-        );
+    fn cert_leaf_text_shows_pem_and_placeholders_binary() {
+        let pem = b"-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----";
+        assert_eq!(cert_leaf_text(pem), std::str::from_utf8(pem).unwrap());
+        assert_eq!(cert_leaf_text(&[0xff, 0xfe, 0x00]), "<3 bytes>");
     }
 }

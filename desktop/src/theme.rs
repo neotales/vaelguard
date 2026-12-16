@@ -206,14 +206,15 @@ const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
         c: 0.018,
         h: 62.0,
     },
+    // Dark enough for white primary-button text to meet WCAG AA (>= 4.5:1).
     accent: OklchSpec {
-        l: 0.54,
-        c: 0.145,
+        l: 0.42,
+        c: 0.13,
         h: 64.0,
     },
     focus: OklchSpec {
-        l: 0.54,
-        c: 0.145,
+        l: 0.42,
+        c: 0.13,
         h: 64.0,
     },
     success: OklchSpec {
@@ -314,6 +315,7 @@ pub fn preset_theme_json(preset: ThemePreset) -> String {
         "sidebar": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.125 } else { 0.945 }, 0.006, 62.0).hex(),
         "input": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.115 } else { 0.935 }, 0.006, 62.0).hex(),
         "control": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.245 } else { 0.995 }, 0.006, 62.0).hex(),
+        "border": oklch(if t.high_contrast { 1.0 } else if t.dark { 0.49 } else { 0.61 }, if t.high_contrast { 0.0 } else { 0.008 }, 62.0).hex(),
     });
     let doc = serde_json::json!({
         "name": t.name,

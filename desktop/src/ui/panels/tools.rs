@@ -14,7 +14,6 @@ use rune_kit::{
 use vaelguard_client::{AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy};
 use vaelguard_core::{
     BUILTIN_ICONS, GrantEffect, Id, SecretBytes, SecretText, VaultIconKind, VaultKind,
-    VaultSecretKind,
 };
 use vaelguard_seal::{PassphraseGenConfig, PasswordGenConfig};
 
@@ -111,11 +110,11 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
     let selected_group_name = s
         .backend
-        .selected_folder_id()
-        .map(|gid| s.backend.folder_display_path(gid))
+        .selected_group_id()
+        .map(|gid| s.backend.group_display_path(gid))
         .unwrap_or_else(|| "None (Root)".to_owned());
 
-    let has_local = s.backend.has_direct_local_client();
+    let has_local = s.backend.is_active_ready() && s.backend.selected_vault_id().is_some();
     let mut builtin_grid = row().w_full().gap(6.0).flex_wrap();
     for slug_s in BUILTIN_ICONS {
         let active = s.group_selected_icon == slug_s;
@@ -142,10 +141,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         .filter(|i| i.kind == VaultIconKind::CustomPng)
     {
         let id_owned = ic.id.clone();
-        let label = ic
-            .slug
-            .as_ref()
-            .map_or_else(|| ic.id[..8].to_owned(), |sl| sl.as_str().to_owned());
+        let label: String = ic.id.chars().take(8).collect();
         custom_grid = custom_grid.child(
             row()
                 .gap(6.0)
@@ -173,6 +169,80 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         );
     }
 
+    let mut groups_list = col().w_full().gap(4.0).child(
+        text("Groups (ordered by position)")
+            .font(k.ty.ui_medium)
+            .color(c.text_base),
+    );
+    {
+        let mut sorted = s.backend.groups().to_vec();
+        sorted.sort_by_key(|g| (g.sort_order, g.id));
+        for g in &sorted {
+            let gid = g.id;
+            let depth = s.backend.group_depth(gid);
+            let indent = (depth.saturating_sub(1) as f32) * 12.0;
+            let gname = g.name.clone();
+            let gparent = g.parent_id;
+            let gslug = g.slug.clone();
+            let gicon = g.icon_id.clone().unwrap_or_else(|| "folder".to_owned());
+            groups_list = groups_list.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .pl(indent)
+                    .child(
+                        text(gname.clone())
+                            .font(k.ty.small_medium)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        Button::new("Up")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .disabled(!has_local)
+                            .on_press(move |s: &mut DesktopApp| s.reorder_group_action(gid, true))
+                            .build(k)
+                            .key(format!("group-move-up-{gid}")),
+                    )
+                    .child(
+                        Button::new("Down")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .disabled(!has_local)
+                            .on_press(move |s: &mut DesktopApp| s.reorder_group_action(gid, false))
+                            .build(k)
+                            .key(format!("group-move-down-{gid}")),
+                    )
+                    .child(
+                        Button::new("Edit")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .disabled(!has_local)
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.group_modal = crate::state::GroupModalState {
+                                    parent_id: gparent,
+                                    name_edit: rune::TextEdit::new(gname.as_str()),
+                                    slug_edit: rune::TextEdit::new(gslug.as_str()),
+                                    icon_id: gicon.clone(),
+                                    error: None,
+                                };
+                                s.active_modal = ActiveModal::GroupRenameMove { group_id: gid };
+                            })
+                            .build(k)
+                            .key(format!("group-edit-row-{gid}")),
+                    ),
+            );
+        }
+        if sorted.is_empty() {
+            groups_list =
+                groups_list.child(text("No groups yet.").font(k.ty.small).color(c.text_faint));
+        }
+    }
+
     let mut panel = col()
         .key("groups-icons-panel")
         .w_full()
@@ -193,7 +263,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         );
     if !has_local {
         panel = panel.child(
-            text("Group & custom icon mutations require direct local unlock (disabled in Remote / Daemon mode).")
+            text("Unlock a vault to manage groups and icons.")
                 .font(k.ty.small)
                 .color(c.text_muted),
         );
@@ -228,30 +298,26 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     Button::new("Move to Root")
                         .variant(ButtonVariant::Outline)
-                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
+                        .disabled(!has_local || s.backend.selected_group_id().is_none())
                         .on_press(|s: &mut DesktopApp| s.move_selected_group_to_root())
                         .build(k),
                 )
                 .child(
                     Button::new("Trash Group")
                         .variant(ButtonVariant::Danger)
-                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
+                        .disabled(!has_local || s.backend.selected_group_id().is_none())
                         .on_press(|s: &mut DesktopApp| {
-                            if let (Some(vault_id), Some(folder_id)) = (
-                                s.backend.selected_vault_id(),
-                                s.backend.selected_folder_id(),
-                            ) {
-                                let label = s.backend.folder_display_path(folder_id);
+                            if let Some(folder_id) = s.backend.selected_group_id() {
+                                let label = s.backend.group_display_path(folder_id);
                                 let expected_row_version = s
                                     .backend
-                                    .folders()
+                                    .groups()
                                     .iter()
                                     .find(|f| f.id == folder_id)
                                     .map_or(0, |f| f.row_version);
                                 s.active_modal = ActiveModal::ConfirmDestructive(
                                     DestructiveAction::TrashGroup {
-                                        vault_id,
-                                        folder_id,
+                                        group_id: folder_id,
                                         expected_row_version,
                                         label,
                                     },
@@ -281,11 +347,13 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     Button::new("Rename Group")
                         .variant(ButtonVariant::Outline)
-                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
+                        .disabled(!has_local || s.backend.selected_group_id().is_none())
                         .on_press(|s: &mut DesktopApp| s.rename_selected_group())
                         .build(k),
                 ),
         )
+        .child(Divider::horizontal().build(k))
+        .child(groups_list)
         .child(Divider::horizontal().build(k))
         .child(
             text("Built-in 16 Icon Selector")
@@ -314,15 +382,6 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                         .build(k)
                         .grow(1.0)
                         .shrink(),
-                )
-                .child(
-                    TextInput::new(&s.custom_icon_slug_edit)
-                        .label("Slug (optional)")
-                        .placeholder("slug (optional)")
-                        .width(Some(140.0))
-                        .on_edit(|s: &mut DesktopApp| &mut s.custom_icon_slug_edit)
-                        .build(k)
-                        .key("custom-icon-slug-input"),
                 )
                 .child(
                     Button::new("Import Icon")
@@ -799,27 +858,16 @@ pub(crate) fn build_import_export_merge_panel(
             .disabled(fips),
         )
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    TextInput::new(&s.age_import_path_edit)
-                        .label("Archive Path")
-                        .disabled(fips)
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.age_import_path_edit)
-                        .build(k)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    TextInput::new(&s.age_import_vault_slug_edit)
-                        .label("Target Vault Slug")
-                        .disabled(fips)
-                        .width(Some(140.0))
-                        .on_edit(|s: &mut DesktopApp| &mut s.age_import_vault_slug_edit)
-                        .build(k),
-                ),
+            row().w_full().gap(8.0).child(
+                TextInput::new(&s.age_import_path_edit)
+                    .label("Archive Path")
+                    .disabled(fips)
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.age_import_path_edit)
+                    .build(k)
+                    .grow(1.0)
+                    .shrink(),
+            ),
         )
         .child(if s.age_import_mode_idx == 1 {
             TextInput::new(&s.age_import_ssh_path_edit)
@@ -852,25 +900,15 @@ pub(crate) fn build_import_export_merge_panel(
                 .color(c.text_base),
         )
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    TextInput::new(&s.merge_vgdb_path_edit)
-                        .label("Source .vgdb Path")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.merge_vgdb_path_edit)
-                        .build(k)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    TextInput::new(&s.merge_vault_slug_edit)
-                        .label("Vault Slug")
-                        .width(Some(140.0))
-                        .on_edit(|s: &mut DesktopApp| &mut s.merge_vault_slug_edit)
-                        .build(k),
-                ),
+            row().w_full().gap(8.0).child(
+                TextInput::new(&s.merge_vgdb_path_edit)
+                    .label("Source .vgdb Path")
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.merge_vgdb_path_edit)
+                    .build(k)
+                    .grow(1.0)
+                    .shrink(),
+            ),
         )
         .child(
             TextInput::new(&s.merge_vgdb_passphrase_edit)
@@ -907,7 +945,7 @@ pub(crate) fn build_import_export_merge_panel(
                 .child(meta_row(
                     k,
                     "Groups Created",
-                    &rep.folders_created.to_string(),
+                    &rep.groups_created.to_string(),
                 ))
                 .child(meta_row(
                     k,
@@ -1061,10 +1099,10 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    Checkbox::new(s.policy_include_subfolders)
+                    Checkbox::new(s.policy_include_subgroups)
                         .label("Include Subfolders")
                         .on_toggle(|s: &mut DesktopApp| {
-                            s.policy_include_subfolders = !s.policy_include_subfolders;
+                            s.policy_include_subgroups = !s.policy_include_subgroups;
                         })
                         .build(k)
                         .key("policy-include-subfolders-chk"),
@@ -1272,6 +1310,216 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
     }
 
     panel
+}
+
+fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut section = col()
+        .key("ssh-agent-section")
+        .w_full()
+        .gap(8.0)
+        .child(text("SSH Agent").font(k.ty.ui_medium).color(c.text_base));
+    match &s.ssh_agent_status {
+        Some(st) => {
+            section = section
+                .child(meta_row(
+                    k,
+                    "Socket Path",
+                    &st.socket_path.display().to_string(),
+                ))
+                .child(meta_row(
+                    k,
+                    "Listener",
+                    if st.enabled { "Enabled" } else { "Disabled" },
+                ))
+                .child(meta_row(
+                    k,
+                    "Local Identities",
+                    &st.local_identities.to_string(),
+                ));
+            for sess in &st.remote_sessions {
+                let vid = sess.vault_id;
+                section = section.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "Remote vault {} · expires {}",
+                                sess.vault_id, sess.expires_at_unix_secs
+                            ))
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted)
+                            .grow(1.0)
+                            .truncate()
+                            .a11y_hidden(),
+                        )
+                        .child(
+                            Button::new("Detach")
+                                .variant(ButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Mini)
+                                .on_press(move |s: &mut DesktopApp| {
+                                    s.ssh_agent_detach_action(Some(vid))
+                                })
+                                .build(k)
+                                .key(format!("ssh-agent-detach-{vid}")),
+                        ),
+                );
+            }
+        }
+        None => {
+            section = section.child(
+                text("Connect the shared daemon to view SSH agent status.")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        }
+    }
+    section = section.child(
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                Button::new("Refresh Status")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!s.backend.is_daemon_connected())
+                    .on_press(|s: &mut DesktopApp| s.refresh_ssh_agent_action())
+                    .build(k)
+                    .key("ssh-agent-refresh-btn"),
+            )
+            .child(
+                Button::new("List SSH Identities")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!s.backend.is_active_ready())
+                    .on_press(|s: &mut DesktopApp| s.list_ssh_identities_action())
+                    .build(k)
+                    .key("ssh-agent-list-identities-btn"),
+            ),
+    );
+    for ident in s.backend.ssh_secret_identities() {
+        let line = ident.public_key_line.clone();
+        let copy_line = line.clone();
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .child(
+                            text(ident.key.as_str())
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(format!("{} {}", ident.algorithm, ident.comment))
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .truncate()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(line)
+                                .font(k.ty.small.mono())
+                                .color(c.text_muted)
+                                .truncate()
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    Button::new("Copy Public Key")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Mini)
+                        .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                            s.copy_non_secret_with_ttl(
+                                tx,
+                                &copy_line,
+                                "SSH public key copied (30s).",
+                            );
+                        })
+                        .build(k)
+                        .key(format!("ssh-agent-copy-pubkey-{}", ident.secret_id)),
+                ),
+        );
+    }
+    section = section.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                TextInput::new(&s.ssh_agent_lease_ttl_edit)
+                    .label("Lease TTL (seconds, 0 to 86400)")
+                    .placeholder("3600")
+                    .width(Some(200.0))
+                    .on_edit(|s: &mut DesktopApp| &mut s.ssh_agent_lease_ttl_edit)
+                    .build(k)
+                    .key("ssh-agent-lease-ttl-input"),
+            )
+            .child(
+                Button::new("Set Local Lease")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(!s.backend.is_daemon_connected())
+                    .on_press(|s: &mut DesktopApp| s.ssh_agent_set_lease_action())
+                    .build(k)
+                    .key("ssh-agent-set-lease-btn"),
+            ),
+    );
+    if s.backend.mode() == crate::backend::BackendMode::Remote {
+        let attachable = s
+            .backend
+            .selected_vault()
+            .is_some_and(|v| v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed);
+        section = section.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    TextInput::new(&s.ssh_agent_api_key_edit)
+                        .label("Remote API Key (optional)")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.ssh_agent_api_key_edit)
+                        .build(k)
+                        .key("ssh-agent-api-key-input")
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    Button::new("Attach Remote Vault")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!attachable || !s.backend.is_daemon_connected())
+                        .on_press(|s: &mut DesktopApp| s.ssh_agent_attach_action())
+                        .build(k)
+                        .key("ssh-agent-attach-remote-btn"),
+                )
+                .child(
+                    Button::new("Detach All Remote")
+                        .variant(ButtonVariant::GhostMuted)
+                        .disabled(!s.backend.is_daemon_connected())
+                        .on_press(|s: &mut DesktopApp| s.ssh_agent_detach_action(None))
+                        .build(k)
+                        .key("ssh-agent-detach-all-btn"),
+                ),
+        );
+        if !attachable {
+            section = section.child(
+                text("Attach requires a remote ServerSealed vault.")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        }
+    }
+    section
 }
 
 pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -1492,6 +1740,10 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                 .key("sync-fips-disabled-notice"),
         );
     }
+
+    panel = panel
+        .child(Divider::horizontal().build(k))
+        .child(build_ssh_agent_section(s, k));
 
     if let Some(report) = s.backend.last_sync_report() {
         panel = panel.child(
@@ -1814,13 +2066,25 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                 &s.backend
                     .members()
                     .iter()
-                    .map(|m| format!("{} [{}]", m.email, m.roles.join(",")))
+                    .map(|m| {
+                        format!(
+                            "{} [{} · {}]",
+                            m.principal_id,
+                            m.role.as_str(),
+                            m.state.as_str()
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("; "),
             ));
     }
 
-    if !s.backend.remote_audit().is_empty() {
+    let audit_entries: &[crate::backend::AuditSummary] = if s.backend.audit().is_empty() {
+        s.backend.remote_audit()
+    } else {
+        s.backend.audit()
+    };
+    if !audit_entries.is_empty() || s.backend.is_remote_connected() {
         let mut audit_col = col()
             .w_full()
             .padding(10.0)
@@ -1828,8 +2092,27 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
             .radius(k.radius.md)
             .fill(c.layer_01)
             .border(1.0, c.border_base)
-            .child(text("Audit Log").font(k.ty.ui_medium).color(c.text_base));
-        for entry in s.backend.remote_audit().iter().take(10) {
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Audit Log")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Refresh Audit")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .on_press(|s: &mut DesktopApp| s.refresh_audit_action())
+                            .build(k)
+                            .key("refresh-audit-btn"),
+                    ),
+            );
+        for entry in audit_entries.iter().take(10) {
             audit_col = audit_col.child(meta_row(
                 k,
                 &format!("#{} {}", entry.chain_seq, entry.action),
@@ -1930,41 +2213,31 @@ impl DesktopApp {
     }
 
     pub(crate) fn create_group(&mut self) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            self.set_error("Select a vault first.");
-            return;
-        };
         let name = self.group_name_edit.text.trim().to_owned();
-        let notes = self.group_notes_edit.text.trim().to_owned();
-        let parent_id = self.backend.selected_folder_id();
+        if name.is_empty() {
+            self.set_error("Group name is required.");
+            return;
+        }
+        let parent_id = self.backend.selected_group_id();
         let icon = self.group_selected_icon.clone();
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.create_group(
-            vault_id,
-            parent_id,
-            &name,
-            Some(&icon),
-            (!notes.is_empty()).then_some(notes.as_str()),
-        )) {
-            Ok(f) => self.set_info(format!(
-                "Group '{}' created.",
-                f.name.as_deref().unwrap_or("group")
-            )),
+        match rt.block_on(
+            self.backend
+                .create_group(parent_id, &name, None, Some(icon.as_str()), 0),
+        ) {
+            Ok(f) => self.set_info(format!("Group '{}' created.", f.name)),
             Err(e) => self.set_error(e),
         }
     }
 
     pub(crate) fn rename_selected_group(&mut self) {
-        let (Some(vault_id), Some(folder_id)) = (
-            self.backend.selected_vault_id(),
-            self.backend.selected_folder_id(),
-        ) else {
+        let Some(folder_id) = self.backend.selected_group_id() else {
             self.set_error("Select a group in the sidebar first.");
             return;
         };
         let Some(rv) = self
             .backend
-            .folders()
+            .groups()
             .iter()
             .find(|f| f.id == folder_id)
             .map(|f| f.row_version)
@@ -1972,27 +2245,25 @@ impl DesktopApp {
             return;
         };
         let new_name = self.group_rename_edit.text.trim().to_owned();
+        if new_name.is_empty() {
+            self.set_error("New group name is required.");
+            return;
+        }
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .rename_group(vault_id, folder_id, &new_name, rv),
-        ) {
+        match rt.block_on(self.backend.rename_group(folder_id, &new_name, rv)) {
             Ok(_) => self.set_info("Group renamed (paths cascaded)."),
             Err(e) => self.set_error(e),
         }
     }
 
     pub(crate) fn move_selected_group_to_root(&mut self) {
-        let (Some(vault_id), Some(folder_id)) = (
-            self.backend.selected_vault_id(),
-            self.backend.selected_folder_id(),
-        ) else {
+        let Some(folder_id) = self.backend.selected_group_id() else {
             self.set_error("Select a group first.");
             return;
         };
         let Some(rv) = self
             .backend
-            .folders()
+            .groups()
             .iter()
             .find(|f| f.id == folder_id)
             .map(|f| f.row_version)
@@ -2000,23 +2271,20 @@ impl DesktopApp {
             return;
         };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.move_group(vault_id, folder_id, None, rv)) {
+        match rt.block_on(self.backend.move_group(folder_id, None, rv)) {
             Ok(()) => self.set_info("Group moved to root (paths cascaded)."),
             Err(e) => self.set_error(e),
         }
     }
 
     pub(crate) fn set_selected_group_icon(&mut self, icon_id: &str) {
-        let (Some(vault_id), Some(folder_id)) = (
-            self.backend.selected_vault_id(),
-            self.backend.selected_folder_id(),
-        ) else {
+        let Some(folder_id) = self.backend.selected_group_id() else {
             self.group_selected_icon = icon_id.to_owned();
             return;
         };
         let Some(rv) = self
             .backend
-            .folders()
+            .groups()
             .iter()
             .find(|f| f.id == folder_id)
             .map(|f| f.row_version)
@@ -2025,28 +2293,16 @@ impl DesktopApp {
         };
         self.group_selected_icon = icon_id.to_owned();
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .set_group_icon(vault_id, folder_id, Some(icon_id), rv),
-        ) {
+        match rt.block_on(self.backend.set_group_icon(folder_id, Some(icon_id), rv)) {
             Ok(()) => self.set_info("Group icon updated."),
             Err(e) => self.set_error(e),
         }
     }
 
     pub(crate) fn import_custom_icon(&mut self) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            self.set_error("Select a vault first.");
-            return;
-        };
         let path = PathBuf::from(self.custom_icon_path_edit.text.trim());
-        let slug_raw = self.custom_icon_slug_edit.text.trim().to_owned();
-        let slug = (!slug_raw.is_empty()).then_some(slug_raw);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .import_custom_icon_file(vault_id, slug.as_deref(), &path),
-        ) {
+        match rt.block_on(self.backend.import_custom_icon_file(&path)) {
             Ok(ic) => {
                 self.sync_custom_icon_pixels();
                 self.set_info(format!("Imported custom PNG icon '{}'.", ic.id));
@@ -2097,10 +2353,8 @@ impl DesktopApp {
         let path = PathBuf::from(self.breach_hashlist_path_edit.text.trim());
         let pw_bytes = if let Some(g) = self.backend.generated_secret() {
             SecretBytes::from_slice(g.value.as_bytes())
-        } else if !self.editor.secret_value_edit.text.is_empty() {
-            SecretBytes::from_slice(self.editor.secret_value_edit.text.as_bytes())
-        } else if !self.editor.login_password_edit.text.is_empty() {
-            SecretBytes::from_slice(self.editor.login_password_edit.text.as_bytes())
+        } else if !self.editor.value_edit.text.is_empty() {
+            SecretBytes::from_slice(self.editor.value_edit.text.as_bytes())
         } else {
             self.set_error("Generate a password or enter one in the Entry editor first.");
             return;
@@ -2115,8 +2369,8 @@ impl DesktopApp {
         }
     }
 
-    /// Populate the active `Secret`/`Login` editor draft with the current generated secret
-    /// without clearing other draft fields, or open a new `Secret` draft if not editing.
+    /// Populate the active editor draft's primary value with the generated
+    /// secret without clearing other draft fields, or open a new draft.
     pub fn fill_generated_into_entry_form(&mut self) {
         let Some(generated) = self.backend.generated_secret() else {
             return;
@@ -2126,43 +2380,14 @@ impl DesktopApp {
             self.pane,
             RightPaneView::NewEntry | RightPaneView::NewVersion
         ) {
-            match self.editor.kind {
-                VaultSecretKind::Login => {
-                    self.editor
-                        .login_password_edit
-                        .replace_text(cloned.as_str());
-                    self.set_info(
-                        "Filled generated password into active Login draft without clearing other fields.",
-                    );
-                    return;
-                }
-                VaultSecretKind::Secret => {
-                    if self.editor.secret_is_kv {
-                        if let Some(first) = self.editor.secret_kv_fields.first_mut() {
-                            first.value.replace_text(cloned.as_str());
-                        } else {
-                            self.editor.secret_is_kv = false;
-                            self.editor.secret_value_edit.replace_text(cloned.as_str());
-                        }
-                    } else {
-                        self.editor.secret_value_edit.replace_text(cloned.as_str());
-                    }
-                    self.set_info(
-                        "Filled generated secret into active Secret draft without clearing other fields.",
-                    );
-                    return;
-                }
-                _ if !self.editor.is_dirty() => {}
-                _ => {
-                    self.set_error(
-                        "Save or discard your active non-Secret/Login draft before creating a new Secret.",
-                    );
-                    return;
-                }
-            }
+            self.editor.value_edit.replace_text(cloned.as_str());
+            self.set_info(
+                "Filled generated secret into the active draft without clearing other fields.",
+            );
+            return;
         }
-        self.open_create_editor(VaultSecretKind::Secret);
-        self.editor.secret_value_edit.replace_text(cloned.as_str());
+        self.open_create_editor("login");
+        self.editor.value_edit.replace_text(cloned.as_str());
         self.set_info("Filled generated secret into masked entry field.");
     }
 
@@ -2177,11 +2402,6 @@ impl DesktopApp {
             ));
             return;
         }
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            self.set_error("Select a vault first.");
-            return;
-        };
-
         let target = match self.age_export_mode_idx {
             0 => AgeExportTarget::X25519Recipients(vec![recipient]),
             1 => AgeExportTarget::SshRecipients(vec![recipient]),
@@ -2189,10 +2409,7 @@ impl DesktopApp {
         };
         let armored = self.age_export_armored;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .export_vault_age(vault_id, &out_path, &target, armored),
-        ) {
+        match rt.block_on(self.backend.export_vault_age(&out_path, &target, armored)) {
             Ok(()) => self.set_info(format!("Exported vault to {}", out_path.display())),
             Err(e) => self.set_error(e),
         }
@@ -2200,7 +2417,6 @@ impl DesktopApp {
 
     pub(crate) fn run_age_import(&mut self) {
         let archive_path = PathBuf::from(self.age_import_path_edit.text.trim());
-        let vault_slug = self.age_import_vault_slug_edit.text.trim().to_owned();
         let secret = SecretText::new(self.age_import_secret_edit.text.as_str());
         let ssh_key_path = PathBuf::from(self.age_import_ssh_path_edit.text.trim());
         self.age_import_secret_edit.replace_text("");
@@ -2218,12 +2434,10 @@ impl DesktopApp {
         };
         let strategy = self.merge_strategy;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.import_vault_age(
-            &vault_slug,
-            &archive_path,
-            &identity,
-            strategy,
-        )) {
+        match rt.block_on(
+            self.backend
+                .import_vault_age(&archive_path, &identity, strategy),
+        ) {
             Ok(rep) => {
                 self.sync_custom_icon_pixels();
                 self.set_info(format!(
@@ -2240,7 +2454,6 @@ impl DesktopApp {
 
     pub(crate) fn run_vgdb_merge(&mut self) {
         let src_path = PathBuf::from(self.merge_vgdb_path_edit.text.trim());
-        let vault_slug = self.merge_vault_slug_edit.text.trim().to_owned();
         let pw = (!self.merge_vgdb_passphrase_edit.text.is_empty())
             .then(|| SecretBytes::from_slice(self.merge_vgdb_passphrase_edit.text.as_bytes()));
         self.merge_vgdb_passphrase_edit.replace_text("");
@@ -2253,7 +2466,6 @@ impl DesktopApp {
             pw.as_ref(),
             None,
             None,
-            &vault_slug,
             strategy,
             litestream,
         )) {
@@ -2272,10 +2484,10 @@ impl DesktopApp {
     }
 
     pub(crate) fn submit_agent_policy(&mut self) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
+        if self.backend.selected_vault_id().is_none() {
             self.set_error("Select a vault first.");
             return;
-        };
+        }
         let name = self.policy_name_edit.text.trim().to_owned();
         let effect = if self.policy_effect_is_deny {
             GrantEffect::Deny
@@ -2283,7 +2495,7 @@ impl DesktopApp {
             GrantEffect::Allow
         };
         let folder_id = if self.policy_scope_selected_group {
-            self.backend.selected_folder_id()
+            self.backend.selected_group_id()
         } else {
             None
         };
@@ -2323,12 +2535,11 @@ impl DesktopApp {
 
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.create_or_update_agent_policy(
-            vault_id,
             &name,
             None,
             effect,
             folder_id,
-            self.policy_include_subfolders,
+            self.policy_include_subgroups,
             secret_id,
             path_pattern,
             tag_key,
@@ -2346,14 +2557,8 @@ impl DesktopApp {
     }
 
     pub(crate) fn revoke_agent_policy(&mut self, policy_id: Id, expected_rv: u64) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            return;
-        };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .revoke_agent_policy(vault_id, policy_id, expected_rv),
-        ) {
+        match rt.block_on(self.backend.revoke_agent_policy(policy_id, expected_rv)) {
             Ok(()) => {
                 self.selected_policy_ids.retain(|id| *id != policy_id);
                 self.set_info("Agent policy revoked.");
@@ -2375,10 +2580,10 @@ impl DesktopApp {
     }
 
     pub(crate) fn mint_agent_token(&mut self) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
+        if self.backend.selected_vault_id().is_none() {
             self.set_error("Select a vault first.");
             return;
-        };
+        }
         let label = self.agent_token_label_edit.text.trim().to_owned();
         let policy_ids = if self.selected_policy_ids.is_empty() {
             self.backend
@@ -2405,27 +2610,18 @@ impl DesktopApp {
             }
         };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.issue_agent_token(
-            vault_id,
-            &label,
-            &policy_ids,
-            None,
-            max_uses,
-        )) {
+        match rt.block_on(
+            self.backend
+                .issue_agent_token(&label, &policy_ids, None, max_uses),
+        ) {
             Ok(_) => self.set_info("Minted show-once vgc_* agent token."),
             Err(e) => self.set_error(e),
         }
     }
 
     pub(crate) fn revoke_agent_token(&mut self, token_id: Id, expected_rv: u64) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            return;
-        };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .revoke_agent_token(vault_id, token_id, expected_rv),
-        ) {
+        match rt.block_on(self.backend.revoke_agent_token(token_id, expected_rv)) {
             Ok(()) => self.set_info("Agent token revoked."),
             Err(e) => self.set_error(e),
         }
@@ -2471,10 +2667,10 @@ impl DesktopApp {
             ));
             return;
         }
-        let Some(local_id) = self.backend.selected_vault_id() else {
+        if self.backend.selected_vault_id().is_none() {
             self.set_error("Select a local vault first.");
             return;
-        };
+        }
         let Some(remote_id) = self
             .selected_sync_remote_vault_id
             .or_else(|| self.backend.remote_vaults().first().map(|v| v.id))
@@ -2483,7 +2679,7 @@ impl DesktopApp {
             return;
         };
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.sync_vault_with_remote(local_id, remote_id)) {
+        match rt.block_on(self.backend.sync_vault_with_remote(remote_id)) {
             Ok(report) => self.set_info(format!(
                 "Sync complete: pulled {}, pushed {}, conflicts {}.",
                 report.pulled,
@@ -2512,7 +2708,10 @@ impl DesktopApp {
             }
         });
         match res {
-            Ok(()) => self.set_info("Connected to remote vaelguard-server."),
+            Ok(()) => {
+                self.sync_domain_state();
+                self.set_info("Connected to remote vaelguard-server.");
+            }
             Err(e) => self.set_error(e),
         }
     }
@@ -2531,10 +2730,13 @@ impl DesktopApp {
             }
         });
         match res {
-            Ok(status) => self.set_info(format!(
-                "Server status: {}",
-                if status.locked { "Locked" } else { "Unlocked" }
-            )),
+            Ok(status) => {
+                self.sync_domain_state();
+                self.set_info(format!(
+                    "Server status: {}",
+                    if status.locked { "Locked" } else { "Unlocked" }
+                ));
+            }
             Err(e) => self.set_error(e),
         }
     }
@@ -2588,6 +2790,151 @@ impl DesktopApp {
             &created,
             "New API key copied to clipboard (auto-clears in 30s).",
         );
+    }
+
+    pub(crate) fn refresh_audit_action(&mut self) {
+        let rt = Arc::clone(&self.tokio_rt);
+        rt.block_on(self.backend.refresh_audit_only());
+        self.set_info("Audit log refreshed.");
+    }
+
+    pub(crate) fn reorder_group_action(&mut self, group_id: Id, up: bool) {
+        let Some(group) = self
+            .backend
+            .groups()
+            .iter()
+            .find(|g| g.id == group_id)
+            .cloned()
+        else {
+            return;
+        };
+        let parent_id = group.parent_id;
+        let mut sorted_pairs: Vec<(i64, Id)> = self
+            .backend
+            .groups()
+            .iter()
+            .filter(|g| g.parent_id == parent_id)
+            .map(|g| (g.sort_order, g.id))
+            .collect();
+        sorted_pairs.sort();
+        let mut siblings: Vec<Id> = sorted_pairs.into_iter().map(|(_, id)| id).collect();
+        let Some(pos) = siblings.iter().position(|id| *id == group_id) else {
+            return;
+        };
+        let other = if up {
+            if pos == 0 {
+                return;
+            }
+            pos - 1
+        } else {
+            if pos + 1 >= siblings.len() {
+                return;
+            }
+            pos + 1
+        };
+        siblings.swap(pos, other);
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.reorder_groups(parent_id, &siblings)) {
+            Ok(()) => self.set_info("Group order updated."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn parse_ssh_ttl(&mut self) -> Option<u64> {
+        let raw = self.ssh_agent_lease_ttl_edit.text.trim();
+        match raw.parse::<u64>() {
+            Ok(v) if v <= 86_400 => Some(v),
+            _ => {
+                self.set_error("SSH agent lease TTL must be an integer from 0 to 86400 seconds.");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn refresh_ssh_agent_action(&mut self) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.refresh_ssh_agent_status()) {
+            Ok(_) => {
+                self.sync_domain_state();
+                self.set_info("SSH agent status refreshed.");
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn list_ssh_identities_action(&mut self) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.list_ssh_secret_identities()) {
+            Ok(list) => self.set_info(format!("Listed {} SSH identities.", list.len())),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn ssh_agent_set_lease_action(&mut self) {
+        let Some(ttl) = self.parse_ssh_ttl() else {
+            return;
+        };
+        let db_path = self.backend.local_db_path().map(PathBuf::from);
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.ssh_agent_set_lease(db_path, ttl)) {
+            Ok(()) => {
+                self.sync_domain_state();
+                if ttl == 0 {
+                    self.set_info("Local SSH agent lease revoked.");
+                } else {
+                    self.set_info(format!("Local SSH agent lease set to {ttl}s."));
+                }
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn ssh_agent_attach_action(&mut self) {
+        let Some(vault_id) = self.backend.selected_vault_id() else {
+            self.set_error("Select a remote vault first.");
+            return;
+        };
+        if !self
+            .backend
+            .selected_vault()
+            .is_some_and(|v| v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed)
+        {
+            self.set_error("SSH agent attach requires a ServerSealed vault.");
+            return;
+        }
+        let Some(ttl) = self.parse_ssh_ttl() else {
+            return;
+        };
+        let base_url = self.remote_url_edit.text.trim().to_owned();
+        if base_url.is_empty() {
+            self.set_error("Remote server URL is required.");
+            return;
+        }
+        let api_key = (!self.ssh_agent_api_key_edit.text.trim().is_empty())
+            .then(|| SecretText::new(self.ssh_agent_api_key_edit.text.as_str()));
+        self.ssh_agent_api_key_edit.replace_text("");
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(
+            self.backend
+                .ssh_agent_attach_remote(&base_url, vault_id, api_key, ttl),
+        ) {
+            Ok(()) => {
+                self.sync_domain_state();
+                self.set_info("Remote vault attached to SSH agent.");
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    pub(crate) fn ssh_agent_detach_action(&mut self, vault_id: Option<Id>) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.ssh_agent_detach_remote(vault_id)) {
+            Ok(()) => {
+                self.sync_domain_state();
+                self.set_info("Remote vault detached from SSH agent.");
+            }
+            Err(e) => self.set_error(e),
+        }
     }
 
     pub(crate) fn apply_custom_theme(&mut self) {

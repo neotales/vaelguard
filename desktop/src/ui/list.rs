@@ -1,37 +1,349 @@
-//! Metadata-only search, composable facets, and flat master list.
+//! Center list pane: metadata-only search and facets for Secrets, plus plain
+//! list panes for the Certs and Keys domains.
+
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{ButtonVariant, Kit, Select, SelectAppearance, glyphs};
-use vaelguard_core::VaultSecretKind;
+use vaelguard_core::api::{CertSummaryDto, KeySummaryDto};
 
 use super::controls::{Button, TextInput, selection_row};
-use super::{kind_icon_slug, kind_label, render_entry_icon};
-use crate::backend::{EntryFilterChip, EntrySort, ExpiryState, HealthFilter, classify_expiry};
-use crate::state::{DesktopApp, ImportModalKind, OpenDropdown};
+use super::{key_usage_label, kind_icon_slug, kind_label, render_entry_icon};
+use crate::backend::{
+    BackendMode, EntryFilterChip, EntrySort, ExpiryState, HealthFilter, classify_expiry,
+};
+use crate::state::{DesktopApp, DomainView, ImportModalKind, OpenDropdown};
+
+fn expiry_suffix(expires_at: Option<&str>) -> &'static str {
+    match classify_expiry(expires_at) {
+        ExpiryState::Expired => " · Expired",
+        ExpiryState::ExpiringSoon => " · Expiring soon",
+        _ => "",
+    }
+}
+
+fn pane_shell(k: &Kit, title: &str, entries: El, footer: El) -> El {
+    let _ = title;
+    col()
+        .key("entry-list-pane")
+        .w(340.0)
+        .h_full()
+        .fill(k.c.bg_base)
+        .child(footer)
+        .child(el_divider(k))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(entries),
+        )
+}
+
+fn el_divider(k: &Kit) -> El {
+    rune::el().w_full().h(1.0).fill(k.c.border_muted)
+}
 
 pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    match s.domain_view {
+        DomainView::Certs => build_cert_list(s, k),
+        DomainView::Keys => build_key_list(s, k),
+        DomainView::Secrets => build_secret_list(s, k, overlays),
+    }
+}
+
+fn list_header(
+    s: &DesktopApp,
+    k: &Kit,
+    title: &str,
+    new_label: &str,
+    new_key: &str,
+    import_key: &str,
+    on_new: fn(&mut DesktopApp),
+) -> El {
+    let c = &k.c;
+    col()
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .fill(c.layer_01)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(title.to_owned())
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Import…")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!s.backend.has_direct_local_client())
+                        .on_press(|s: &mut DesktopApp| {
+                            s.open_import_modal(ImportModalKind::CertificateOrPfx);
+                        })
+                        .build(k)
+                        .key(import_key.to_owned()),
+                )
+                .child(
+                    Button::new(new_label.to_owned())
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(s.backend.selected_vault_id().is_none())
+                        .on_press(on_new)
+                        .build(k)
+                        .key(new_key.to_owned()),
+                ),
+        )
+}
+
+fn build_cert_list(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut entries = col()
+        .key("certs-list")
+        .role("list")
+        .label("Certificates")
+        .w_full();
+    for cert in &s.certs {
+        let cert_id = cert.id;
+        let selected = s.selected_cert_id == Some(cert_id);
+        let expiry = expiry_suffix(cert.expires_at.as_deref().or(Some(cert.not_after.as_str())));
+        entries = entries.child(cert_row(s, k, cert, selected, expiry));
+    }
+    if s.certs.is_empty() {
+        entries = entries.child(
+            text(if s.backend.selected_vault_id().is_some() {
+                "No certificates in this vault."
+            } else {
+                "Unlock a vault to see certificates."
+            })
+            .font(k.ty.ui)
+            .color(c.text_muted)
+            .padding(12.0)
+            .wrap()
+            .w_full(),
+        );
+    }
+    let header = list_header(
+        s,
+        k,
+        "Certificates",
+        "New",
+        "new-cert-btn",
+        "list-import-cert-btn",
+        |s: &mut DesktopApp| {
+            s.selected_cert_id = None;
+            s.cert_key_name_edit.replace_text("");
+            s.cert_key_desc_edit.replace_text("");
+            s.cert_leaf_pem_edit.replace_text("");
+            s.switch_pane(crate::state::RightPaneView::Detail);
+        },
+    );
+    let footer = col().w_full().child(header).child(
+        row().w_full().px(12.0).py(4.0).child(
+            text(format!("{} certificates", s.certs.len()))
+                .key("cert-match-count")
+                .role("status")
+                .font(k.ty.small.mono())
+                .color(c.text_muted),
+        ),
+    );
+    pane_shell(k, "Certificates", entries, footer)
+}
+
+fn cert_row(
+    s: &DesktopApp,
+    k: &Kit,
+    cert: &CertSummaryDto,
+    selected: bool,
+    expiry: &'static str,
+) -> El {
+    let c = &k.c;
+    let cert_id = cert.id;
+    selection_row(row(), k, selected)
+        .key(format!("entry-{cert_id}"))
+        .role("button")
+        .label(format!("{} ({})", cert.name, cert.subject))
+        .help(cert.subject.as_str())
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .min_h(64.0)
+        .px(10.0)
+        .py(9.0)
+        .gap(10.0)
+        .center_y()
+        .on_press(move |s: &mut DesktopApp| s.select_cert(cert_id))
+        .child(render_entry_icon(s, None, "cert", 16.0, c.text_muted).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(cert.name.as_str())
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate()
+                        .help_when_truncated(cert.name.as_str())
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(cert.subject.as_str())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate()
+                        .help_when_truncated(cert.subject.as_str())
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(format!("SHA-256 {}{expiry}", cert.fingerprint))
+                        .font(k.ty.small.mono())
+                        .color(if expiry.is_empty() {
+                            c.text_muted
+                        } else {
+                            c.warning.fg
+                        })
+                        .truncate()
+                        .help_when_truncated(cert.fingerprint.as_str())
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+fn build_key_list(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let mut entries = col().key("keys-list").role("list").label("Keys").w_full();
+    for key in &s.keys {
+        let key_id = key.id;
+        let selected = s.selected_key_id == Some(key_id);
+        entries = entries.child(key_row(s, k, key, selected));
+    }
+    if s.keys.is_empty() {
+        entries = entries.child(
+            text(if s.backend.selected_vault_id().is_some() {
+                "No keys in this vault."
+            } else {
+                "Unlock a vault to see keys."
+            })
+            .font(k.ty.ui)
+            .color(c.text_muted)
+            .padding(12.0)
+            .wrap()
+            .w_full(),
+        );
+    }
+    let header = list_header(
+        s,
+        k,
+        "Keys",
+        "New",
+        "new-key-btn",
+        "list-import-key-btn",
+        |s: &mut DesktopApp| {
+            s.selected_key_id = None;
+            s.cert_key_name_edit.replace_text("");
+            s.cert_key_desc_edit.replace_text("");
+            s.open_keygen_modal(false);
+        },
+    );
+    let footer = col().w_full().child(header).child(
+        row().w_full().px(12.0).py(4.0).child(
+            text(format!("{} keys", s.keys.len()))
+                .key("key-match-count")
+                .role("status")
+                .font(k.ty.small.mono())
+                .color(c.text_muted),
+        ),
+    );
+    pane_shell(k, "Keys", entries, footer)
+}
+
+fn key_row(s: &DesktopApp, k: &Kit, key: &KeySummaryDto, selected: bool) -> El {
+    let c = &k.c;
+    let key_id = key.id;
+    let kind_text = match key.key_kind {
+        Some(kk) => crate::state::key_kind_label(kk).to_owned(),
+        None => key.algorithm.clone(),
+    };
+    let revoked = key.revoked_at.is_some();
+    let revoked_suffix = if revoked { " · Revoked" } else { "" };
+    selection_row(row(), k, selected)
+        .key(format!("entry-{key_id}"))
+        .role("button")
+        .label(format!("{} ({})", key.name, kind_text))
+        .checked(selected)
+        .focusable(true)
+        .w_full()
+        .min_h(64.0)
+        .px(10.0)
+        .py(9.0)
+        .gap(10.0)
+        .center_y()
+        .on_press(move |s: &mut DesktopApp| s.select_key(key_id))
+        .child(render_entry_icon(s, None, "key", 16.0, c.text_muted).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(key.name.as_str())
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate()
+                        .help_when_truncated(key.name.as_str())
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        key_usage_label(key.key_usage),
+                        kind_text
+                    ))
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .a11y_hidden(),
+                )
+                .child(
+                    text(format!("SHA-256 {}{revoked_suffix}", key.fingerprint))
+                        .font(k.ty.small.mono())
+                        .color(if revoked { c.danger.fg } else { c.text_muted })
+                        .truncate()
+                        .help_when_truncated(key.fingerprint.as_str())
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let mut input_kit = k.clone();
     input_kit.c.bg_base = k.c.surface_base;
     input_kit.c.bg_button_neutral = k.c.surface_base;
-    let search = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.search_edit)
-                .label("Search entry metadata")
-                .placeholder("Search entries…  Ctrl+K")
-                .leading_icon(&glyphs::SEARCH)
-                .width(None)
-                .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
-                .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
-                .build(&input_kit)
-                .key("search-box")
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
+    let mut search_row = row().w_full().gap(6.0).center_y().child(
+        TextInput::new(&s.search_edit)
+            .label("Search entry metadata")
+            .placeholder("Search entries…  Ctrl+K")
+            .leading_icon(&glyphs::SEARCH)
+            .width(None)
+            .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
+            .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
+            .build(&input_kit)
+            .key("search-box")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    if s.backend.mode() == BackendMode::Remote {
+        search_row = search_row.child(
             Button::new(if s.backend.search_all_vaults() {
                 "All vaults"
             } else {
@@ -43,6 +355,8 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
             .key("search-scope")
             .help("Change search scope"),
         );
+    }
+    let search = search_row;
 
     let mut kinds = row()
         .key("filter-chips")
@@ -115,12 +429,7 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
         let tags = s.backend.vault_tags().to_vec();
         let current = s.backend.tag_filter();
         let mut labels = vec!["All tags".to_owned()];
-        labels.extend(tags.iter().map(|(key, value)| {
-            value.as_ref().map_or_else(
-                || format!("Tag: {key}"),
-                |value| format!("Tag: {key}={value}"),
-            )
-        }));
+        labels.extend(tags.iter().map(|t| format!("Tag: {}", t.as_pair())));
         let index = current
             .and_then(|t| tags.iter().position(|v| v == t))
             .map_or(0, |i| i + 1);
@@ -166,18 +475,25 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
             .backend
             .selected_detail()
             .is_some_and(|d| d.secret.id == id);
-        let title = secret.title.as_deref().unwrap_or(&secret.path);
-        let expiry = match classify_expiry(secret.expires_at.as_deref()) {
-            ExpiryState::Expired => " · Expired",
-            ExpiryState::ExpiringSoon => " · Expiring soon",
-            _ => "",
+        let title = secret.leaf_key.as_str();
+        let expiry = expiry_suffix(secret.expires_at.as_deref());
+        let subtitle = if s.backend.search_all_vaults() {
+            let slug = s
+                .backend
+                .vaults()
+                .iter()
+                .find(|v| v.id == vault)
+                .map_or("", |v| v.slug.as_str());
+            format!("{slug} / {}", secret.key)
+        } else {
+            secret.key.clone()
         };
         entries = entries.child(
             selection_row(row(), k, selected)
                 .key(format!("entry-{id}"))
                 .role("button")
-                .label(format!("{title} ({})", secret.path))
-                .help(secret.path.as_str())
+                .label(format!("{title} ({})", secret.key))
+                .help(secret.key.as_str())
                 .checked(selected)
                 .focusable(true)
                 .w_full()
@@ -186,12 +502,12 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
                 .py(9.0)
                 .gap(10.0)
                 .center_y()
-                .on_press(move |s: &mut DesktopApp| s.select_secret(vault, id))
+                .on_press(move |s: &mut DesktopApp| s.select_secret(id))
                 .child(
                     render_entry_icon(
                         s,
                         s.backend.secret_icon_id(id),
-                        kind_icon_slug(secret.secret_kind),
+                        kind_icon_slug(&secret.secret_type),
                         16.0,
                         c.text_muted,
                     )
@@ -212,27 +528,17 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
                                 .a11y_hidden(),
                         )
                         .child(
-                            text(if s.backend.search_all_vaults() {
-                                let slug = s
-                                    .backend
-                                    .vaults()
-                                    .iter()
-                                    .find(|v| v.id == vault)
-                                    .map_or("", |v| v.slug.as_str());
-                                format!("{slug} / {}", secret.path)
-                            } else {
-                                secret.path.clone()
-                            })
-                            .font(k.ty.small)
-                            .color(c.text_muted)
-                            .truncate()
-                            .a11y_hidden(),
+                            text(subtitle)
+                                .font(k.ty.small.mono())
+                                .color(c.text_muted)
+                                .truncate()
+                                .a11y_hidden(),
                         )
                         .child(
                             text(format!(
                                 "{} · v{}{expiry}",
-                                kind_label(secret.secret_kind),
-                                secret.current_version_num
+                                kind_label(&secret.secret_type),
+                                secret.row_version
                             ))
                             .font(k.ty.small.mono())
                             .color(if expiry.is_empty() {
@@ -260,11 +566,12 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
             .w_full(),
         );
     }
-    let kind = s
+    let new_type = s
         .backend
         .filter_chip()
-        .as_kind()
-        .unwrap_or(VaultSecretKind::Secret);
+        .as_secret_type()
+        .unwrap_or("login")
+        .to_owned();
     let mut count = row()
         .w_full()
         .gap(4.0)
@@ -275,11 +582,7 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
             text(format!(
                 "{} of {}",
                 s.backend.secrets().len(),
-                if s.backend.search_all_vaults() {
-                    s.backend.cross_vault_secrets.len()
-                } else {
-                    s.backend.all_vault_secrets().len()
-                }
+                s.backend.all_vault_secrets().len()
             ))
             .key("match-count")
             .role("status")
@@ -302,64 +605,43 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
                 .key("clear-filters"),
         );
     }
-    col()
-        .key("entry-list-pane")
-        .w(340.0)
-        .h_full()
-        .fill(c.bg_base)
+    let header = col()
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .fill(c.layer_01)
         .child(
-            col()
+            row()
                 .w_full()
-                .padding(12.0)
+                .center_y()
                 .gap(6.0)
-                .fill(c.layer_01)
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text("Entries")
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base)
-                                .grow(1.0),
-                        )
-                        .child(
-                            Button::new("Import…")
-                                .variant(ButtonVariant::Outline)
-                                .disabled(
-                                    s.backend.selected_vault_id().is_none()
-                                        || !s.backend.has_direct_local_client(),
-                                )
-                                .on_press(|s: &mut DesktopApp| {
-                                    s.open_import_modal(ImportModalKind::CertificateOrPfx)
-                                })
-                                .build(k)
-                                .key("list-import-btn"),
-                        )
-                        .child(
-                            Button::new("New")
-                                .variant(ButtonVariant::Contrast)
-                                .disabled(s.backend.selected_vault_id().is_none())
-                                .on_press(move |s: &mut DesktopApp| s.open_create_editor(kind))
-                                .build(k)
-                                .key("new-entry-btn"),
-                        ),
+                    text("Entries")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .grow(1.0),
                 )
-                .child(search)
-                .child(facets)
-                .child(count),
+                .child(
+                    Button::new("Import…")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!s.backend.has_direct_local_client())
+                        .on_press(|s: &mut DesktopApp| {
+                            s.open_import_modal(ImportModalKind::CertificateOrPfx);
+                        })
+                        .build(k)
+                        .key("list-import-btn"),
+                )
+                .child(
+                    Button::new("New")
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(s.backend.selected_vault_id().is_none())
+                        .on_press(move |s: &mut DesktopApp| s.open_create_editor(&new_type))
+                        .build(k)
+                        .key("new-entry-btn"),
+                ),
         )
-        .child(rune::el().w_full().h(1.0).fill(c.border_muted))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(entries),
-        )
+        .child(search)
+        .child(facets)
+        .child(count);
+    pane_shell(k, "Entries", entries, header)
 }
