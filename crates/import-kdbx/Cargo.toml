@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Bounded KeePass KDBX import, in-memory edit, and export for vaelguard."
 readme = "README.md"
 

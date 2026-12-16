@@ -1,5 +1,5 @@
 {
-  "name": "@neotales/vaelguard",
+  "name": "@vaelworks/vaelguard",
   "version": "0.0.0-alpha.0",
   "tasks": {
     "build": {

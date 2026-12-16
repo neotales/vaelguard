@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Mark 2 named access policy validation, canonical-selector evaluation, and single-instance scope resolution for Vaelguard"
 
 [dependencies]

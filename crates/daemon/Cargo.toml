@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Single-process split-socket local session daemon, VGDA1 IPC, idle auto-lock, and hardened AgentExec for vaelguard."
 
 [[bin]]

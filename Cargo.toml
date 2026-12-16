@@ -23,6 +23,8 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 authors = ["Neotales"]
+repository = "https://github.com/vaelworks/vaelguard"
+homepage = "https://github.com/vaelworks/vaelguard"
 
 [workspace.dependencies]
 vaelguard-access = { path = "crates/access" }

@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Unified client SDK for remote vaelguard-server HTTP API, local single-user SQLite vaults, and bidirectional sync."
 
 [dependencies]

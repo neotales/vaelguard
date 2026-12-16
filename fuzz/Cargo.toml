@@ -4,6 +4,8 @@ version = "0.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
+repository = "https://github.com/vaelworks/vaelguard"
+homepage = "https://github.com/vaelworks/vaelguard"
 
 [package.metadata]
 cargo-fuzz = true

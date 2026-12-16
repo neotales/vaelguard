@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Self-describing VG01 authenticated binary envelope and composite local unlock combiner for vaelguard."
 
 [dependencies]

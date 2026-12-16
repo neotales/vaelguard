@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Vaelguard API server: multi-DB vault, auth, audit, TLS, and proxy."
 
 [[bin]]

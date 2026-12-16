@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Command-line interface for vaelguard remote servers and local single-user SQLite vaults."
 
 [[bin]]
