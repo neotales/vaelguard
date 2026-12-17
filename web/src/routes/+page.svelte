@@ -105,6 +105,7 @@
 	let shareToken = $state<SecretBuffer | null>(null);
 	let shareRedeemSeq = 0;
 	let vaultListGen = 0;
+	let vaultListReqSeq = 0;
 	let revealedShare = $state<RevealedMemberShare | null>(null);
 	let shareBusy = $state(false);
 	let shareError = $state<string | null>(null);
@@ -230,6 +231,8 @@
 		wipeWorkflowSecrets();
 		vaults = [];
 		selectedVaultId = null;
+		searchEntry = null;
+		remoteEntry = null;
 		loadingVaults = false;
 		vaultListGen++;
 	}
@@ -323,9 +326,12 @@
 
 	async function loadVaultList() {
 		const gen = vaultListGen;
+		const req = ++vaultListReqSeq;
+		const listIsCurrent = () => gen === vaultListGen && req === vaultListReqSeq && phase === 'in';
 		if (phase !== 'in' || !systemStatus || systemStatus.locked) {
-			if (gen === vaultListGen && phase === 'in') {
+			if (listIsCurrent()) {
 				vaults = [];
+				if (selectedVaultId !== null) wipeShare();
 				selectedVaultId = null;
 			}
 			return;
@@ -334,13 +340,15 @@
 		workspaceError = null;
 		try {
 			const list = await listVaults();
-			if (gen !== vaultListGen || phase !== 'in' || systemStatus?.locked) return;
+			if (!listIsCurrent() || systemStatus?.locked) return;
 			vaults = list;
 			if (selectedVaultId === null || !list.some((v) => v.id === selectedVaultId)) {
-				selectedVaultId = list[0]?.id ?? null;
+				const nextId = list[0]?.id ?? null;
+				if (selectedVaultId !== null && selectedVaultId !== nextId) wipeShare();
+				selectedVaultId = nextId;
 			}
 		} catch (error) {
-			if (gen !== vaultListGen || phase !== 'in') return;
+			if (!listIsCurrent()) return;
 			if (isUnauthorizedError(error)) {
 				handleUnauthorized();
 				return;
@@ -351,7 +359,7 @@
 			}
 			workspaceError = describeVaultError(error);
 		} finally {
-			if (gen === vaultListGen && phase === 'in') loadingVaults = false;
+			if (listIsCurrent()) loadingVaults = false;
 		}
 	}
 
@@ -362,10 +370,7 @@
 			if (gen !== vaultListGen || phase !== 'in') return;
 			systemStatus = status;
 			if (status.locked) {
-				wipeShare();
-				wipeWorkflowSecrets();
-				vaults = [];
-				selectedVaultId = null;
+				markLockedLocal();
 			} else {
 				await loadVaultList();
 			}

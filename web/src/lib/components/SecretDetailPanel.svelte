@@ -88,6 +88,7 @@
 	let loadingDetail = $state(true);
 	let loadSeq = 0;
 	let opGen = 0;
+	let attachmentGen = 0;
 
 	function invalidateOps() {
 		opGen++;
@@ -162,6 +163,10 @@
 	}
 
 	function hideAndWipe(notice?: string) {
+		// Invalidate in-flight reveals before wiping so a late response cannot
+		// become visible after an explicit or timed hide.
+		opGen++;
+		busy = false;
 		wipeTimer.cancel();
 		if (revealed) wipeRevealedSecret(revealed);
 		revealed = null;
@@ -172,6 +177,7 @@
 	}
 
 	function wipeAttachmentInput() {
+		attachmentGen++;
 		wipeBuffers([attachBuffer]);
 		attachBuffer = null;
 		attachFile = null;
@@ -258,8 +264,8 @@
 
 	async function handleReveal() {
 		if (busy) return;
-		const gen = ++opGen;
 		hideAndWipe();
+		const gen = ++opGen;
 		errorMsg = null;
 		noticeMsg = null;
 		busy = true;
@@ -370,6 +376,10 @@
 			}
 			noticeMsg = 'Recovery code marked used.';
 			onmutated('Recovery code marked used.');
+			if (consumed) {
+				wipeRevealedSecretField(consumed);
+				consumed = null;
+			}
 			await loadDetail();
 		} catch (error) {
 			if (gen !== opGen) return;
@@ -464,14 +474,14 @@
 			const stem = file.name.replace(/\.[^.]*$/, '');
 			attachName = slugifyAttachment(stem);
 		}
-		const gen = ++opGen;
+		const gen = attachmentGen;
 		let bytes: Uint8Array | null = null;
 		try {
 			bytes = new Uint8Array(await file.arrayBuffer());
-			if (gen !== opGen) return;
+			if (gen !== attachmentGen) return;
 			attachBuffer = SecretBuffer.fromBytes(bytes);
 		} catch {
-			if (gen !== opGen) return;
+			if (gen !== attachmentGen) return;
 			attachFile = null;
 			input.value = '';
 			errorMsg = 'The selected file could not be read.';

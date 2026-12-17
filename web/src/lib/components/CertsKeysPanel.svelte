@@ -1201,10 +1201,19 @@
 		<Sheet.Root
 			open={true}
 			onOpenChange={(open: boolean) => {
-				if (!open) closeForm();
+				if (!open && !busy) closeForm();
 			}}
 		>
-			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+			<Sheet.Content
+				side="right"
+				class="sm:max-w-xl lg:max-w-2xl"
+				onEscapeKeydown={(event: KeyboardEvent) => {
+					if (busy) event.preventDefault();
+				}}
+				onInteractOutside={(event: PointerEvent) => {
+					if (busy) event.preventDefault();
+				}}
+			>
 				<Sheet.Header>
 					<Sheet.Title>
 						{domain === 'cert'

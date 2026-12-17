@@ -19,7 +19,7 @@
 		SlidersHorizontal,
 		Trash2
 	} from '@lucide/svelte';
-	import { tick, untrack } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -33,6 +33,7 @@
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
+	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		buildGroupTree,
 		flatKeyForSecret,
@@ -122,6 +123,9 @@
 	let treeSearchAllFolders = $state(false);
 	let formBusy = $state(false);
 	let loadGen = 0;
+	let groupsGen = 0;
+	let contextGen = 0;
+	let workspaceAlive = true;
 	let treeFocusId = $state<string | null>(null);
 
 	let selectedGroupId = $state<string | null>(null);
@@ -223,6 +227,10 @@
 		return gen !== loadGen || selectedVaultId !== vaultId || locked;
 	}
 
+	function contextStale(gen: number, vaultId: string): boolean {
+		return !workspaceAlive || gen !== contextGen || selectedVaultId !== vaultId || locked;
+	}
+
 	async function loadTemplates(gen: number, vaultId: string) {
 		try {
 			const loaded = await listTemplates();
@@ -239,6 +247,7 @@
 
 	async function loadItems() {
 		const gen = ++loadGen;
+		const groupsSeen = groupsGen;
 		const vault = selectedVault;
 		if (!vault || locked) {
 			if (gen === loadGen) {
@@ -259,7 +268,7 @@
 				})
 			]);
 			if (loadIsStale(gen, vaultId)) return;
-			groups = loadedGroups;
+			if (groupsSeen === groupsGen) groups = loadedGroups;
 			secretsAll = loadedSecrets;
 			if (!appliedInitial && initialSecretId) {
 				selectedSecretId = initialSecretId;
@@ -303,6 +312,11 @@
 		const currentLocked = locked;
 		void currentVault;
 		void currentLocked;
+		contextGen++;
+		groups = [];
+		secretsAll = [];
+		groupBusy = false;
+		if (currentLocked) loadingItems = false;
 		selectedGroupId = null;
 		expandedGroups = new Set();
 		rootExpanded = true;
@@ -320,6 +334,11 @@
 		untrack(() => {
 			void loadItems();
 		});
+	});
+
+	onDestroy(() => {
+		workspaceAlive = false;
+		contextGen++;
 	});
 
 	$effect(() => {
@@ -472,17 +491,17 @@
 	async function reloadGroups() {
 		const vault = selectedVault;
 		if (!vault || locked) return;
-		const gen = ++loadGen;
+		const gen = ++groupsGen;
 		const vaultId = vault.id;
+		const itemsGen = loadGen;
 		try {
 			const loaded = await listGroups(vaultId);
-			if (loadIsStale(gen, vaultId)) return;
+			if (gen !== groupsGen || loadIsStale(itemsGen, vaultId)) return;
 			groups = loaded;
+			groupsGen++;
 		} catch (error) {
-			if (loadIsStale(gen, vaultId)) return;
+			if (gen !== groupsGen || loadIsStale(itemsGen, vaultId)) return;
 			fail(error);
-		} finally {
-			if (gen === loadGen) loadingItems = false;
 		}
 	}
 
@@ -526,12 +545,15 @@
 			groupError = 'Group name is required.';
 			return;
 		}
+		const gen = contextGen;
+		const vaultId = selectedVault.id;
 		groupBusy = true;
 		try {
-			const created = await createGroup(selectedVault.id, {
+			const created = await createGroup(vaultId, {
 				name: cleanName,
 				parent_id: groupParent === VAULT_PARENT ? undefined : groupParent
 			});
+			if (contextStale(gen, vaultId)) return;
 			groupDialog = null;
 			groupTarget = null;
 			rootExpanded = true;
@@ -541,9 +563,14 @@
 			onannounce(`Created group ${created.full_prefix}.`);
 			await reloadGroups();
 		} catch (error) {
+			if (contextStale(gen, vaultId)) {
+				if (isUnauthorizedError(error)) onunauthorized();
+				else if (isLockedError(error)) onlocked();
+				return;
+			}
 			failGroup(error);
 		} finally {
-			groupBusy = false;
+			if (!contextStale(gen, vaultId)) groupBusy = false;
 		}
 	}
 
@@ -556,15 +583,20 @@
 			groupError = 'Group name is required.';
 			return;
 		}
+		const gen = contextGen;
+		const vaultId = selectedVault.id;
+		const targetId = groupTarget.id;
+		const expectedRowVersion = groupTarget.row_version;
 		groupBusy = true;
 		try {
 			const nextParent = groupParent === VAULT_PARENT ? null : groupParent;
-			await updateGroup(selectedVault.id, groupTarget.id, {
-				expected_row_version: groupTarget.row_version,
+			await updateGroup(vaultId, targetId, {
+				expected_row_version: expectedRowVersion,
 				name: cleanName,
 				slug: groupSlug.trim() === '' ? undefined : groupSlug.trim(),
 				parent_id: nextParent
 			});
+			if (contextStale(gen, vaultId)) return;
 			if (nextParent) {
 				rootExpanded = true;
 				expandedGroups = new Set([...expandedGroups, nextParent]);
@@ -574,9 +606,14 @@
 			onannounce(`Saved group ${cleanName}.`);
 			await reloadGroups();
 		} catch (error) {
+			if (contextStale(gen, vaultId)) {
+				if (isUnauthorizedError(error)) onunauthorized();
+				else if (isLockedError(error)) onlocked();
+				return;
+			}
 			failGroup(error);
 		} finally {
-			groupBusy = false;
+			if (!contextStale(gen, vaultId)) groupBusy = false;
 		}
 	}
 
@@ -584,10 +621,14 @@
 		if (groupBusy || !selectedVault || !groupTarget) return;
 		const targetId = groupTarget.id;
 		const targetName = groupTarget.name;
+		const gen = contextGen;
+		const vaultId = selectedVault.id;
+		const expectedRowVersion = groupTarget.row_version;
 		groupBusy = true;
 		groupError = null;
 		try {
-			await deleteGroup(selectedVault.id, targetId, groupTarget.row_version);
+			await deleteGroup(vaultId, targetId, expectedRowVersion);
+			if (contextStale(gen, vaultId)) return;
 			groupDialog = null;
 			groupTarget = null;
 			if (selectedGroupId === targetId) selectedGroupId = null;
@@ -595,9 +636,14 @@
 			await reloadGroups();
 			await loadItems();
 		} catch (error) {
+			if (contextStale(gen, vaultId)) {
+				if (isUnauthorizedError(error)) onunauthorized();
+				else if (isLockedError(error)) onlocked();
+				return;
+			}
 			failGroup(error);
 		} finally {
-			groupBusy = false;
+			if (!contextStale(gen, vaultId)) groupBusy = false;
 		}
 	}
 
@@ -609,18 +655,24 @@
 		if (index < 0 || target < 0 || target >= siblings.length) return;
 		const ordered = siblings.map((sibling) => sibling.id);
 		[ordered[index], ordered[target]] = [ordered[target], ordered[index]];
+		const gen = contextGen;
+		const vaultId = selectedVault.id;
+		const parentId = group.parent_id ?? undefined;
 		groupBusy = true;
 		groupError = null;
 		try {
-			groups = await reorderGroups(
-				selectedVault.id,
-				{ ordered_ids: ordered },
-				group.parent_id ?? undefined
-			);
+			const reordered = await reorderGroups(vaultId, { ordered_ids: ordered }, parentId);
+			if (contextStale(gen, vaultId)) return;
+			groups = reordered;
 		} catch (error) {
+			if (contextStale(gen, vaultId)) {
+				if (isUnauthorizedError(error)) onunauthorized();
+				else if (isLockedError(error)) onlocked();
+				return;
+			}
 			failGroup(error);
 		} finally {
-			groupBusy = false;
+			if (!contextStale(gen, vaultId)) groupBusy = false;
 		}
 	}
 
@@ -632,6 +684,14 @@
 		editDetail = null;
 		selectedSecretId = null;
 		domain = next;
+	}
+
+	function onDomainTab(value: string) {
+		if (value === 'secrets' || value === 'certs' || value === 'keys') switchDomain(value);
+	}
+
+	function onViewTab(value: string) {
+		if (value === 'tree' || value === 'flat') viewMode = value;
 	}
 
 	function openCreate() {
@@ -681,6 +741,7 @@
 	}
 
 	function selectVaultFromManagement(vaultId: string) {
+		if (!workspaceAlive || locked) return;
 		selectedSecretId = null;
 		selectedGroupId = null;
 		formMode = 'closed';
@@ -750,22 +811,6 @@
 	{/if}
 {/snippet}
 
-{#snippet segment(label: string, pressed: boolean, onclick: () => void)}
-	<button
-		type="button"
-		aria-pressed={pressed}
-		class="inline-flex min-h-6 items-center justify-center rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-		class:border-border={pressed}
-		class:bg-card={pressed}
-		class:text-foreground={pressed}
-		class:shadow-sm={pressed}
-		class:border-transparent={!pressed}
-		{onclick}
-	>
-		{label}
-	</button>
-{/snippet}
-
 {#snippet folderActions(group: GroupDto)}
 	<div data-folder-actions>
 		<DropdownMenu.Root>
@@ -822,44 +867,55 @@
 					aria-selected={selectedGroupId === group.id}
 					aria-expanded={hasChildren ? expanded : undefined}
 					tabindex={treeFocusId === group.id ? 0 : -1}
-					class="flex min-w-0 items-center gap-1 rounded-md py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-					class:bg-muted={selectedGroupId === group.id}
-					class:font-semibold={selectedGroupId === group.id}
-					style={`padding-left: ${(level - 1) * 14 + 4}px`}
-					onclick={() => selectFolder(group.id)}
-					onkeydown={(event) => onTreeKeydown(event, group.id)}
+					class="min-w-0 outline-none focus-visible:[&>.folder-row]:ring-2 focus-visible:[&>.folder-row]:ring-ring"
+					onclick={(event) => {
+						const target = event.target as HTMLElement | null;
+						if (target?.closest('[role="treeitem"]') !== event.currentTarget) return;
+						selectFolder(group.id);
+					}}
+					onkeydown={(event) => {
+						event.stopPropagation();
+						onTreeKeydown(event, group.id);
+					}}
 				>
-					{#if hasChildren}
-						<button
-							type="button"
-							tabindex={-1}
-							aria-label={expanded ? `Collapse ${group.name}` : `Expand ${group.name}`}
-							class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-							onclick={(event) => {
-								event.stopPropagation();
-								expandedGroups = toggleGroup(expandedGroups, group.id);
-								ensureTreeFocusVisible();
-							}}
-						>
-							{#if expanded}
-								<ChevronDown class="size-3.5" aria-hidden="true" />
-							{:else}
-								<ChevronRight class="size-3.5" aria-hidden="true" />
-							{/if}
-						</button>
-					{:else}
-						<span class="size-5 shrink-0" aria-hidden="true"></span>
-					{/if}
-					<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-					<span class="min-w-0 flex-1 truncate">{group.name}</span>
-					<span class="shrink-0 text-xs font-normal text-muted-foreground">{node.count}</span>
-					{@render folderActions(group)}
-				</div>
-				{#if expanded && hasChildren}
-					<div role="group">
-						{@render folderNodes(node.children, level + 1)}
+					<div
+						class="folder-row flex min-w-0 items-center gap-1 rounded-md py-0.5 text-left text-sm hover:bg-muted/40"
+						class:bg-muted={selectedGroupId === group.id}
+						class:font-semibold={selectedGroupId === group.id}
+						style={`padding-left: ${(level - 1) * 14 + 4}px`}
+					>
+						{#if hasChildren}
+							<button
+								type="button"
+								tabindex={-1}
+								aria-label={expanded ? `Collapse ${group.name}` : `Expand ${group.name}`}
+								class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+								onclick={(event) => {
+									event.stopPropagation();
+									expandedGroups = toggleGroup(expandedGroups, group.id);
+									ensureTreeFocusVisible();
+								}}
+							>
+								{#if expanded}
+									<ChevronDown class="size-3.5" aria-hidden="true" />
+								{:else}
+									<ChevronRight class="size-3.5" aria-hidden="true" />
+								{/if}
+							</button>
+						{:else}
+							<span class="size-5 shrink-0" aria-hidden="true"></span>
+						{/if}
+						<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+						<span class="min-w-0 flex-1 truncate">{group.name}</span>
+						<span class="shrink-0 text-xs font-normal text-muted-foreground">{node.count}</span>
+						{@render folderActions(group)}
 					</div>
-				{/if}
+					{#if expanded && hasChildren}
+						<div role="group">
+							{@render folderNodes(node.children, level + 1)}
+						</div>
+					{/if}
+				</div>
 			{:else}
 				{@render folderNodes(node.children, level)}
 			{/if}
@@ -880,11 +936,16 @@
 			onback={() => (managingVaults = false)}
 			onselect={selectVaultFromManagement}
 			oncreated={(vault: VaultDto) => {
+				if (!workspaceAlive || locked) return;
 				onselectvault(vault.id);
 				onvaultschanged();
 			}}
-			onupdated={() => onvaultschanged()}
+			onupdated={() => {
+				if (!workspaceAlive || locked) return;
+				onvaultschanged();
+			}}
 			ondeleted={(vaultId: string) => {
+				if (!workspaceAlive || locked) return;
 				if (selectedVaultId === vaultId) onselectvault(null);
 				onvaultschanged();
 			}}
@@ -893,387 +954,427 @@
 			{onunauthorized}
 		/>
 	{:else}
-		<div class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
-			<div class="flex min-w-0 items-center gap-2">
-				<Select.Root
-					type="single"
-					value={selectedVaultId ?? ''}
-					onValueChange={handleVaultSelect}
-					disabled={locked || loadingVaults || vaults.length === 0}
-					items={vaultItems}
-				>
-					<Select.Trigger class="w-44 sm:w-56" aria-label="Active vault">
-						<span class="truncate">{vaultSelectLabel}</span>
-					</Select.Trigger>
-					<Select.Content>
-						{#each vaults as vault (vault.id)}
-							<Select.Item value={vault.id} label={vault.name}>{vault.name}</Select.Item>
-						{/each}
-					</Select.Content>
-				</Select.Root>
-				<Button type="button" size="sm" variant="outline" onclick={() => (managingVaults = true)}>
-					Manage vaults
-				</Button>
+		<Tabs.Root value={domain} onValueChange={onDomainTab} class="flex min-w-0 flex-col gap-3">
+			<div class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+				<div class="flex min-w-0 items-center gap-2">
+					<Select.Root
+						type="single"
+						value={selectedVaultId ?? ''}
+						onValueChange={handleVaultSelect}
+						disabled={locked || loadingVaults || vaults.length === 0}
+						items={vaultItems}
+					>
+						<Select.Trigger class="w-44 sm:w-56" aria-label="Active vault">
+							<span class="truncate">{vaultSelectLabel}</span>
+						</Select.Trigger>
+						<Select.Content>
+							{#each vaults as vault (vault.id)}
+								<Select.Item value={vault.id} label={vault.name}>{vault.name}</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+					<Button type="button" size="sm" variant="outline" onclick={() => (managingVaults = true)}>
+						Manage vaults
+					</Button>
+				</div>
+
+				{#if selectedVault}
+					<Tabs.List aria-label="Domain">
+						<Tabs.Trigger value="secrets">Secrets</Tabs.Trigger>
+						{#if certKeyEnabled}
+							<Tabs.Trigger value="certs">Certs</Tabs.Trigger>
+							<Tabs.Trigger value="keys">Keys</Tabs.Trigger>
+						{/if}
+					</Tabs.List>
+				{/if}
 			</div>
 
-			{#if selectedVault}
-				<div class="flex flex-wrap items-center gap-2">
-					<div
-						role="group"
-						aria-label="Domain"
-						class="inline-flex h-8 w-fit items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-muted p-0.5 text-muted-foreground"
-					>
-						{@render segment('Secrets', domain === 'secrets', () => switchDomain('secrets'))}
-						{#if certKeyEnabled}
-							{@render segment('Certs', domain === 'certs', () => switchDomain('certs'))}
-							{@render segment('Keys', domain === 'keys', () => switchDomain('keys'))}
-						{/if}
-					</div>
-					{#if domain === 'secrets'}
-						<div
-							role="group"
-							aria-label="View mode"
-							class="inline-flex h-8 w-fit items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-muted p-0.5 text-muted-foreground"
-						>
-							{@render segment('Tree', viewMode === 'tree', () => (viewMode = 'tree'))}
-							{@render segment('Flat K/V', viewMode === 'flat', () => (viewMode = 'flat'))}
-						</div>
-					{/if}
-				</div>
-
-				{#if domain === 'secrets'}
-					<div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-						<Input
-							id="workspace-filter"
-							aria-label="Filter items"
-							bind:value={filterText}
-							placeholder="Filter"
-							class="h-8 w-40 sm:w-52"
-						/>
-						{#if viewMode === 'tree'}
-							<div class="flex items-center gap-1.5">
-								<Switch
-									id="tree-all-folders"
-									checked={treeSearchAllFolders}
-									aria-label="All folders"
-									onCheckedChange={(checked: boolean) => (treeSearchAllFolders = checked)}
-								/>
-								<Label
-									for="tree-all-folders"
-									class={treeSearchAllFolders
-										? 'text-xs font-medium whitespace-nowrap text-foreground'
-										: 'text-xs font-normal whitespace-nowrap'}
-								>
-									All folders
-								</Label>
-							</div>
-							{#if treeSearchAllFolders}
-								<Badge variant="secondary">All folders</Badge>
-							{/if}
-						{/if}
-						<Popover.Root
-							open={viewOptionsOpen}
-							onOpenChange={(open: boolean) => (viewOptionsOpen = open)}
-						>
-							<Popover.Trigger
-								aria-label="View options"
-								class="inline-flex size-8 items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-							>
-								<SlidersHorizontal class="size-4" aria-hidden="true" />
-							</Popover.Trigger>
-							<Popover.Content align="end" sideOffset={6} class="w-64 p-3">
-								<div class="flex flex-col gap-3">
-									<div class="flex items-center justify-between gap-3">
-										<Label for="option-include-trashed" class="text-xs font-normal">
-											Include trashed
-										</Label>
-										<Switch
-											id="option-include-trashed"
-											checked={includeDeleted}
-											onCheckedChange={(checked: boolean) => {
-												includeDeleted = checked;
-												void loadItems();
-											}}
-										/>
-									</div>
-									<div class="flex items-center justify-between gap-3">
-										<Label for="option-show-certs-keys" class="text-xs font-normal">
-											Show Certs and Keys
-										</Label>
-										<Switch
-											id="option-show-certs-keys"
-											checked={certKeyEnabled}
-											disabled={!oncertkeytoggle}
-											onCheckedChange={(checked: boolean) => oncertkeytoggle?.(checked)}
-										/>
-									</div>
-									<Separator />
-									<Button
-										type="button"
-										size="sm"
-										variant="outline"
-										disabled={loadingItems}
-										onclick={() => {
-											viewOptionsOpen = false;
-											void loadItems();
-										}}
-									>
-										<RefreshCw class="size-3.5" aria-hidden="true" />
-										Refresh
-									</Button>
-								</div>
-							</Popover.Content>
-						</Popover.Root>
-						<Button
-							type="button"
-							size="sm"
-							disabled={selectedVault.encryption_mode === 'client_e2ee_double'}
-							onclick={openCreate}
-						>
-							<Plus class="size-4" aria-hidden="true" />
-							New item
-						</Button>
-					</div>
-				{/if}
-			{/if}
-		</div>
-
-		{#if locked}
-			<p class="text-sm text-muted-foreground">
-				Unlock the server to browse vaults, reveal secrets, or create new items.
-			</p>
-		{:else if !selectedVault}
-			<p class="text-sm text-muted-foreground">
-				No vault selected. Use Manage vaults to choose or create one.
-			</p>
-		{:else}
-			{#if itemsError}
-				<p class="text-sm text-destructive" role="alert">{itemsError}</p>
-			{/if}
-			{#if templatesError}
-				<p class="text-sm text-destructive" role="alert">{templatesError}</p>
-			{/if}
-			{#if groupError && groupDialog === null}
-				<p class="text-sm text-destructive" role="alert">{groupError}</p>
-			{/if}
-			{#if selectedVault.encryption_mode === 'client_e2ee_double' && domain === 'secrets'}
-				<p class="text-xs text-muted-foreground">
-					Client E2EE vault: create items with the CLI or desktop app.
+			{#if locked}
+				<p class="text-sm text-muted-foreground">
+					Unlock the server to browse vaults, reveal secrets, or create new items.
 				</p>
-			{/if}
-
-			{#if domain === 'certs' || domain === 'keys'}
-				{#key `${selectedVault.id}:${domain}`}
-					<CertsKeysPanel
-						vaultId={selectedVault.id}
-						domain={domain === 'certs' ? 'cert' : 'key'}
-						{flavor}
-						vaultEncryptionMode={selectedVault.encryption_mode}
-						{mePrincipalId}
-						{onannounce}
-						{onlocked}
-						{onunauthorized}
-					/>
-				{/key}
-			{:else if viewMode === 'tree'}
-				<div class="grid min-w-0 gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
-					<aside
-						class="flex min-w-0 flex-col gap-2 self-start rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card p-2"
-					>
-						<div class="flex items-center justify-between gap-2 border-b border-border pb-2">
-							<h3 class="text-sm font-semibold">Folders</h3>
-							<Button
-								type="button"
-								size="icon-xs"
-								variant="ghost"
-								aria-label="New group"
-								onclick={() => openCreateGroup(selectedGroupId)}
-							>
-								<Plus class="size-3.5" aria-hidden="true" />
-							</Button>
-						</div>
-						<div
-							class="flex max-h-[60vh] min-w-0 flex-col gap-0.5 overflow-y-auto py-1"
-							role="tree"
-							aria-label="Folders"
-						>
-							<div
-								id={treeItemDomId(null)}
-								role="treeitem"
-								aria-level={1}
-								aria-selected={selectedGroupId === null}
-								aria-expanded={rootExpanded}
-								tabindex={treeFocusId === null ? 0 : -1}
-								class="flex items-center gap-1 rounded-md px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-								class:bg-muted={selectedGroupId === null}
-								class:font-semibold={selectedGroupId === null}
-								onclick={() => selectFolder(null)}
-								onkeydown={(event) => onTreeKeydown(event, null)}
-							>
-								<button
-									type="button"
-									tabindex={-1}
-									aria-label={rootExpanded
-										? `Collapse ${selectedVault.name}`
-										: `Expand ${selectedVault.name}`}
-									class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									onclick={(event) => {
-										event.stopPropagation();
-										rootExpanded = !rootExpanded;
-										ensureTreeFocusVisible();
-									}}
-								>
-									{#if rootExpanded}
-										<ChevronDown class="size-3.5" aria-hidden="true" />
-									{:else}
-										<ChevronRight class="size-3.5" aria-hidden="true" />
+			{:else if !selectedVault}
+				<p class="text-sm text-muted-foreground">
+					No vault selected. Use Manage vaults to choose or create one.
+				</p>
+			{:else}
+				{#if itemsError}
+					<p class="text-sm text-destructive" role="alert">{itemsError}</p>
+				{/if}
+				{#if templatesError}
+					<p class="text-sm text-destructive" role="alert">{templatesError}</p>
+				{/if}
+				{#if groupError && groupDialog === null}
+					<p class="text-sm text-destructive" role="alert">{groupError}</p>
+				{/if}
+				<Tabs.Content value="secrets" class="mt-0 flex min-w-0 flex-col gap-3">
+					{#if selectedVault.encryption_mode === 'client_e2ee_double'}
+						<p class="text-xs text-muted-foreground">
+							Client E2EE vault: create items with the CLI or desktop app.
+						</p>
+					{/if}
+					<Tabs.Root value={viewMode} onValueChange={onViewTab} class="flex min-w-0 flex-col gap-3">
+						<div class="flex flex-wrap items-center gap-2">
+							<Tabs.List aria-label="View mode">
+								<Tabs.Trigger value="tree">Tree</Tabs.Trigger>
+								<Tabs.Trigger value="flat">Flat K/V</Tabs.Trigger>
+							</Tabs.List>
+							<div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+								<Input
+									id="workspace-filter"
+									aria-label="Filter items"
+									bind:value={filterText}
+									placeholder="Filter"
+									class="h-8 w-40 sm:w-52"
+								/>
+								{#if viewMode === 'tree'}
+									<div class="flex items-center gap-1.5">
+										<Switch
+											id="tree-all-folders"
+											checked={treeSearchAllFolders}
+											aria-label="All folders"
+											onCheckedChange={(checked: boolean) => (treeSearchAllFolders = checked)}
+										/>
+										<Label
+											for="tree-all-folders"
+											class={treeSearchAllFolders
+												? 'text-xs font-medium whitespace-nowrap text-foreground'
+												: 'text-xs font-normal whitespace-nowrap'}
+										>
+											All folders
+										</Label>
+									</div>
+									{#if treeSearchAllFolders}
+										<Badge variant="secondary">All folders</Badge>
 									{/if}
-								</button>
-								{#if rootExpanded}
-									<FolderOpen class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-								{:else}
-									<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
 								{/if}
-								<span class="min-w-0 flex-1 truncate">{selectedVault.name}</span>
-								<span class="shrink-0 text-xs font-normal text-muted-foreground">{rootCount}</span>
+								<Popover.Root
+									open={viewOptionsOpen}
+									onOpenChange={(open: boolean) => (viewOptionsOpen = open)}
+								>
+									<Popover.Trigger
+										aria-label="View options"
+										class="inline-flex size-8 items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									>
+										<SlidersHorizontal class="size-4" aria-hidden="true" />
+									</Popover.Trigger>
+									<Popover.Content align="end" sideOffset={6} class="w-64 p-3">
+										<div class="flex flex-col gap-3">
+											<div class="flex items-center justify-between gap-3">
+												<Label for="option-include-trashed" class="text-xs font-normal">
+													Include trashed
+												</Label>
+												<Switch
+													id="option-include-trashed"
+													checked={includeDeleted}
+													onCheckedChange={(checked: boolean) => {
+														includeDeleted = checked;
+														void loadItems();
+													}}
+												/>
+											</div>
+											<div class="flex items-center justify-between gap-3">
+												<Label for="option-show-certs-keys" class="text-xs font-normal">
+													Show Certs and Keys
+												</Label>
+												<Switch
+													id="option-show-certs-keys"
+													checked={certKeyEnabled}
+													disabled={!oncertkeytoggle}
+													onCheckedChange={(checked: boolean) => oncertkeytoggle?.(checked)}
+												/>
+											</div>
+											<Separator />
+											<Button
+												type="button"
+												size="sm"
+												variant="outline"
+												disabled={loadingItems}
+												onclick={() => {
+													viewOptionsOpen = false;
+													void loadItems();
+												}}
+											>
+												<RefreshCw class="size-3.5" aria-hidden="true" />
+												Refresh
+											</Button>
+										</div>
+									</Popover.Content>
+								</Popover.Root>
+								<Button
+									type="button"
+									size="sm"
+									disabled={selectedVault.encryption_mode === 'client_e2ee_double'}
+									onclick={openCreate}
+								>
+									<Plus class="size-4" aria-hidden="true" />
+									New item
+								</Button>
 							</div>
-							{#if rootExpanded}
-								<div role="group">
-									{@render folderNodes(groupTree, 2)}
-								</div>
-							{/if}
 						</div>
-					</aside>
-
-					<div class="flex min-w-0 flex-col gap-2">
-						{@render explorerHeader(true)}
-						{#if loadingItems}
-							<p class="text-sm text-muted-foreground">Loading items…</p>
-						{:else if treeSecrets.length === 0}
-							<p class="text-sm text-muted-foreground">
-								{filterText.trim() === ''
-									? 'No items in this folder.'
-									: treeSearchAllFolders
-										? 'No matching items.'
-										: 'No matching items in this folder.'}
-							</p>
-						{:else}
-							<div
-								class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
-							>
-								<Table.Root>
-									<Table.Header>
-										<Table.Row>
-											<Table.Head>Name</Table.Head>
-											<Table.Head>Type</Table.Head>
-											<Table.Head>Metadata</Table.Head>
-											<Table.Head>Status</Table.Head>
-										</Table.Row>
-									</Table.Header>
-									<Table.Body>
-										{#each treeSecrets as secret (secret.id)}
-											<Table.Row>
-												<Table.Cell>
+						<Tabs.Content value="tree" class="mt-0">
+							{#if viewMode === 'tree'}
+								<div class="grid min-w-0 gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
+									<aside
+										class="flex min-w-0 flex-col gap-2 self-start rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card p-2"
+									>
+										<div
+											class="flex items-center justify-between gap-2 border-b border-border pb-2"
+										>
+											<h3 class="text-sm font-semibold">Folders</h3>
+											<Button
+												type="button"
+												size="icon-xs"
+												variant="ghost"
+												aria-label="New group"
+												onclick={() => openCreateGroup(selectedGroupId)}
+											>
+												<Plus class="size-3.5" aria-hidden="true" />
+											</Button>
+										</div>
+										<div
+											class="flex max-h-[60vh] min-w-0 flex-col gap-0.5 overflow-y-auto py-1"
+											role="tree"
+											aria-label="Folders"
+										>
+											<div
+												id={treeItemDomId(null)}
+												role="treeitem"
+												aria-level={1}
+												aria-selected={selectedGroupId === null}
+												aria-expanded={rootExpanded}
+												tabindex={treeFocusId === null ? 0 : -1}
+												class="min-w-0 outline-none focus-visible:[&>.folder-row]:ring-2 focus-visible:[&>.folder-row]:ring-ring"
+												onclick={(event) => {
+													const target = event.target as HTMLElement | null;
+													if (target?.closest('[role="treeitem"]') !== event.currentTarget) return;
+													selectFolder(null);
+												}}
+												onkeydown={(event) => {
+													event.stopPropagation();
+													onTreeKeydown(event, null);
+												}}
+											>
+												<div
+													class="folder-row flex items-center gap-1 rounded-md px-1 py-0.5 text-left text-sm hover:bg-muted/40"
+													class:bg-muted={selectedGroupId === null}
+													class:font-semibold={selectedGroupId === null}
+												>
 													<button
 														type="button"
-														class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-														onclick={() => selectSecret(secret.id)}
+														tabindex={-1}
+														aria-label={rootExpanded
+															? `Collapse ${selectedVault.name}`
+															: `Expand ${selectedVault.name}`}
+														class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+														onclick={(event) => {
+															event.stopPropagation();
+															rootExpanded = !rootExpanded;
+															ensureTreeFocusVisible();
+														}}
 													>
-														{secret.leaf_key}
+														{#if rootExpanded}
+															<ChevronDown class="size-3.5" aria-hidden="true" />
+														{:else}
+															<ChevronRight class="size-3.5" aria-hidden="true" />
+														{/if}
 													</button>
-													{#if filterText.trim() !== ''}
-														<span class="block font-mono text-[11px] text-muted-foreground">
-															{flatKeyForSecret(secret, groups)}
-														</span>
-													{/if}
-												</Table.Cell>
-												<Table.Cell class="text-xs text-muted-foreground">
-													{templateName(secret)}
-												</Table.Cell>
-												<Table.Cell class="max-w-72 text-xs text-muted-foreground">
-													{#if secret.username || secret.tags.length > 0}
-														<span class="break-all">
-															{[
-																secret.username ?? '',
-																...secret.tags.map((tag) => `${tag.key}=${tag.value}`)
-															]
-																.filter((part) => part !== '')
-																.join(' ')}
-														</span>
+													{#if rootExpanded}
+														<FolderOpen
+															class="size-4 shrink-0 text-muted-foreground"
+															aria-hidden="true"
+														/>
 													{:else}
-														<span aria-hidden="true">—</span>
+														<Folder
+															class="size-4 shrink-0 text-muted-foreground"
+															aria-hidden="true"
+														/>
 													{/if}
-												</Table.Cell>
-												<Table.Cell>
-													{@render statusBadges(secret.deleted_at, secret.disabled)}
-												</Table.Cell>
-											</Table.Row>
-										{/each}
-									</Table.Body>
-								</Table.Root>
-							</div>
-						{/if}
-					</div>
-				</div>
-			{:else}
-				<div class="flex min-w-0 flex-col gap-2">
-					{@render explorerHeader(false)}
-					{#if loadingItems}
-						<p class="text-sm text-muted-foreground">Loading items…</p>
-					{:else if flatRows.length === 0}
-						<p class="text-sm text-muted-foreground">No matching items.</p>
-					{:else}
-						<div
-							class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
-						>
-							<Table.Root>
-								<Table.Header>
-									<Table.Row>
-										<Table.Head>Name</Table.Head>
-										<Table.Head>Type</Table.Head>
-										<Table.Head>Metadata</Table.Head>
-										<Table.Head>Status</Table.Head>
-									</Table.Row>
-								</Table.Header>
-								<Table.Body>
-									{#each flatRows as row (row.secret_id)}
-										<Table.Row>
-											<Table.Cell>
-												<button
-													type="button"
-													class="rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-													onclick={() => selectSecret(row.secret_id)}
-												>
-													<code class="font-mono text-xs">{row.key}</code>
-												</button>
-											</Table.Cell>
-											<Table.Cell class="text-xs text-muted-foreground">
-												{templates.find((template) => template.secret_type === row.secret_type)
-													?.display_name ?? humanize(row.secret_type)}
-											</Table.Cell>
-											<Table.Cell class="max-w-72 text-xs text-muted-foreground">
-												{#if row.username || row.tags.length > 0}
-													<span class="break-all">
-														{[row.username ?? '', ...row.tags]
-															.filter((part) => part !== '')
-															.join(' ')}
+													<span class="min-w-0 flex-1 truncate">{selectedVault.name}</span>
+													<span class="shrink-0 text-xs font-normal text-muted-foreground">
+														{rootCount}
 													</span>
-												{:else}
-													<span aria-hidden="true">—</span>
+												</div>
+												{#if rootExpanded}
+													<div role="group">
+														{@render folderNodes(groupTree, 2)}
+													</div>
 												{/if}
-											</Table.Cell>
-											<Table.Cell>
-												{@render statusBadges(row.deleted_at, row.disabled)}
-											</Table.Cell>
-										</Table.Row>
-									{/each}
-								</Table.Body>
-							</Table.Root>
-						</div>
-					{/if}
-				</div>
+											</div>
+										</div>
+									</aside>
+
+									<div class="flex min-w-0 flex-col gap-2">
+										{@render explorerHeader(true)}
+										{#if loadingItems}
+											<p class="text-sm text-muted-foreground">Loading items…</p>
+										{:else if treeSecrets.length === 0}
+											<p class="text-sm text-muted-foreground">
+												{filterText.trim() === ''
+													? 'No items in this folder.'
+													: treeSearchAllFolders
+														? 'No matching items.'
+														: 'No matching items in this folder.'}
+											</p>
+										{:else}
+											<div
+												class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+											>
+												<Table.Root>
+													<Table.Header>
+														<Table.Row>
+															<Table.Head>Name</Table.Head>
+															<Table.Head>Type</Table.Head>
+															<Table.Head>Metadata</Table.Head>
+															<Table.Head>Status</Table.Head>
+														</Table.Row>
+													</Table.Header>
+													<Table.Body>
+														{#each treeSecrets as secret (secret.id)}
+															<Table.Row>
+																<Table.Cell>
+																	<button
+																		type="button"
+																		class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+																		onclick={() => selectSecret(secret.id)}
+																	>
+																		{secret.leaf_key}
+																	</button>
+																	{#if filterText.trim() !== ''}
+																		<span class="block font-mono text-[11px] text-muted-foreground">
+																			{flatKeyForSecret(secret, groups)}
+																		</span>
+																	{/if}
+																</Table.Cell>
+																<Table.Cell class="text-xs text-muted-foreground">
+																	{templateName(secret)}
+																</Table.Cell>
+																<Table.Cell class="max-w-72 text-xs text-muted-foreground">
+																	{#if secret.username || secret.tags.length > 0}
+																		<span class="break-all">
+																			{[
+																				secret.username ?? '',
+																				...secret.tags.map((tag) => `${tag.key}=${tag.value}`)
+																			]
+																				.filter((part) => part !== '')
+																				.join(' ')}
+																		</span>
+																	{:else}
+																		<span aria-hidden="true">—</span>
+																	{/if}
+																</Table.Cell>
+																<Table.Cell>
+																	{@render statusBadges(secret.deleted_at, secret.disabled)}
+																</Table.Cell>
+															</Table.Row>
+														{/each}
+													</Table.Body>
+												</Table.Root>
+											</div>
+										{/if}
+									</div>
+								</div>
+							{/if}
+						</Tabs.Content>
+						<Tabs.Content value="flat" class="mt-0">
+							{#if viewMode === 'flat'}
+								<div class="flex min-w-0 flex-col gap-2">
+									{@render explorerHeader(false)}
+									{#if loadingItems}
+										<p class="text-sm text-muted-foreground">Loading items…</p>
+									{:else if flatRows.length === 0}
+										<p class="text-sm text-muted-foreground">No matching items.</p>
+									{:else}
+										<div
+											class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+										>
+											<Table.Root>
+												<Table.Header>
+													<Table.Row>
+														<Table.Head>Name</Table.Head>
+														<Table.Head>Type</Table.Head>
+														<Table.Head>Metadata</Table.Head>
+														<Table.Head>Status</Table.Head>
+													</Table.Row>
+												</Table.Header>
+												<Table.Body>
+													{#each flatRows as row (row.secret_id)}
+														<Table.Row>
+															<Table.Cell>
+																<button
+																	type="button"
+																	class="rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+																	onclick={() => selectSecret(row.secret_id)}
+																>
+																	<code class="font-mono text-xs">{row.key}</code>
+																</button>
+															</Table.Cell>
+															<Table.Cell class="text-xs text-muted-foreground">
+																{templates.find(
+																	(template) => template.secret_type === row.secret_type
+																)?.display_name ?? humanize(row.secret_type)}
+															</Table.Cell>
+															<Table.Cell class="max-w-72 text-xs text-muted-foreground">
+																{#if row.username || row.tags.length > 0}
+																	<span class="break-all">
+																		{[row.username ?? '', ...row.tags]
+																			.filter((part) => part !== '')
+																			.join(' ')}
+																	</span>
+																{:else}
+																	<span aria-hidden="true">—</span>
+																{/if}
+															</Table.Cell>
+															<Table.Cell>
+																{@render statusBadges(row.deleted_at, row.disabled)}
+															</Table.Cell>
+														</Table.Row>
+													{/each}
+												</Table.Body>
+											</Table.Root>
+										</div>
+									{/if}
+								</div>
+							{/if}
+						</Tabs.Content>
+					</Tabs.Root>
+				</Tabs.Content>
+				{#if certKeyEnabled}
+					<Tabs.Content value="certs" class="mt-0">
+						{#if domain === 'certs'}
+							{#key `${selectedVault.id}:certs`}
+								<CertsKeysPanel
+									vaultId={selectedVault.id}
+									domain="cert"
+									{flavor}
+									vaultEncryptionMode={selectedVault.encryption_mode}
+									{mePrincipalId}
+									{onannounce}
+									{onlocked}
+									{onunauthorized}
+								/>
+							{/key}
+						{/if}
+					</Tabs.Content>
+					<Tabs.Content value="keys" class="mt-0">
+						{#if domain === 'keys'}
+							{#key `${selectedVault.id}:keys`}
+								<CertsKeysPanel
+									vaultId={selectedVault.id}
+									domain="key"
+									{flavor}
+									vaultEncryptionMode={selectedVault.encryption_mode}
+									{mePrincipalId}
+									{onannounce}
+									{onlocked}
+									{onunauthorized}
+								/>
+							{/key}
+						{/if}
+					</Tabs.Content>
+				{/if}
 			{/if}
-		{/if}
+		</Tabs.Root>
 	{/if}
 
 	{#if groupDialog === 'create' || groupDialog === 'edit'}

@@ -3,6 +3,7 @@
 	 * Vault management: a dedicated view for creating, editing, deleting, and
 	 * opening vaults. The explorer itself has no persistent vault column.
 	 */
+	import { onDestroy } from 'svelte';
 	import { ArrowLeft, Pencil, Plus, Trash2, Vault as VaultIcon } from '@lucide/svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
@@ -63,6 +64,26 @@
 	let encryptionMode = $state<EncryptionMode>('server_sealed');
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
+	let sessionGen = 0;
+	let sessionActive = true;
+
+	$effect(() => {
+		if (!locked) return;
+		sessionGen++;
+		busy = false;
+		dialog = null;
+		target = null;
+		errorMsg = null;
+	});
+
+	onDestroy(() => {
+		sessionActive = false;
+		sessionGen++;
+	});
+
+	function sessionStale(gen: number): boolean {
+		return !sessionActive || gen !== sessionGen || locked;
+	}
 
 	const kindOptions = $derived([
 		{ value: 'personal', label: 'Personal' },
@@ -181,6 +202,7 @@
 				'Client E2EE vaults require client-generated key slots; use the CLI or desktop app, or create a server-sealed vault here.';
 			return;
 		}
+		const gen = sessionGen;
 		busy = true;
 		try {
 			const created = await createVault({
@@ -191,14 +213,16 @@
 				encryption_mode: encryptionMode,
 				initial_slots: []
 			});
+			if (sessionStale(gen)) return;
 			dialog = null;
 			target = null;
 			onannounce(`Created vault ${created.name} (${created.slug}).`);
 			oncreated(created);
 		} catch (error) {
+			if (sessionStale(gen)) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (!sessionStale(gen)) busy = false;
 		}
 	}
 
@@ -208,23 +232,28 @@
 		const cleanSlug = slug.trim().toLowerCase();
 		const cleanName = name.trim();
 		if (!validate(cleanSlug, cleanName)) return;
+		const gen = sessionGen;
+		const targetId = target.id;
+		const expectedRowVersion = target.row_version;
 		busy = true;
 		try {
-			const updated = await updateVault(target.id, {
-				expected_row_version: target.row_version,
+			const updated = await updateVault(targetId, {
+				expected_row_version: expectedRowVersion,
 				name: cleanName,
 				slug: cleanSlug,
 				description: description.trim(),
 				vault_kind: vaultKind
 			});
+			if (sessionStale(gen)) return;
 			dialog = null;
 			target = null;
 			onannounce(`Saved vault ${updated.name}.`);
 			onupdated(updated);
 		} catch (error) {
+			if (sessionStale(gen)) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (!sessionStale(gen)) busy = false;
 		}
 	}
 
@@ -232,18 +261,22 @@
 		if (busy || !target) return;
 		const vaultId = target.id;
 		const vaultName = target.name;
+		const gen = sessionGen;
+		const expectedRowVersion = target.row_version;
 		busy = true;
 		errorMsg = null;
 		try {
-			await deleteVault(vaultId, target.row_version);
+			await deleteVault(vaultId, expectedRowVersion);
+			if (sessionStale(gen)) return;
 			dialog = null;
 			target = null;
 			onannounce(`Deleted vault ${vaultName}.`);
 			ondeleted(vaultId);
 		} catch (error) {
+			if (sessionStale(gen)) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (!sessionStale(gen)) busy = false;
 		}
 	}
 
