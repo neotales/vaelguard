@@ -148,12 +148,13 @@ fn directory_breadcrumb(s: &DesktopApp, k: &Kit) -> El {
         .map(|v| v.name.clone())
         .unwrap_or_else(|| "Local vault".to_owned());
     let query = s.backend.search_query().trim();
-    let label = if !query.is_empty() {
-        if s.backend.search_all_vaults() {
-            "Search results across all vaults".to_owned()
-        } else {
-            format!("Search results across {vault}")
-        }
+    // A sticky all-vaults flag with an empty query is not a search. The
+    // breadcrumb stays the selected directory (RootOnly = the vault name).
+    let query_active = !query.is_empty();
+    let label = if query_active && s.backend.search_all_vaults() {
+        "Search results across all vaults".to_owned()
+    } else if query_active {
+        format!("Search results across {vault}")
     } else if s.secret_view_mode == SecretViewMode::FlatKv {
         vault
     } else if let Some(gid) = s.backend.selected_group_id() {

@@ -298,6 +298,16 @@ pub enum PendingEditorNav {
     SwitchDbProfile(String),
 }
 
+/// Background completion stamped with the interaction context that started it.
+pub(crate) struct BgTaskCompletion {
+    /// [`DesktopApp::context_generation`] captured when the task was spawned.
+    pub context_gen: u64,
+    /// Vault the task was allowed to write into. `None` while locked.
+    pub target_vault_id: Option<Id>,
+    /// Task result. Dropped (and wiped) when the stamp no longer matches.
+    pub outcome: BgTaskOutcome,
+}
+
 /// Completion message sent from a background Tokio task to `poll_app`.
 pub(crate) enum BgTaskOutcome {
     /// Key generation finished (body produced off-thread, stored on poll).
@@ -1555,7 +1565,9 @@ pub struct DesktopApp {
     /// Busy message when a long background task is running (`close_disabled(true)`).
     pub bg_busy_label: Option<String>,
     /// Active background task completion channel (polled in `poll_app` when `waker` is installed).
-    pub(crate) bg_task_rx: Option<tokio::sync::oneshot::Receiver<BgTaskOutcome>>,
+    pub(crate) bg_task_rx: Option<tokio::sync::oneshot::Receiver<BgTaskCompletion>>,
+    /// Bumped on lock, disconnect, mode switch, vault switch, and active-vault delete.
+    context_gen: u64,
     /// Deferred navigation confirmation when leaving a dirty editor draft.
     pub pending_editor_nav: Option<PendingEditorNav>,
     /// Encrypted fields explicitly toggled visible during the current Reveal.
@@ -1609,6 +1621,10 @@ pub struct DesktopApp {
     pub vault_kind_index: usize,
     /// Remote vault being renamed in the Vaults pane (`None` = create).
     pub editing_vault_id: Option<Id>,
+    /// `row_version` captured when Edit was clicked. Not read from the live cache at save time.
+    pub editing_vault_row_version: Option<u64>,
+    /// Last vault save failed. The draft is kept; Reload refreshes the server record.
+    pub vault_edit_conflict: bool,
 
     // Groups & Icons management inputs
     pub group_name_edit: TextEdit,
@@ -1788,6 +1804,7 @@ impl DesktopApp {
             active_modal: ActiveModal::None,
             bg_busy_label: None,
             bg_task_rx: None,
+            context_gen: 0,
             pending_editor_nav: None,
             revealed_hidden_fields: HashSet::new(),
             custom_icon_pixels: HashMap::new(),
@@ -1824,6 +1841,8 @@ impl DesktopApp {
             vault_desc_edit: TextEdit::new(""),
             vault_kind_index: 0,
             editing_vault_id: None,
+            editing_vault_row_version: None,
+            vault_edit_conflict: false,
             group_name_edit: TextEdit::new(""),
             group_rename_edit: TextEdit::new(""),
             group_selected_icon: "folder".to_owned(),
@@ -2077,6 +2096,57 @@ impl DesktopApp {
         self.editor.wipe_secrets();
     }
 
+    /// Generation captured by in-flight background tasks. Mismatches are dropped.
+    #[must_use]
+    pub const fn context_generation(&self) -> u64 {
+        self.context_gen
+    }
+
+    fn bg_stamp_current(&self, completion: &BgTaskCompletion) -> bool {
+        completion.context_gen == self.context_gen
+            && completion.target_vault_id == self.backend.selected_vault_id()
+    }
+
+    /// Wipe secrets first, then drop vault-scoped drafts and overlays.
+    ///
+    /// Called on lock, disconnect, mode switch, vault switch, and confirmed
+    /// active-vault delete. Increments [`Self::context_generation`] so a
+    /// background completion from the previous context cannot land.
+    pub(crate) fn reset_interaction_context(&mut self, tx: Option<&mut Tx>) {
+        self.context_gen = self.context_gen.wrapping_add(1);
+        self.bg_task_rx = None;
+        self.bg_busy_label = None;
+        self.backend.wipe_transient_secrets();
+        self.clear_secret_inputs();
+        let view_mode = self.secret_view_mode;
+        self.editor.reset_clean("login", None, view_mode, None);
+        self.cancel_vault_edit();
+        self.group_modal = GroupModalState::default();
+        self.member_share_modal = MemberShareModalState::default();
+        self.open_dropdown = OpenDropdown::None;
+        self.active_modal = ActiveModal::None;
+        self.pending_editor_nav = None;
+        self.revealed_hidden_fields.clear();
+        self.detail_move = DetailMoveState::default();
+        if let Some(copy) = self.active_copy.take() {
+            copy.clear_now();
+        }
+        if let Some(tx) = tx {
+            tx.clear_secret_clipboard();
+        }
+        let rt = Arc::clone(&self.tokio_rt);
+        let _ = rt.block_on(self.backend.local_clipboard_clear());
+    }
+
+    fn clear_mirrored_domain(&mut self) {
+        self.certs.clear();
+        self.keys.clear();
+        self.templates.clear();
+        self.selected_cert_id = None;
+        self.selected_key_id = None;
+        self.ssh_agent_status = None;
+    }
+
     pub(crate) fn wipe_transient_and_clipboard(&mut self, tx: Option<&mut Tx>) {
         self.backend.wipe_transient_secrets();
         self.clear_secret_inputs();
@@ -2124,7 +2194,7 @@ impl DesktopApp {
         self.selected_cert_id = None;
         self.selected_key_id = None;
         self.ssh_agent_status = None;
-        self.wipe_transient_and_clipboard(tx);
+        self.reset_interaction_context(tx);
         if self.backend.is_daemon_connected() {
             let rt = Arc::clone(&self.tokio_rt);
             let _ = rt.block_on(self.backend.daemon_clipboard_clear());
@@ -2423,6 +2493,9 @@ impl DesktopApp {
 
     pub(crate) fn select_group_scope(&mut self, scope: GroupScope) {
         self.backend.hide_revealed();
+        // Explicit directory selection leaves all-vault search so RootOnly
+        // shows only the active vault's root, matching the breadcrumb.
+        self.backend.exit_search_all_vaults();
         self.backend.set_group_scope(scope);
     }
 
@@ -2436,12 +2509,12 @@ impl DesktopApp {
             self.pending_editor_nav = Some(PendingEditorNav::SelectVault(vault_id));
             return;
         }
-        self.wipe_transient_and_clipboard(None);
+        self.reset_interaction_context(None);
+        self.clear_mirrored_domain();
         self.custom_icon_pixels.clear();
         self.custom_icon_pixels_by_sha.clear();
         self.custom_icon_shas.clear();
         self.selected_policy_ids.clear();
-        self.detail_move = DetailMoveState::default();
         self.domain_view = DomainView::Secrets;
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.select_vault(vault_id)) {
@@ -2609,10 +2682,14 @@ impl DesktopApp {
             return false;
         };
         match rx.try_recv() {
-            Ok(outcome) => {
+            Ok(completion) => {
                 self.bg_task_rx = None;
                 self.bg_busy_label = None;
-                self.handle_bg_outcome(outcome);
+                if !self.bg_stamp_current(&completion) {
+                    discard_bg_outcome(completion.outcome);
+                    return true;
+                }
+                self.handle_bg_outcome(completion.outcome);
                 true
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
@@ -2716,6 +2793,26 @@ impl DesktopApp {
                     self.set_error(e);
                 }
             },
+        }
+    }
+}
+
+/// Zeroize a background result that no longer matches the interaction context.
+fn discard_bg_outcome(outcome: BgTaskOutcome) {
+    match outcome {
+        BgTaskOutcome::KeyGen { result, .. } => {
+            drop(result);
+        }
+        BgTaskOutcome::LocalClient { result, .. } => {
+            if let Ok(mut client) = result {
+                client.lock();
+            }
+        }
+        BgTaskOutcome::ImportBytes {
+            passphrase, result, ..
+        } => {
+            drop(passphrase);
+            drop(result);
         }
     }
 }

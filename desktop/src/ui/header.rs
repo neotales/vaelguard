@@ -13,7 +13,10 @@ use crate::state::{ActiveModal, DesktopApp, ImportModalKind, OpenDropdown, Right
 use crate::theme::ThemePreset;
 use crate::ui::heading_style;
 
-const MANAGE_VAULTS: &str = "Manage Vaults…";
+/// Start of a Unicode tag-character run. Invisible to text and assistive tech,
+/// so the option string can carry a stable index without changing the spoken name.
+const VAULT_INDEX_MARK: char = '\u{E0001}';
+const VAULT_INDEX_CANCEL: char = '\u{E007F}';
 
 fn vault_choice_label(name: &str, slug: &str, ambiguous: bool) -> String {
     if ambiguous {
@@ -21,6 +24,37 @@ fn vault_choice_label(name: &str, slug: &str, ambiguous: bool) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// Option identity is the stable index, not the display label. Select reports
+/// the option string, so the index rides in default-ignorable tag characters.
+fn vault_choice_token(idx: usize, label: &str) -> String {
+    let mut out = label.to_owned();
+    out.push(VAULT_INDEX_MARK);
+    for b in idx.to_string().bytes() {
+        if let Some(tag) = char::from_u32(0xE0000 + u32::from(b)) {
+            out.push(tag);
+        }
+    }
+    out.push(VAULT_INDEX_CANCEL);
+    out
+}
+
+fn vault_choice_index(value: &str) -> Option<usize> {
+    let start = value.rfind(VAULT_INDEX_MARK)?;
+    let tags = value[start + VAULT_INDEX_MARK.len_utf8()..].chars();
+    let mut digits = String::new();
+    for ch in tags {
+        if ch == VAULT_INDEX_CANCEL {
+            break;
+        }
+        let ascii = u32::from(ch).checked_sub(0xE0000)?;
+        if !(0x30..=0x39).contains(&ascii) {
+            return None;
+        }
+        digits.push(char::from_u32(ascii)?);
+    }
+    digits.parse().ok()
 }
 
 fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -31,20 +65,12 @@ fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .selected_vault()
             .map(|v| v.name.clone())
             .unwrap_or_else(|| "Local vault".to_owned());
-        let db_path = s
-            .backend
-            .local_db_path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
         return row()
             .key("active-vault-badge")
             .role("status")
             .label(vault_label.clone())
-            .help(if db_path.is_empty() {
-                "Local vault".to_owned()
-            } else {
-                db_path
-            })
+            // Never put the local database path in AccessKit help.
+            .help("Local vault")
             .center_y()
             .px(6.0)
             .max_w(180.0)
@@ -62,23 +88,24 @@ fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
 
     let vaults = s.backend.vaults();
     let names: Vec<&str> = vaults.iter().map(|v| v.name.as_str()).collect();
-    let mut choices: Vec<(String, Option<vaelguard_core::Id>)> = vaults
+    // Parallel to the option list. Dispatch is by index, never by label text,
+    // so two vaults with the same name cannot collapse onto the first match.
+    let choices: Vec<vaelguard_core::Id> = vaults.iter().map(|v| v.id).collect();
+    let labels: Vec<String> = vaults
         .iter()
-        .map(|v| {
-            let ambiguous = names.iter().filter(|n| **n == v.name).count() > 1;
-            (vault_choice_label(&v.name, &v.slug, ambiguous), Some(v.id))
+        .enumerate()
+        .map(|(idx, v)| {
+            let ambiguous = names.iter().filter(|n| **n == v.name.as_str()).count() > 1;
+            vault_choice_token(idx, &vault_choice_label(&v.name, &v.slug, ambiguous))
         })
         .collect();
-    choices.push((MANAGE_VAULTS.to_owned(), None));
-    let labels: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let current = s.backend.selected_vault().and_then(|active| {
         choices
             .iter()
-            .find(|(_, id)| *id == Some(active.id))
-            .map(|(label, _)| label.clone())
+            .position(|id| *id == active.id)
+            .map(|idx| labels[idx].clone())
     });
-    let choose = choices;
     let selector = Select::new("vault-selector", &refs)
         .label("Active vault")
         .placeholder("No vault")
@@ -101,22 +128,25 @@ fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
         })
         .on_choose(move |s: &mut DesktopApp, value: &str, _| {
             s.open_dropdown = OpenDropdown::None;
-            if let Some((_, id)) = choose.iter().find(|(label, _)| label == value) {
-                match *id {
-                    Some(id) => s.select_vault(id),
-                    None => s.switch_pane(RightPaneView::NewVault),
-                }
+            let Some(idx) = vault_choice_index(value) else {
+                return;
+            };
+            if let Some(id) = choices.get(idx).copied() {
+                s.select_vault(id);
             }
         })
         .build(&inset_well(k), overlays);
 
+    // Manage Vaults is a sibling control, not a select option, so a vault
+    // literally named "Manage Vaults…" stays reachable.
     row().center_y().gap(6.0).shrink().child(selector).child(
         Button::new("Manage")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Large)
             .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::NewVault))
             .build(k)
-            .key("manage-vaults-btn"),
+            .key("manage-vaults-btn")
+            .label("Manage Vaults"),
     )
 }
 

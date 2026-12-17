@@ -45,7 +45,8 @@ fn group_actions_menu(
             };
         })
         .build(k)
-        .key(format!("group-menu-{gid}"));
+        .key(format!("group-menu-{gid}"))
+        .label(format!("Actions for {}", group.name));
     Menu::new(format!("group-menu-pop-{gid}"))
         .label(format!("{} actions", group.name))
         .trigger(trigger)
@@ -128,14 +129,16 @@ fn append_group_tree_rows(
             .group_icon_id(gid)
             .or(g.icon_id.as_deref().filter(|ic| !ic.is_empty()));
 
-        let mut row_el = selection_row(
+        let item = selection_row(
             row()
                 .key(format!("group-{gid}"))
-                .role("button")
+                .role("treeitem")
                 .label(g.name.as_str())
                 .checked(active)
                 .focusable(true)
-                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .h(32.0)
                 .pl(8.0 + indent)
                 .pr(4.0)
@@ -156,10 +159,17 @@ fn append_group_tree_rows(
                 .truncate()
                 .a11y_hidden(),
         );
-        if active {
-            row_el = row_el.child(group_actions_menu(s, k, overlays, gid, g, icon_ref));
-        }
-        out.push(row_el);
+        // Container is not a button. The treeitem and the actions trigger are siblings.
+        out.push(
+            row()
+                .key(format!("group-row-{gid}"))
+                .w_full()
+                .h(32.0)
+                .gap(2.0)
+                .center_y()
+                .child(item)
+                .child(group_actions_menu(s, k, overlays, gid, g, icon_ref)),
+        );
 
         if depth < MAX_FOLDER_DEPTH {
             append_group_tree_rows(s, k, overlays, groups, Some(gid), depth + 1, out);
@@ -195,7 +205,8 @@ fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             };
         })
         .build(k)
-        .key("group-menu-root");
+        .key("group-menu-root")
+        .label(format!("Actions for {name}"));
     let menu = Menu::new("group-menu-root-pop")
         .label("Vault root actions")
         .trigger(trigger)
@@ -219,15 +230,17 @@ fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
         )
         .build(k, overlays);
 
-    let mut row_el = selection_row(
+    let item = selection_row(
         row()
             .key("group-root")
-            .role("button")
+            .role("treeitem")
             .label(name.clone())
             .help(format!("{root_count} at vault root"))
             .checked(active)
             .focusable(true)
-            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .h(32.0)
             .px(8.0)
             .gap(6.0)
@@ -251,10 +264,14 @@ fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .color(c.text_faint)
             .a11y_hidden(),
     );
-    if active {
-        row_el = row_el.child(menu);
-    }
-    row_el
+    row()
+        .key("group-root-row")
+        .w_full()
+        .h(32.0)
+        .gap(2.0)
+        .center_y()
+        .child(item)
+        .child(menu)
 }
 
 pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {

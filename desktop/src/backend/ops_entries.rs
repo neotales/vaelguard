@@ -1212,14 +1212,14 @@ impl DesktopBackend {
                     let revealed = remote
                         .reveal_secret(vault_id, summary.id, &RevealSecretRequestDto::default())
                         .await?;
-                    let passkey = revealed
+                    // Borrow the live reveal. Do not clone the passkey secret into a String.
+                    let matches_rp = revealed
                         .fields
                         .iter()
                         .find(|f| f.name == "passkey")
-                        .and_then(|f| f.value.as_ref().map(|v| v.as_secret().as_str().to_owned()));
-                    if let Some(text) = passkey
-                        && passkey_rp_matches(&text, rp_id)
-                    {
+                        .and_then(|f| f.value.as_ref())
+                        .is_some_and(|v| passkey_rp_matches(v.as_secret().as_str(), rp_id));
+                    if matches_rp {
                         out.push(summary);
                     }
                 }

@@ -103,6 +103,7 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
             let edit_slug = slug.clone();
             let edit_name = name.clone();
             let edit_desc = v.description.clone().unwrap_or_default();
+            let row_version = v.row_version;
             let current = s.backend.selected_vault_id() == Some(vid);
             list = list.child(
                 row()
@@ -149,7 +150,13 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
                         Button::new("Edit")
                             .variant(ButtonVariant::Outline)
                             .on_press(move |s: &mut DesktopApp| {
-                                s.begin_edit_vault(vid, &edit_slug, &edit_name, &edit_desc);
+                                s.begin_edit_vault(
+                                    vid,
+                                    &edit_slug,
+                                    &edit_name,
+                                    &edit_desc,
+                                    row_version,
+                                );
                             })
                             .build(k)
                             .key(format!("vault-edit-{slug}")),
@@ -253,7 +260,16 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
                         })
                         .build(k)
                         .key("vault-form-cancel-btn"),
-                ),
+                )
+                .child(if editing && s.vault_edit_conflict {
+                    Button::new("Reload")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut DesktopApp| s.reload_editing_vault())
+                        .build(k)
+                        .key("vault-edit-reload-btn")
+                } else {
+                    el()
+                }),
         )
 }
 
@@ -2389,8 +2405,17 @@ pub(crate) fn build_custom_theme_panel(s: &DesktopApp, k: &Kit) -> El {
 }
 
 impl DesktopApp {
-    pub(crate) fn begin_edit_vault(&mut self, vault_id: Id, slug: &str, name: &str, desc: &str) {
+    pub(crate) fn begin_edit_vault(
+        &mut self,
+        vault_id: Id,
+        slug: &str,
+        name: &str,
+        desc: &str,
+        row_version: u64,
+    ) {
         self.editing_vault_id = Some(vault_id);
+        self.editing_vault_row_version = Some(row_version);
+        self.vault_edit_conflict = false;
         self.vault_slug_edit.replace_text(slug);
         self.vault_name_edit.replace_text(name);
         self.vault_desc_edit.replace_text(desc);
@@ -2399,9 +2424,42 @@ impl DesktopApp {
 
     pub(crate) fn cancel_vault_edit(&mut self) {
         self.editing_vault_id = None;
+        self.editing_vault_row_version = None;
+        self.vault_edit_conflict = false;
         self.vault_slug_edit.replace_text("");
         self.vault_name_edit.replace_text("");
         self.vault_desc_edit.replace_text("");
+    }
+
+    /// Replace the vault draft with the current server record and capture its version.
+    pub(crate) fn reload_editing_vault(&mut self) {
+        let Some(vault_id) = self.editing_vault_id else {
+            return;
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        if let Err(e) = rt.block_on(self.backend.refresh_active()) {
+            self.vault_edit_conflict = true;
+            self.set_error(e);
+            return;
+        }
+        let Some(vault) = self
+            .backend
+            .vaults()
+            .iter()
+            .find(|v| v.id == vault_id)
+            .cloned()
+        else {
+            self.vault_edit_conflict = true;
+            self.set_error("That vault is no longer available.");
+            return;
+        };
+        self.editing_vault_row_version = Some(vault.row_version);
+        self.vault_slug_edit.replace_text(&vault.slug);
+        self.vault_name_edit.replace_text(&vault.name);
+        self.vault_desc_edit
+            .replace_text(vault.description.as_deref().unwrap_or(""));
+        self.vault_edit_conflict = false;
+        self.set_info("Vault record reloaded.");
     }
 
     pub(crate) fn request_delete_vault(&mut self, vault_id: Id) {
@@ -2417,6 +2475,11 @@ impl DesktopApp {
         let Some(vault_id) = self.editing_vault_id else {
             return;
         };
+        let Some(expected_row_version) = self.editing_vault_row_version else {
+            self.vault_edit_conflict = true;
+            self.set_error("Vault version is missing. Reload the vault and try again.");
+            return;
+        };
         let slug = self.vault_slug_edit.text.trim().to_owned();
         let name = self.vault_name_edit.text.trim().to_owned();
         if slug.is_empty() || name.is_empty() {
@@ -2426,16 +2489,27 @@ impl DesktopApp {
         let desc_raw = self.vault_desc_edit.text.trim().to_owned();
         let desc = (!desc_raw.is_empty()).then_some(desc_raw);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(
-            self.backend
-                .update_vault(vault_id, &slug, &name, desc.as_deref()),
-        ) {
+        match rt.block_on(self.backend.update_vault(
+            vault_id,
+            &slug,
+            &name,
+            desc.as_deref(),
+            expected_row_version,
+        )) {
             Ok(v) => {
                 self.cancel_vault_edit();
                 self.sync_domain_state();
                 self.set_info(format!("Vault '{}' updated.", v.name));
             }
-            Err(e) => self.set_error(e),
+            Err(e) => {
+                // Keep the draft. Reload fetches a fresh row_version.
+                self.vault_edit_conflict = true;
+                if matches!(e, ClientError::Conflict) {
+                    self.set_error("Vault was updated elsewhere. Your draft is unchanged.");
+                } else {
+                    self.set_error(e);
+                }
+            }
         }
     }
 

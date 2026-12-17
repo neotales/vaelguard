@@ -1189,9 +1189,11 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(find_a11y_node(&tree, "mode-switcher").is_some());
     assert!(find_a11y_node(&tree, "status-badge").is_none());
     assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
-    assert_eq!(
-        find_a11y_node(&tree, "active-vault-badge").unwrap()["name"],
-        "Default"
+    let badge = find_a11y_node(&tree, "active-vault-badge").unwrap();
+    assert_eq!(badge["name"], "Default");
+    assert!(
+        !badge.to_string().contains("ui-vault.sqlite"),
+        "active-vault-badge must not expose the local database path: {badge}"
     );
     assert!(find_a11y_node(&tree, "vault-selector-trigger").is_none());
     assert!(find_a11y_node(&tree, "group-all").is_none());
@@ -7262,4 +7264,425 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
     assert!(!backend.is_local_unlocked());
     daemon.shutdown().await;
     server_handle.abort();
+}
+
+fn click_vault_option(rt: &mut Runtime<DesktopApp>, vault_id: vaelguard_core::Id) {
+    let idx = rt
+        .state
+        .backend
+        .vaults()
+        .iter()
+        .position(|v| v.id == vault_id)
+        .expect("vault must be listed in the selector");
+    assert!(rt.accessibility_action("vault-selector-trigger", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.accessibility_action(&format!("option{idx}"), Ak::Click, None),
+        "vault option {idx} must be clickable"
+    );
+    rt.frame(0.0);
+}
+
+#[test]
+fn terra_astra_vault_selector_manager_search_scope_and_group_menu() {
+    use vaelguard_core::api::UpdateVaultDto;
+    use vaelguard_desktop::GroupScope;
+
+    let dir = tempdir().unwrap();
+    let rt_tokio = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let (base_url, _kek, server_task) = rt_tokio.block_on(spawn_live_server(dir.path()));
+
+    let mut backend = DesktopBackend::new();
+    backend.set_mode(BackendMode::Remote);
+    let (alpha, beta, literal) = rt_tokio.block_on(async {
+        backend
+            .connect_remote_password(
+                &base_url,
+                "owner@example.com",
+                &SecretText::new("OwnerPassword#2026!"),
+            )
+            .await
+            .unwrap();
+        let alpha = backend
+            .create_vault("shared-alpha", "Shared Name", None, VaultKind::Personal)
+            .await
+            .unwrap();
+        backend
+            .create_secret_by_key(
+                "alpha-root",
+                "login",
+                SecretBytes::from_slice(b"alpha-root-secret"),
+                None,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        backend
+            .create_secret_by_key(
+                "team/alpha-nested",
+                "login",
+                SecretBytes::from_slice(b"alpha-nested-secret"),
+                None,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let beta = backend
+            .create_vault("shared-beta", "Shared Name", None, VaultKind::Personal)
+            .await
+            .unwrap();
+        backend
+            .create_secret_by_key(
+                "beta-root",
+                "login",
+                SecretBytes::from_slice(b"beta-root-secret"),
+                None,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let literal = backend
+            .create_vault(
+                "manage-literal",
+                "Manage Vaults…",
+                None,
+                VaultKind::Personal,
+            )
+            .await
+            .unwrap();
+        backend
+            .create_secret_by_key(
+                "literal-root",
+                "login",
+                SecretBytes::from_slice(b"literal-root-secret"),
+                None,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        backend.select_vault(alpha.id).await.unwrap();
+        backend.set_group_scope(GroupScope::RootOnly);
+        backend.set_search_query("a");
+        backend.set_search_all_vaults(true).await.unwrap();
+        backend.set_search_query("");
+        assert!(backend.search_all_vaults());
+        assert!(backend.secrets().iter().all(|s| s.group_id.is_none()));
+        assert!(backend.secrets().iter().any(|s| s.key == "alpha-root"));
+        assert!(
+            !backend
+                .secrets()
+                .iter()
+                .any(|s| s.key == "team/alpha-nested")
+        );
+        assert!(!backend.secrets().iter().any(|s| s.key == "beta-root"));
+        backend.set_search_all_vaults(false).await.unwrap();
+        backend.set_search_query("");
+        (alpha, beta, literal)
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let gen_before = rt.state.context_generation();
+
+    click_vault_option(&mut rt, beta.id);
+    assert_eq!(
+        rt.state.backend.selected_vault().unwrap().slug,
+        "shared-beta"
+    );
+    assert!(rt.state.context_generation() > gen_before);
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "beta-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert_eq!(rt.state.pane, RightPaneView::Detail);
+
+    click_vault_option(&mut rt, literal.id);
+    assert_eq!(
+        rt.state.backend.selected_vault().unwrap().name,
+        "Manage Vaults…"
+    );
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "literal-root")
+    );
+    assert_eq!(rt.state.pane, RightPaneView::Detail);
+    assert_eq!(
+        find_a11y_node(&rt.accessibility_json(), "group-root").unwrap()["name"],
+        "Manage Vaults…"
+    );
+
+    click_vault_option(&mut rt, alpha.id);
+    assert_eq!(
+        rt.state.backend.selected_vault().unwrap().slug,
+        "shared-alpha"
+    );
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "beta-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "team/alpha-nested")
+    );
+
+    assert!(rt.accessibility_action("manage-vaults-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pane, RightPaneView::NewVault);
+    rt.update(|s, _| {
+        s.vault_slug_edit.replace_text("ui-vault");
+        s.vault_name_edit.replace_text("UI Vault");
+        s.vault_desc_edit.replace_text("created from the manager");
+    });
+    assert!(rt.accessibility_action("create-vault-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .vaults()
+            .iter()
+            .any(|v| v.slug == "ui-vault")
+    );
+
+    assert!(rt.accessibility_action("manage-vaults-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("vault-edit-ui-vault", Ak::Click, None));
+    rt.frame(0.0);
+    let (ui_id, captured) = {
+        let vault = rt
+            .state
+            .backend
+            .vaults()
+            .iter()
+            .find(|v| v.slug == "ui-vault")
+            .unwrap();
+        (vault.id, vault.row_version)
+    };
+    assert_eq!(rt.state.editing_vault_id, Some(ui_id));
+    assert_eq!(rt.state.editing_vault_row_version, Some(captured));
+    rt.update(|s, _| {
+        s.vault_name_edit.replace_text("UI Vault Draft");
+    });
+    rt_tokio.block_on(async {
+        let external = RemoteClient::new(&base_url).unwrap();
+        external
+            .sign_in("owner@example.com", &SecretText::new("OwnerPassword#2026!"))
+            .await
+            .unwrap();
+        external
+            .update_vault(
+                ui_id,
+                &UpdateVaultDto {
+                    expected_row_version: captured,
+                    slug: None,
+                    name: None,
+                    description: Some("bumped elsewhere".to_owned()),
+                    vault_kind: None,
+                    encryption_mode: None,
+                    rekey_required: None,
+                },
+            )
+            .await
+            .unwrap();
+    });
+    assert!(rt.accessibility_action("save-vault-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.vault_edit_conflict);
+    assert_eq!(rt.state.vault_name_edit.text, "UI Vault Draft");
+    assert_eq!(rt.state.editing_vault_row_version, Some(captured));
+    assert!(find_a11y_node(&rt.accessibility_json(), "vault-edit-reload-btn").is_some());
+    assert!(rt.accessibility_action("vault-edit-reload-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.vault_edit_conflict);
+    assert_eq!(rt.state.vault_name_edit.text, "UI Vault");
+    assert!(
+        rt.state
+            .editing_vault_row_version
+            .is_some_and(|v| v > captured)
+    );
+
+    assert!(rt.accessibility_action("vault-delete-shared-beta", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.active_modal,
+        ActiveModal::ConfirmDestructive(_)
+    ));
+    assert!(rt.accessibility_action("modal-cancel-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .vaults()
+            .iter()
+            .any(|v| v.slug == "shared-beta")
+    );
+
+    click_vault_option(&mut rt, alpha.id);
+    let (group_id, group_name) = rt
+        .state
+        .backend
+        .groups()
+        .iter()
+        .find(|g| g.slug == "team" || g.name == "team")
+        .map(|g| (g.id, g.name.clone()))
+        .expect("alpha nested group");
+    assert!(rt.accessibility_action(&format!("group-{group_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.search_edit.replace_text("a");
+        s.refresh_secrets_from_search();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("search-scope", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.search_all_vaults());
+    rt.update(|s, _| {
+        s.search_edit.replace_text("");
+        s.refresh_secrets_from_search();
+    });
+    rt.frame(0.0);
+    assert!(rt.state.backend.search_query().trim().is_empty());
+    assert!(rt.state.backend.search_all_vaults());
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::Group(group_id));
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "team/alpha-nested")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "beta-root")
+    );
+    let directory = rt.state.backend.group_display_path(group_id);
+    assert_eq!(
+        find_a11y_node(&rt.accessibility_json(), "list-breadcrumb").unwrap()["name"],
+        format!("Shared Name / {directory}")
+    );
+
+    assert!(rt.accessibility_action("group-root", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.search_all_vaults());
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "team/alpha-nested")
+    );
+    assert_eq!(
+        find_a11y_node(&rt.accessibility_json(), "list-breadcrumb").unwrap()["name"],
+        "Shared Name"
+    );
+
+    let tree = rt.accessibility_json();
+    let row = find_a11y_node(&tree, &format!("group-row-{group_id}")).unwrap();
+    let item = find_a11y_node(row, &format!("group-{group_id}")).unwrap();
+    assert_eq!(item["role"], "tree-item");
+    assert_eq!(item["name"], group_name);
+    assert!(find_a11y_node(row, &format!("group-menu-{group_id}")).is_some());
+    assert!(find_a11y_node(item, &format!("group-menu-{group_id}")).is_none());
+    let menu_btn = find_a11y_node(&tree, &format!("group-menu-{group_id}")).unwrap();
+    assert_eq!(menu_btn["name"], format!("Actions for {group_name}"));
+
+    assert!(rt.accessibility_action(&format!("group-menu-{group_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), &format!("group-edit-{group_id}")).is_some());
+    let on_key = app_spec().on_key.expect("app_spec must register on_key");
+    rt.update(|s, tx| {
+        assert!(on_key(
+            s,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            },
+            tx,
+        ));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown, OpenDropdown::None);
+    assert!(find_a11y_node(&rt.accessibility_json(), &format!("group-edit-{group_id}")).is_none());
+
+    let alpha_groups: Vec<_> = rt.state.backend.groups().iter().map(|g| g.id).collect();
+    assert!(rt.accessibility_action("manage-vaults-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("vault-delete-shared-alpha", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .vaults()
+            .iter()
+            .all(|v| v.slug != "shared-alpha")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .groups()
+            .iter()
+            .any(|g| alpha_groups.contains(&g.id))
+    );
+    assert!(rt.state.backend.selected_detail().is_none());
+    server_task.abort();
 }

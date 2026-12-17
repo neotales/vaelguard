@@ -21,9 +21,9 @@ use vaelguard_seal::{MAX_CRYPTO_FILE_BYTES, PassphraseGenConfig, PasswordGenConf
 
 use crate::backend::{PasskeyAlg, read_bounded_zeroizing};
 use crate::state::{
-    ActiveModal, BgTaskOutcome, DesktopApp, DestructiveAction, ImportModalKind, OpenDropdown,
-    PwGenTarget, RightPaneView, compatible_key_kinds, default_key_kind_for_usage, key_kind_label,
-    parse_key_kind_label,
+    ActiveModal, BgTaskCompletion, BgTaskOutcome, DesktopApp, DestructiveAction, ImportModalKind,
+    OpenDropdown, PwGenTarget, RightPaneView, compatible_key_kinds, default_key_kind_for_usage,
+    key_kind_label, parse_key_kind_label,
 };
 
 fn wrap_modal_shell(s: &DesktopApp, k: &Kit, body: El, footer: El) -> El {
@@ -1944,13 +1944,20 @@ impl DesktopApp {
                 ..
             } => self.revoke_unlock_slot(slot_id, expected_row_version),
             DestructiveAction::DeleteVault { vault_id, .. } => {
+                let active = self.backend.selected_vault_id() == Some(vault_id);
+                if active {
+                    self.reset_interaction_context(None);
+                    self.certs.clear();
+                    self.keys.clear();
+                    self.templates.clear();
+                    self.selected_cert_id = None;
+                    self.selected_key_id = None;
+                    self.ssh_agent_status = None;
+                }
                 match rt.block_on(self.backend.delete_vault(vault_id)) {
                     Ok(()) => {
                         if self.editing_vault_id == Some(vault_id) {
-                            self.editing_vault_id = None;
-                            self.vault_slug_edit.replace_text("");
-                            self.vault_name_edit.replace_text("");
-                            self.vault_desc_edit.replace_text("");
+                            self.cancel_vault_edit();
                         }
                         self.sync_domain_state();
                         self.set_info("Vault deleted.");
@@ -1986,6 +1993,8 @@ impl DesktopApp {
             self.bg_task_rx = Some(rx);
             self.bg_busy_label = Some(format!("Generating {} key…", key_kind_label(kk)));
             let comment_owned = comment;
+            let context_gen = self.context_generation();
+            let target_vault_id = self.backend.selected_vault_id();
             self.tokio_rt.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
                     vaelguard_seal::generate_key(kk, usage, &comment_owned, fips)
@@ -1993,9 +2002,13 @@ impl DesktopApp {
                 .await
                 .map_err(|_| vaelguard_client::ClientError::Io("key generation task failed"))
                 .and_then(|inner| inner.map_err(vaelguard_client::ClientError::from));
-                let _ = tx.send(BgTaskOutcome::KeyGen {
-                    name: title,
-                    result: res,
+                let _ = tx.send(BgTaskCompletion {
+                    context_gen,
+                    target_vault_id,
+                    outcome: BgTaskOutcome::KeyGen {
+                        name: title,
+                        result: res,
+                    },
                 });
                 waker();
             });
@@ -2086,6 +2099,8 @@ impl DesktopApp {
             let (tx, rx) = tokio::sync::oneshot::channel();
             self.bg_task_rx = Some(rx);
             self.bg_busy_label = Some("Importing key/certificate…".to_owned());
+            let import_gen = self.context_generation();
+            let import_vault = self.backend.selected_vault_id();
             self.tokio_rt.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
                     read_bounded_zeroizing(&path_buf, MAX_CRYPTO_FILE_BYTES)
@@ -2093,11 +2108,15 @@ impl DesktopApp {
                 .await
                 .map_err(|_| vaelguard_client::ClientError::Io("import file read task failed"))
                 .and_then(|inner| inner);
-                let _ = tx.send(BgTaskOutcome::ImportBytes {
-                    entry_name: title_fallback,
-                    usage_hint,
-                    passphrase,
-                    result: res,
+                let _ = tx.send(BgTaskCompletion {
+                    context_gen: import_gen,
+                    target_vault_id: import_vault,
+                    outcome: BgTaskOutcome::ImportBytes {
+                        entry_name: title_fallback,
+                        usage_hint,
+                        passphrase,
+                        result: res,
+                    },
                 });
                 waker();
             });

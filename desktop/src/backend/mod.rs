@@ -1876,15 +1876,20 @@ impl DesktopBackend {
     /// Re-compute [`Self::secrets`] purely in memory from the cached vault secret list.
     pub fn apply_secret_filters(&mut self) {
         let q_trimmed = self.search_query.trim();
-        let q_lower = (!q_trimmed.is_empty()
+        let query_active = !q_trimmed.is_empty();
+        // Remote all-vault search is already filtered by the server. An empty
+        // query must not treat a sticky `search_all_vaults` flag as a search:
+        // directory scope (including RootOnly) stays in force, and the source
+        // stays the active vault.
+        let q_lower = (query_active
             && !(self.search_all_vaults && self.mode == BackendMode::Remote))
             .then(|| q_trimmed.to_ascii_lowercase());
         let chip = self.filter_chip;
-        let search_active = !q_trimmed.is_empty() || self.search_all_vaults;
+        let search_active = query_active;
         let group_scope = self.group_scope.effective(self.list_flat_kv, search_active);
         let tag_filter = self.tag_filter.clone();
 
-        let source = if self.search_all_vaults {
+        let source = if self.search_all_vaults && query_active {
             &self.cross_vault_secrets
         } else {
             &self.all_vault_secrets
@@ -2025,6 +2030,50 @@ impl DesktopBackend {
     pub fn set_group_scope(&mut self, scope: GroupScope) {
         self.group_scope = scope;
         self.apply_secret_filters();
+    }
+
+    /// Leave all-vault search so a directory click shows only that directory
+    /// of the active vault. Does not clear the search query.
+    pub fn exit_search_all_vaults(&mut self) {
+        if !self.search_all_vaults && self.cross_vault_secrets.is_empty() {
+            return;
+        }
+        self.search_all_vaults = false;
+        self.cross_vault_secrets.clear();
+        self.apply_secret_filters();
+    }
+
+    /// Drop every cache that belongs to the previously selected vault.
+    ///
+    /// Does not publish a new [`Self::selected_vault_id`]. Callers clear first,
+    /// then publish the successor (or `None`) and refresh.
+    pub(crate) fn clear_active_vault_material(&mut self) {
+        self.wipe_transient_secrets();
+        self.groups.clear();
+        self.group_icon_ids.clear();
+        self.secrets.clear();
+        self.all_vault_secrets.clear();
+        self.cross_vault_secrets.clear();
+        self.search_all_vaults = false;
+        self.search_metadata.clear();
+        self.group_scope = GroupScope::RootOnly;
+        self.tag_filter = None;
+        self.vault_tags.clear();
+        self.secret_tags_by_id.clear();
+        self.icons.clear();
+        self.secret_icon_ids.clear();
+        self.selected_detail = None;
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
+        self.selected_attachments.clear();
+        self.selected_versions.clear();
+        self.agent_policies.clear();
+        self.agent_tokens.clear();
+        self.templates.clear();
+        self.certs.clear();
+        self.keys.clear();
+        self.ssh_secret_identities.clear();
+        self.member_shares.clear();
     }
 
     /// Whether the entry list ignores directory scope (Flat K/V).
@@ -2244,15 +2293,9 @@ impl DesktopBackend {
 
         if let Some(sel) = self.selected_vault_id {
             if !self.vaults.iter().any(|v| v.id == sel) {
-                self.selected_vault_id = self.vaults.first().map(|v| v.id);
-                self.group_scope = GroupScope::RootOnly;
-                self.tag_filter = None;
-                self.selected_detail = None;
-                self.selected_secret_icon_id = None;
-                self.selected_secret_tags.clear();
-                self.selected_attachments.clear();
-                self.selected_versions.clear();
-                self.hide_revealed();
+                let successor = self.vaults.first().map(|v| v.id);
+                self.clear_active_vault_material();
+                self.selected_vault_id = successor;
             }
         } else {
             self.selected_vault_id = self
@@ -2300,15 +2343,8 @@ impl DesktopBackend {
                 )
             }
         };
+        self.clear_active_vault_material();
         self.selected_vault_id = Some(created.id);
-        self.group_scope = GroupScope::RootOnly;
-        self.tag_filter = None;
-        self.selected_detail = None;
-        self.selected_secret_icon_id = None;
-        self.selected_secret_tags.clear();
-        self.selected_attachments.clear();
-        self.selected_versions.clear();
-        self.hide_revealed();
         self.refresh_active().await?;
         Ok(created)
     }
@@ -2316,24 +2352,21 @@ impl DesktopBackend {
     /// Rename a remote vault (`name`, `slug`, `description`). Local SQLite supports one vault.
     ///
     /// # Errors
-    /// Returns [`ClientError::Unsupported`] in Local mode, [`ClientError::NotFound`] when
-    /// the vault is not cached, or [`ClientError`] on a stale version or server failure.
+    /// `expected_row_version` is the version captured when editing started, not the
+    /// live cache. Returns [`ClientError::Unsupported`] in Local mode, or [`ClientError`]
+    /// on a stale version or server failure. The caller's draft is left untouched.
     pub async fn update_vault(
         &mut self,
         vault_id: Id,
         slug: &str,
         name: &str,
         description: Option<&str>,
+        expected_row_version: u64,
     ) -> Result<VaultSummary, ClientError> {
         match self.mode {
             BackendMode::Local => Err(ClientError::Unsupported("local SQLite supports one vault")),
             BackendMode::Remote => {
-                let expected_row_version = self
-                    .vaults
-                    .iter()
-                    .find(|v| v.id == vault_id)
-                    .map(|v| v.row_version)
-                    .ok_or(ClientError::NotFound)?;
+                // Use the version captured when Edit was clicked, not the live cache.
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 let updated = VaultSummary::from(
                     remote
@@ -2373,8 +2406,10 @@ impl DesktopBackend {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 remote.delete_vault(vault_id, expected).await?;
                 if self.selected_vault_id == Some(vault_id) {
+                    // Clear the deleted vault completely before a successor is chosen,
+                    // even if no vault remains or the refresh below fails.
+                    self.clear_active_vault_material();
                     self.selected_vault_id = None;
-                    self.hide_revealed();
                 }
                 self.refresh_active().await
             }
@@ -2393,15 +2428,8 @@ impl DesktopBackend {
         {
             return Err(ClientError::NotFound);
         }
-        self.hide_revealed();
+        self.clear_active_vault_material();
         self.selected_vault_id = Some(vault_id);
-        self.group_scope = GroupScope::RootOnly;
-        self.tag_filter = None;
-        self.selected_detail = None;
-        self.selected_secret_icon_id = None;
-        self.selected_secret_tags.clear();
-        self.selected_attachments.clear();
-        self.selected_versions.clear();
         if let Some(slug) = self
             .vaults
             .iter()

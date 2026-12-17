@@ -16,7 +16,8 @@ use vaelguard_core::{Id, SecretBytes};
 use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
 
 use crate::state::{
-    ActiveModal, BgTaskOutcome, DesktopApp, DestructiveAction, PendingEditorNav, RightPaneView,
+    ActiveModal, BgTaskCompletion, BgTaskOutcome, DesktopApp, DestructiveAction, PendingEditorNav,
+    RightPaneView,
 };
 use crate::ui::{heading_style, parse_hex_32};
 
@@ -719,6 +720,8 @@ impl DesktopApp {
             } else {
                 slot_label
             };
+            let context_gen = self.context_generation();
+            let target_vault_id = self.backend.selected_vault_id();
             self.tokio_rt.spawn(async move {
                 let mut factors: Vec<LocalFactorInput<'_>> = Vec::new();
                 if let Some(ref pw) = passphrase
@@ -770,12 +773,16 @@ impl DesktopApp {
                     )
                     .await
                 };
-                let _ = tx.send(BgTaskOutcome::LocalClient {
-                    path: db_path_bg,
-                    alias: alias_opt,
-                    litestream_managed: litestream,
-                    create_new,
-                    result,
+                let _ = tx.send(BgTaskCompletion {
+                    context_gen,
+                    target_vault_id,
+                    outcome: BgTaskOutcome::LocalClient {
+                        path: db_path_bg,
+                        alias: alias_opt,
+                        litestream_managed: litestream,
+                        create_new,
+                        result,
+                    },
                 });
                 waker();
             });
