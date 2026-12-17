@@ -539,7 +539,7 @@
 </script>
 
 <section class="flex min-w-0 flex-col gap-4" aria-label="Item details">
-	<div class="flex flex-wrap items-start justify-between gap-2">
+	<div class="flex flex-wrap items-start justify-between gap-2 pr-7">
 		<div class="min-w-0">
 			<div class="flex flex-wrap items-center gap-2">
 				<h3 class="text-base font-semibold break-words">{secretSummary.leaf_key}</h3>
@@ -736,7 +736,6 @@
 					{/if}
 				</div>
 			{:else}
-				<p class="text-xs text-muted-foreground">The value stays hidden until you reveal it.</p>
 				<div>
 					<Button
 						type="button"

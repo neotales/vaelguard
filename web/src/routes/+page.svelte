@@ -33,6 +33,8 @@
 		Vault
 	} from '@lucide/svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import { applyTheme, getStoredTheme, VAEL_THEMES, type ThemeId } from '#lib/theme';
 	import VaultWorkspace from '#lib/components/VaultWorkspace.svelte';
 	import { parseHealth, type Health } from '#lib/health';
@@ -140,6 +142,11 @@
 			]
 		}
 	]);
+
+	const activeTabLabel = $derived(
+		groups.flatMap((group) => group.tabs).find((tab) => tab.id === activeTab)?.label ??
+			'Vaults & entries'
+	);
 
 	$effect(() => {
 		if (flavor === 'user' && activeTab === 'access') activeTab = 'vaults';
@@ -479,121 +486,148 @@
 		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
 
 		{#if shareToken || revealedShare}
-			<section class="border-b border-border bg-card px-4 py-4 sm:px-6" aria-label="Member link">
-				{#if revealedShare}
-					<div class="flex flex-col gap-3">
-						<div class="flex flex-wrap items-center justify-between gap-2">
-							<h2 class="text-sm font-semibold">Shared item</h2>
-							<Button
-								type="button"
-								size="sm"
-								variant="outline"
-								onclick={() => {
-									wipeShare();
-									announce('Shared item closed.');
-								}}
-							>
-								Close and wipe
-							</Button>
-						</div>
-						{#if revealedShare.value}
-							<div class="flex flex-col gap-1.5">
-								<span class="text-xs font-medium">Value</span>
-								<pre
-									class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.value.toUtf8()}</pre>
-								<div>
-									<Button
-										type="button"
-										size="xs"
-										variant="outline"
-										onclick={() => void copyShareValue('value', revealedShare!.value!)}
-									>
-										Copy value
-									</Button>
-								</div>
-							</div>
+			<Dialog.Root
+				open={true}
+				onOpenChange={(open: boolean) => {
+					if (!open) {
+						wipeShare();
+						announce('Shared item closed.');
+					}
+				}}
+			>
+				<Dialog.Content class="sm:max-w-lg">
+					<Dialog.Header>
+						<Dialog.Title>
+							{revealedShare ? 'Shared item' : 'Someone shared an item with you'}
+						</Dialog.Title>
+						{#if revealedShare}
+							<Dialog.Description>
+								Closing this dialog wipes the shared data from the browser.
+							</Dialog.Description>
+						{:else if phase !== 'in'}
+							<Dialog.Description>
+								Sign in with the recipient account, then open the link.
+							</Dialog.Description>
+						{:else}
+							<Dialog.Description>Open the member link to view the shared item.</Dialog.Description>
 						{/if}
-						{#each revealedShare.fields as field (field.name)}
-							<div class="flex flex-col gap-1.5">
-								<span class="text-xs font-medium">{field.label ?? field.name}</span>
-								{#if field.value}
+					</Dialog.Header>
+					{#if revealedShare}
+						<div class="flex flex-col gap-3">
+							{#if revealedShare.value}
+								<div class="flex flex-col gap-1.5">
+									<span class="text-xs font-medium">Value</span>
 									<pre
-										class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap">{field.value.toUtf8()}</pre>
+										class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.value.toUtf8()}</pre>
 									<div>
 										<Button
 											type="button"
 											size="xs"
 											variant="outline"
-											onclick={() => void copyShareValue(field.name, field.value!)}
+											onclick={() => void copyShareValue('value', revealedShare!.value!)}
 										>
-											Copy {field.name}
+											Copy value
 										</Button>
 									</div>
-								{/if}
-							</div>
-						{/each}
-						{#if revealedShare.leaf}
-							<div class="flex flex-col gap-1.5">
-								<span class="text-xs font-medium">Certificate</span>
-								<pre
-									class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.leaf}</pre>
-								<div>
-									<Button
-										type="button"
-										size="xs"
-										variant="outline"
-										onclick={() => void copyShareValue('certificate', revealedShare!.leaf!)}
-									>
-										Copy certificate
-									</Button>
 								</div>
-							</div>
-						{/if}
-						{#if revealedShare.public_blob}
-							<div class="flex flex-col gap-1.5">
-								<span class="text-xs font-medium">Public key</span>
-								<pre
-									class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.public_blob}</pre>
-								<div>
-									<Button
-										type="button"
-										size="xs"
-										variant="outline"
-										onclick={() => void copyShareValue('public key', revealedShare!.public_blob!)}
-									>
-										Copy public key
-									</Button>
+							{/if}
+							{#each revealedShare.fields as field (field.name)}
+								<div class="flex flex-col gap-1.5">
+									<span class="text-xs font-medium">{field.label ?? field.name}</span>
+									{#if field.value}
+										<pre
+											class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-words whitespace-pre-wrap">{field.value.toUtf8()}</pre>
+										<div>
+											<Button
+												type="button"
+												size="xs"
+												variant="outline"
+												onclick={() => void copyShareValue(field.name, field.value!)}
+											>
+												Copy {field.name}
+											</Button>
+										</div>
+									{/if}
 								</div>
-							</div>
-						{/if}
-					</div>
-				{:else}
-					<div class="flex flex-col gap-2">
-						<h2 class="text-sm font-semibold">Someone shared an item with you</h2>
-						{#if phase !== 'in'}
-							<p class="text-sm text-muted-foreground">
-								Sign in with the recipient account, then open the link.
-							</p>
-						{/if}
-						{#if shareError}
-							<p class="text-sm text-destructive" role="alert">{shareError}</p>
-						{/if}
-						<div class="flex flex-wrap gap-2">
-							<Button
-								type="button"
-								size="sm"
-								disabled={shareBusy || phase !== 'in'}
-								onclick={() => void redeemShare()}
-							>
-								{shareBusy ? 'Opening…' : 'Open link'}
-							</Button>
-							<Button type="button" size="sm" variant="outline" onclick={() => wipeShare()}>
-								Discard link
-							</Button>
+							{/each}
+							{#if revealedShare.leaf}
+								<div class="flex flex-col gap-1.5">
+									<span class="text-xs font-medium">Certificate</span>
+									<pre
+										class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.leaf}</pre>
+									<div>
+										<Button
+											type="button"
+											size="xs"
+											variant="outline"
+											onclick={() => void copyShareValue('certificate', revealedShare!.leaf!)}
+										>
+											Copy certificate
+										</Button>
+									</div>
+								</div>
+							{/if}
+							{#if revealedShare.public_blob}
+								<div class="flex flex-col gap-1.5">
+									<span class="text-xs font-medium">Public key</span>
+									<pre
+										class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.public_blob}</pre>
+									<div>
+										<Button
+											type="button"
+											size="xs"
+											variant="outline"
+											onclick={() => void copyShareValue('public key', revealedShare!.public_blob!)}
+										>
+											Copy public key
+										</Button>
+									</div>
+								</div>
+							{/if}
+							<Dialog.Footer>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									onclick={() => {
+										wipeShare();
+										announce('Shared item closed.');
+									}}
+								>
+									Close and wipe
+								</Button>
+							</Dialog.Footer>
 						</div>
-					</div>
-				{/if}
-			</section>
+					{:else}
+						<div class="flex flex-col gap-3">
+							{#if shareError}
+								<p class="text-sm text-destructive" role="alert">{shareError}</p>
+							{/if}
+							<Dialog.Footer>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									onclick={() => {
+										wipeShare();
+										announce('Shared link discarded.');
+									}}
+								>
+									Discard link
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									disabled={shareBusy || phase !== 'in'}
+									onclick={() => void redeemShare()}
+								>
+									{shareBusy ? 'Opening…' : 'Open link'}
+								</Button>
+							</Dialog.Footer>
+						</div>
+					{/if}
+				</Dialog.Content>
+			</Dialog.Root>
 		{/if}
 
 		{#if phase === 'checking'}
@@ -635,18 +669,30 @@
 			{/if}
 
 			<div class="flex min-w-0 flex-col lg:min-h-[calc(100vh-4rem)] lg:flex-row">
-				<label class="flex items-center gap-2 border-b border-border bg-card p-2 text-sm lg:hidden">
+				<div class="flex items-center gap-2 border-b border-border bg-card p-2 text-sm lg:hidden">
 					<span>Section</span>
-					<select
-						aria-label="Workspace section"
-						bind:value={activeTab}
-						class="min-w-0 flex-1 rounded border [border-width:var(--vael-border-width,1px)] border-border bg-[var(--vael-bg-input)] px-2 py-1"
+					<Select.Root
+						type="single"
+						value={activeTab}
+						onValueChange={(value: string) => {
+							if (value) activeTab = value as WorkspaceTab;
+						}}
 					>
-						{#each groups as group (group.label)}
-							{#each group.tabs as tab (tab.id)}<option value={tab.id}>{tab.label}</option>{/each}
-						{/each}
-					</select>
-				</label>
+						<Select.Trigger aria-label="Workspace section" class="min-w-0 flex-1">
+							<span class="truncate">{activeTabLabel}</span>
+						</Select.Trigger>
+						<Select.Content>
+							{#each groups as group (group.label)}
+								<Select.Group>
+									<Select.GroupHeading>{group.label}</Select.GroupHeading>
+									{#each group.tabs as tab (tab.id)}
+										<Select.Item value={tab.id} label={tab.label}>{tab.label}</Select.Item>
+									{/each}
+								</Select.Group>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+				</div>
 				<nav
 					class="workspace-nav flex min-w-0 flex-nowrap overflow-x-auto border-b border-border bg-card lg:w-56 lg:shrink-0 lg:flex-col lg:overflow-x-visible lg:border-r lg:border-b-0 lg:py-4"
 					aria-label="Workspace sections"

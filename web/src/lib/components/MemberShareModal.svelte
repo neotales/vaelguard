@@ -9,7 +9,11 @@
 	 */
 	import { onDestroy, onMount } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import { buildShareFragmentUrl } from '#lib/hierarchy';
 	import { copySecretToClipboard, wipeBuffers } from '#lib/secret-buffer';
 	import {
@@ -54,8 +58,7 @@
 		onunauthorized = () => {}
 	}: Props = $props();
 
-	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+	const compId = $props.id();
 
 	let members = $state<MemberDto[]>([]);
 	let emailByUserId = $state<Record<string, string>>({});
@@ -69,7 +72,7 @@
 	let errorMsg = $state<string | null>(null);
 	let created = $state<CreatedMemberShare | null>(null);
 	let copied = $state(false);
-	let dialogEl = $state<HTMLElement | null>(null);
+	let active = true;
 
 	const shareUrl = $derived(
 		created
@@ -80,6 +83,18 @@
 				)
 			: null
 	);
+	const recipientLabel = $derived.by(() => {
+		const member = members.find((row) => row.principal_id === recipientId);
+		if (member) return memberLabel(member);
+		return members.length === 0 ? 'No other active members' : 'Choose a member';
+	});
+
+	function memberLabel(member: MemberDto): string {
+		const email = emailByUserId[member.principal_id];
+		return email
+			? `${email} (${member.principal_id.slice(0, 8)}) · ${member.role}`
+			: `${member.principal_id.slice(0, 8)} · ${member.role}`;
+	}
 
 	function wipeCreated() {
 		if (created) wipeBuffers([created.token]);
@@ -156,7 +171,7 @@
 		}
 		busy = true;
 		try {
-			created = await createMemberShare({
+			const result = await createMemberShare({
 				recipient_principal_id: recipientId,
 				vault_id: vaultId,
 				domain,
@@ -166,11 +181,16 @@
 				ttl_secs: ttlHours * 3600,
 				max_views: limitViews ? maxViews : undefined
 			});
+			if (!active) {
+				wipeBuffers([result.token]);
+				return;
+			}
+			created = result;
 			onannounce('Member link created.');
 		} catch (error) {
-			fail(error);
+			if (active) fail(error);
 		} finally {
-			busy = false;
+			if (active) busy = false;
 		}
 	}
 
@@ -180,67 +200,30 @@
 		if (!copied) errorMsg = 'Clipboard write was blocked or unavailable.';
 	}
 
-	function onKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			close();
-			return;
-		}
-		if (event.key === 'Tab' && dialogEl) {
-			const focusables = Array.from(
-				dialogEl.querySelectorAll<HTMLElement>(
-					'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
-				)
-			).filter((element) => element.offsetParent !== null || element === document.activeElement);
-			if (focusables.length === 0) return;
-			const first = focusables[0];
-			const last = focusables[focusables.length - 1];
-			if (event.shiftKey && document.activeElement === first) {
-				event.preventDefault();
-				last.focus();
-			} else if (!event.shiftKey && document.activeElement === last) {
-				event.preventDefault();
-				first.focus();
-			}
-		}
-	}
-
 	onMount(() => {
 		triggerElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		void loadMembers();
-		window.addEventListener('keydown', onKeydown);
-		dialogEl?.querySelector<HTMLElement>('select, input, button')?.focus();
-		return () => window.removeEventListener('keydown', onKeydown);
 	});
 
 	onDestroy(() => {
+		active = false;
 		wipeCreated();
 	});
 </script>
 
-<div
-	class="fixed inset-0 z-50 flex items-end justify-center bg-[var(--vael-bg-scrim)] p-0 sm:items-center sm:p-4"
-	role="presentation"
-	onclick={(event) => {
-		if (event.target === event.currentTarget) close();
+<Dialog.Root
+	open={true}
+	onOpenChange={(open: boolean) => {
+		if (!open) close();
 	}}
 >
-	<div
-		bind:this={dialogEl}
-		role="dialog"
-		aria-modal="true"
-		aria-labelledby="member-share-title"
-		class="flex max-h-[92vh] w-full max-w-lg flex-col gap-4 overflow-y-auto rounded-t-lg border border-border bg-card p-5 text-foreground shadow-none sm:rounded-lg"
-	>
-		<div class="flex items-start justify-between gap-3">
-			<div>
-				<h2 id="member-share-title" class="text-base font-semibold">Create member link</h2>
-				<p class="mt-1 text-sm text-muted-foreground">
-					Share “{itemLabel}” with one member. The link stops working if the item changes.
-				</p>
-			</div>
-			<Button type="button" size="sm" variant="ghost" disabled={busy} onclick={close}>Close</Button>
-		</div>
+	<Dialog.Content class="sm:max-w-lg">
+		<Dialog.Header>
+			<Dialog.Title>Create member link</Dialog.Title>
+			<Dialog.Description>
+				Share “{itemLabel}” with one member. The link stops working if the item changes.
+			</Dialog.Description>
+		</Dialog.Header>
 
 		{#if created && shareUrl}
 			<div class="flex flex-col gap-3">
@@ -260,39 +243,32 @@
 				{#if copied}
 					<p class="text-sm text-muted-foreground" role="status">Link copied.</p>
 				{/if}
-				<div class="flex flex-wrap gap-2">
-					<Button type="button" onclick={() => void handleCopy()}>Copy link</Button>
+				<Dialog.Footer>
 					<Button type="button" variant="outline" onclick={close}>Done</Button>
-				</div>
+					<Button type="button" onclick={() => void handleCopy()}>Copy link</Button>
+				</Dialog.Footer>
 			</div>
 		{:else}
 			<form class="flex flex-col gap-4" onsubmit={handleCreate}>
 				<div class="flex flex-col gap-1.5">
-					<label for="share-recipient" class="text-xs font-medium">Recipient</label>
-					<select
-						id="share-recipient"
-						class={selectClass}
-						bind:value={recipientId}
+					<Label for="share-recipient" class="text-xs">Recipient</Label>
+					<Select.Root
+						type="single"
+						value={recipientId}
+						onValueChange={(value: string) => (recipientId = value)}
 						disabled={busy || members.length === 0}
-						required
 					>
-						<option value="">
-							{members.length === 0 ? 'No other active members' : 'Choose a member'}
-						</option>
-						{#each members as member (member.principal_id)}
-							{@const email = emailByUserId[member.principal_id]}
-							<option value={member.principal_id}>
-								{email
-									? `${email} (${member.principal_id.slice(0, 8)}) · ${member.role}`
-									: `${member.principal_id.slice(0, 8)} · ${member.role}`}
-							</option>
-						{/each}
-					</select>
-					{#if members.length === 0}
-						<p class="text-xs text-muted-foreground">
-							Only active members of this instance can receive a link.
-						</p>
-					{/if}
+						<Select.Trigger id="share-recipient" class="w-full">
+							<span class="truncate">{recipientLabel}</span>
+						</Select.Trigger>
+						<Select.Content>
+							{#each members as member (member.principal_id)}
+								<Select.Item value={member.principal_id} label={memberLabel(member)}>
+									{memberLabel(member)}
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
 				</div>
 
 				<fieldset class="flex flex-col gap-1.5">
@@ -302,17 +278,19 @@
 					{:else if domain === 'key'}
 						<p class="text-sm text-muted-foreground">Public key</p>
 					{:else}
-						<div class="flex flex-col gap-1">
-							{#each projectionOptions as option (option)}
-								<label class="flex items-center gap-2 text-sm">
-									<input
-										type="checkbox"
+						<div class="flex flex-col gap-1.5">
+							{#each projectionOptions as option, index (option)}
+								<div class="flex items-center gap-2">
+									<Checkbox
+										id="{compId}-projection-{index}"
 										checked={selectedProjection.includes(option)}
+										onCheckedChange={() => toggleProjection(option)}
 										disabled={busy}
-										onchange={() => toggleProjection(option)}
 									/>
-									<code>{option}</code>
-								</label>
+									<Label for="{compId}-projection-{index}" class="text-sm font-normal">
+										<code>{option}</code>
+									</Label>
+								</div>
 							{/each}
 						</div>
 						<p class="text-xs text-muted-foreground">
@@ -323,7 +301,7 @@
 
 				<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 					<div class="flex flex-col gap-1.5">
-						<label for="share-ttl" class="text-xs font-medium">Lifetime (hours)</label>
+						<Label for="share-ttl" class="text-xs">Lifetime (hours)</Label>
 						<Input
 							id="share-ttl"
 							type="number"
@@ -335,15 +313,20 @@
 					</div>
 					<div class="flex flex-col gap-1.5">
 						<span class="text-xs font-medium" id="share-views-label">Maximum views</span>
-						<label class="flex h-8 items-center gap-2 text-sm">
-							<input type="checkbox" bind:checked={limitViews} disabled={busy} />
-							Limit views
-						</label>
+						<div class="flex h-8 items-center gap-2">
+							<Checkbox
+								id="share-limit-views"
+								checked={limitViews}
+								onCheckedChange={(checked: boolean) => (limitViews = checked)}
+								disabled={busy}
+							/>
+							<Label for="share-limit-views" class="text-sm font-normal">Limit views</Label>
+						</div>
 					</div>
 				</div>
 				{#if limitViews}
 					<div class="flex flex-col gap-1.5">
-						<label for="share-max-views" class="text-xs font-medium">Views (1 to 1000)</label>
+						<Label for="share-max-views" class="text-xs">Views (1 to 1000)</Label>
 						<Input
 							id="share-max-views"
 							type="number"
@@ -359,13 +342,13 @@
 					<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
 				{/if}
 
-				<div class="flex flex-wrap gap-2">
+				<Dialog.Footer>
+					<Button type="button" variant="outline" disabled={busy} onclick={close}>Cancel</Button>
 					<Button type="submit" disabled={busy || members.length === 0 || recipientId === ''}>
 						{busy ? 'Creating…' : 'Create link'}
 					</Button>
-					<Button type="button" variant="outline" disabled={busy} onclick={close}>Cancel</Button>
-				</div>
+				</Dialog.Footer>
 			</form>
 		{/if}
-	</div>
-</div>
+	</Dialog.Content>
+</Dialog.Root>

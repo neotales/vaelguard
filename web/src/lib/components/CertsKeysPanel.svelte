@@ -9,7 +9,14 @@
 	import { onDestroy } from 'svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import * as Sheet from '#lib/components/ui/sheet/index.js';
+	import * as Table from '#lib/components/ui/table/index.js';
+	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import { humanize } from '#lib/hierarchy';
 	import {
 		copySecretToClipboard,
@@ -68,11 +75,7 @@
 		onunauthorized = () => {}
 	}: Props = $props();
 
-	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
-	const textareaClass =
-		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
-
+	const NONE_KEY = '__none__';
 	const KEY_USAGES: KeyUsage[] = ['ssh', 'tls', 'signing', 'symmetric', 'age', 'pgp'];
 	const KEY_KINDS: KeyKind[] = [
 		'rsa-2048',
@@ -109,6 +112,7 @@
 	let certs = $state<CertSummaryDto[]>([]);
 	let keysForPairing = $state<KeySummaryDto[]>([]);
 	let selectedCert = $state<CertSummaryDto | null>(null);
+	let detailOpen = $state(false);
 	let certLeafBuffer = $state<SecretBuffer | null>(null);
 	let certChain = $state<string[]>([]);
 	let confirmDeleteCert = $state(false);
@@ -230,6 +234,7 @@
 	function resetSelection() {
 		wipeBuffersLocal();
 		selectedCert = null;
+		detailOpen = false;
 		certChain = [];
 		confirmDeleteCert = false;
 		selectedKey = null;
@@ -251,20 +256,26 @@
 				if (seq !== loadSeq) return;
 				certs = certRows;
 				keysForPairing = keyRows;
-				if (selectedCert && !certRows.some((row) => row.id === selectedCert?.id)) {
-					selectedCert = certRows[0] ?? null;
-				} else if (!selectedCert) {
-					selectedCert = certRows[0] ?? null;
+				if (selectedCert) {
+					const current = certRows.find((row) => row.id === selectedCert?.id) ?? null;
+					if (current) selectedCert = current;
+					else {
+						selectedCert = null;
+						if (detailOpen) closeDetail();
+					}
 				}
 			} else {
 				const rows = await listKeys(vaultId);
 				if (seq !== loadSeq) return;
 				keys = rows;
 				keysForPairing = rows;
-				if (selectedKey && !rows.some((row) => row.id === selectedKey?.id)) {
-					selectedKey = rows[0] ?? null;
-				} else if (!selectedKey) {
-					selectedKey = rows[0] ?? null;
+				if (selectedKey) {
+					const current = rows.find((row) => row.id === selectedKey?.id) ?? null;
+					if (current) selectedKey = current;
+					else {
+						selectedKey = null;
+						if (detailOpen) closeDetail();
+					}
 				}
 			}
 		} catch (error) {
@@ -288,6 +299,23 @@
 		wipeAllBuffers();
 	});
 
+	function closeDetail() {
+		wipeBuffersLocal();
+		certChain = [];
+		confirmDeleteCert = false;
+		confirmRevokeKey = false;
+		confirmDeleteKey = false;
+		shareOpen = false;
+		detailOpen = false;
+	}
+
+	function closeForm() {
+		if (busy) return;
+		wipeBuffersLocal();
+		formOpen = false;
+		editingId = null;
+	}
+
 	function selectCert(cert: CertSummaryDto) {
 		wipeBuffersLocal();
 		certChain = [];
@@ -295,6 +323,11 @@
 		formOpen = false;
 		editingId = null;
 		selectedCert = cert;
+	}
+
+	function openCert(cert: CertSummaryDto) {
+		selectCert(cert);
+		detailOpen = true;
 	}
 
 	function selectKey(key: KeySummaryDto) {
@@ -306,8 +339,14 @@
 		selectedKey = key;
 	}
 
+	function openKey(key: KeySummaryDto) {
+		selectKey(key);
+		detailOpen = true;
+	}
+
 	function openCreate() {
 		wipeBuffersLocal();
+		detailOpen = false;
 		editingId = null;
 		clearChain = false;
 		formOpen = true;
@@ -350,6 +389,7 @@
 		wipeBuffersLocal();
 		clearChain = false;
 		certChain = [];
+		detailOpen = false;
 		editingId = selectedCert.id;
 		formOpen = true;
 		certForm = {
@@ -373,6 +413,7 @@
 	function openEditKey() {
 		if (!selectedKey) return;
 		wipeBuffersLocal();
+		detailOpen = false;
 		editingId = selectedKey.id;
 		formOpen = true;
 		const editablePublicBlob = decodeBase64Text(selectedKey.public_blob ?? '');
@@ -456,6 +497,7 @@
 			certLeafBuffer = null;
 			formOpen = false;
 			editingId = null;
+			detailOpen = true;
 			await loadList();
 		} catch (error) {
 			fail(error);
@@ -516,6 +558,7 @@
 			privateInputBuffer = null;
 			formOpen = false;
 			editingId = null;
+			detailOpen = true;
 			await loadList();
 			selectedKey = keys.find((row) => row.id === saved.id) ?? saved;
 		} catch (error) {
@@ -629,6 +672,7 @@
 			onannounce(`Deleted certificate ${selectedCert.name}.`);
 			confirmDeleteCert = false;
 			selectedCert = null;
+			detailOpen = false;
 			hideCertMaterial();
 			await loadList();
 		} catch (error) {
@@ -636,6 +680,11 @@
 		} finally {
 			busy = false;
 		}
+	}
+
+	function certificateExpired(cert: CertSummaryDto): boolean {
+		const timestamp = Date.parse(cert.not_after);
+		return !Number.isNaN(timestamp) && timestamp < Date.now();
 	}
 
 	async function handleDeleteKey() {
@@ -647,6 +696,7 @@
 			onannounce(`Deleted key ${selectedKey.name}.`);
 			confirmDeleteKey = false;
 			selectedKey = null;
+			detailOpen = false;
 			hidePrivateKey();
 			await loadList();
 		} catch (error) {
@@ -686,327 +736,140 @@
 		<p class="text-sm text-muted-foreground" role="status">{noticeMsg}</p>
 	{/if}
 
-	<div class="grid min-w-0 gap-4 lg:grid-cols-[280px_1fr]">
-		<div class="min-w-0">
-			{#if loading}
-				<p class="text-sm text-muted-foreground">Loading…</p>
-			{:else if domain === 'cert' && certs.length === 0}
-				<p class="text-sm text-muted-foreground">No certificates in this vault.</p>
-			{:else if domain === 'key' && keys.length === 0}
-				<p class="text-sm text-muted-foreground">No keys in this vault.</p>
-			{:else}
-				<ul class="flex min-w-0 flex-col divide-y divide-border">
-					{#if domain === 'cert'}
-						{#each certs as cert (cert.id)}
-							<li>
+	{#if loading}
+		<p class="text-sm text-muted-foreground">Loading…</p>
+	{:else if domain === 'cert' && certs.length === 0}
+		<p class="text-sm text-muted-foreground">No certificates in this vault.</p>
+	{:else if domain === 'key' && keys.length === 0}
+		<p class="text-sm text-muted-foreground">No keys in this vault.</p>
+	{:else if domain === 'cert'}
+		<div
+			class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+		>
+			<Table.Root>
+				<Table.Header>
+					<Table.Row>
+						<Table.Head>Name</Table.Head>
+						<Table.Head>Encoding</Table.Head>
+						<Table.Head>Subject</Table.Head>
+						<Table.Head>Expires</Table.Head>
+						<Table.Head>Status</Table.Head>
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each certs as cert (cert.id)}
+						<Table.Row>
+							<Table.Cell>
 								<button
 									type="button"
-									aria-pressed={selectedCert?.id === cert.id}
-									aria-current={selectedCert?.id === cert.id ? 'true' : undefined}
-									class="flex w-full min-w-0 flex-col gap-0.5 px-2 py-2 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									class:bg-muted={selectedCert?.id === cert.id}
-									onclick={() => selectCert(cert)}
+									class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									onclick={() => openCert(cert)}
 								>
-									<span class="truncate text-sm font-medium">{cert.name}</span>
-									<span class="truncate text-xs text-muted-foreground">
-										{humanize(cert.encoding)} · expires {cert.not_after}
-									</span>
+									{cert.name}
 								</button>
-							</li>
-						{/each}
-					{:else}
-						{#each keys as key (key.id)}
-							<li>
-								<button
-									type="button"
-									aria-pressed={selectedKey?.id === key.id}
-									aria-current={selectedKey?.id === key.id ? 'true' : undefined}
-									class="flex w-full min-w-0 flex-col gap-0.5 px-2 py-2 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									class:bg-muted={selectedKey?.id === key.id}
-									onclick={() => selectKey(key)}
-								>
-									<span class="truncate text-sm font-medium">{key.name}</span>
-									<span class="truncate text-xs text-muted-foreground">
-										{humanize(key.key_usage)} · {humanize(key.visibility)}
-										{#if key.revoked_at}
-											· revoked
+							</Table.Cell>
+							<Table.Cell class="text-xs text-muted-foreground">
+								{humanize(cert.encoding)}
+							</Table.Cell>
+							<Table.Cell class="max-w-64 text-xs break-all text-muted-foreground">
+								{cert.subject || '—'}
+							</Table.Cell>
+							<Table.Cell class="font-mono text-xs text-muted-foreground">
+								{cert.not_after}
+							</Table.Cell>
+							<Table.Cell>
+								{#if cert.disabled || certificateExpired(cert)}
+									<div class="flex flex-wrap gap-1">
+										{#if cert.disabled}
+											<Badge variant="outline">Disabled</Badge>
 										{/if}
-									</span>
-								</button>
-							</li>
-						{/each}
-					{/if}
-				</ul>
-			{/if}
+										{#if certificateExpired(cert)}
+											<Badge variant="destructive">Expired</Badge>
+										{/if}
+									</div>
+								{/if}
+							</Table.Cell>
+						</Table.Row>
+					{/each}
+				</Table.Body>
+			</Table.Root>
 		</div>
+	{:else}
+		<div
+			class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+		>
+			<Table.Root>
+				<Table.Header>
+					<Table.Row>
+						<Table.Head>Name</Table.Head>
+						<Table.Head>Usage</Table.Head>
+						<Table.Head>Visibility</Table.Head>
+						<Table.Head>Algorithm</Table.Head>
+						<Table.Head>Status</Table.Head>
+					</Table.Row>
+				</Table.Header>
+				<Table.Body>
+					{#each keys as key (key.id)}
+						<Table.Row>
+							<Table.Cell>
+								<button
+									type="button"
+									class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									onclick={() => openKey(key)}
+								>
+									{key.name}
+								</button>
+							</Table.Cell>
+							<Table.Cell class="text-xs text-muted-foreground">
+								{humanize(key.key_usage)}
+							</Table.Cell>
+							<Table.Cell class="text-xs text-muted-foreground">
+								{humanize(key.visibility)}
+							</Table.Cell>
+							<Table.Cell>
+								<code class="font-mono text-xs">{key.algorithm}</code>
+							</Table.Cell>
+							<Table.Cell>
+								{#if key.revoked_at || key.disabled}
+									<div class="flex flex-wrap gap-1">
+										{#if key.revoked_at}
+											<Badge variant="destructive">Revoked</Badge>
+										{/if}
+										{#if key.disabled}
+											<Badge variant="outline">Disabled</Badge>
+										{/if}
+									</div>
+								{/if}
+							</Table.Cell>
+						</Table.Row>
+					{/each}
+				</Table.Body>
+			</Table.Root>
+		</div>
+	{/if}
 
-		<div class="min-w-0">
-			{#if formOpen}
-				{#if domain === 'cert'}
-					<form class="flex flex-col gap-3" onsubmit={submitCert}>
-						<h4 class="text-sm font-semibold">
-							{editingId ? 'Edit certificate' : 'New certificate'}
-						</h4>
-						<div class="grid gap-3 sm:grid-cols-2">
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-name" class="text-xs font-medium">Name</label>
-								<Input id="cert-name" bind:value={certForm.name} disabled={busy} required />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-encoding" class="text-xs font-medium">Encoding</label>
-								<select
-									id="cert-encoding"
-									class={selectClass}
-									bind:value={certForm.encoding}
-									disabled={busy}
-								>
-									<option value="pem">PEM</option>
-									<option value="der">DER</option>
-									<option value="openssh_cert">OpenSSH certificate</option>
-								</select>
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-subject" class="text-xs font-medium">Subject</label>
-								<Input id="cert-subject" bind:value={certForm.subject} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-issuer" class="text-xs font-medium">Issuer</label>
-								<Input id="cert-issuer" bind:value={certForm.issuer} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-serial" class="text-xs font-medium">Serial</label>
-								<Input id="cert-serial" bind:value={certForm.serial} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-fingerprint" class="text-xs font-medium">
-									Fingerprint (SHA-256 hex, optional)
-								</label>
-								<Input id="cert-fingerprint" bind:value={certForm.fingerprint} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-not-before" class="text-xs font-medium">Not before</label>
-								<Input id="cert-not-before" bind:value={certForm.notBefore} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-not-after" class="text-xs font-medium">Not after</label>
-								<Input id="cert-not-after" bind:value={certForm.notAfter} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-key-pair" class="text-xs font-medium">Paired key (optional)</label>
-								<select
-									id="cert-key-pair"
-									class={selectClass}
-									bind:value={certForm.keyId}
-									disabled={busy}
-								>
-									<option value="">None</option>
-									{#each keysForPairing as key (key.id)}
-										<option value={key.id}>{key.name}</option>
-									{/each}
-								</select>
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-expires" class="text-xs font-medium">Expires at (optional)</label>
-								<Input id="cert-expires" bind:value={certForm.expiresAt} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="cert-description" class="text-xs font-medium">
-									Description (optional)
-								</label>
-								<Input id="cert-description" bind:value={certForm.description} disabled={busy} />
-							</div>
-							<label class="flex items-center gap-2 text-sm">
-								<input type="checkbox" bind:checked={certForm.disabled} disabled={busy} />
-								Disabled
-							</label>
-						</div>
-						<div class="flex flex-col gap-1.5">
-							<label for="cert-leaf" class="text-xs font-medium">
-								{certForm.encoding === 'pem'
-									? 'Certificate (PEM)'
-									: certForm.encoding === 'der'
-										? 'Certificate (base64 DER)'
-										: 'OpenSSH certificate'}
-								{editingId ? ' (leave empty to keep the stored value)' : ''}
-							</label>
-							<textarea
-								id="cert-leaf"
-								class={textareaClass}
-								rows={5}
-								spellcheck={false}
-								autocomplete="off"
-								bind:value={certForm.leaf}
-								disabled={busy}></textarea>
-						</div>
-						<div class="flex flex-col gap-1.5">
-							<label for="cert-chain" class="text-xs font-medium">
-								Chain certificates (one per line, optional)
-							</label>
-							<textarea
-								id="cert-chain"
-								class={textareaClass}
-								rows={3}
-								spellcheck={false}
-								bind:value={certForm.chainText}
-								disabled={busy || clearChain}></textarea>
-							{#if editingId}
-								<label class="flex items-center gap-2 text-sm">
-									<input type="checkbox" bind:checked={clearChain} disabled={busy} />
-									Clear chain
-								</label>
-							{/if}
-						</div>
-						<div class="flex flex-wrap gap-2">
-							<Button type="submit" disabled={busy}>
-								{busy ? 'Saving…' : editingId ? 'Save certificate' : 'Create certificate'}
-							</Button>
-							<Button
-								type="button"
-								variant="outline"
-								disabled={busy}
-								onclick={() => {
-									formOpen = false;
-									editingId = null;
-								}}
-							>
-								Cancel
-							</Button>
-						</div>
-					</form>
-				{:else}
-					<form class="flex flex-col gap-3" onsubmit={submitKey}>
-						<h4 class="text-sm font-semibold">{editingId ? 'Edit key' : 'New key'}</h4>
-						<div class="grid gap-3 sm:grid-cols-2">
-							<div class="flex flex-col gap-1.5">
-								<label for="key-name" class="text-xs font-medium">Name</label>
-								<Input id="key-name" bind:value={keyForm.name} disabled={busy} required />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-algorithm" class="text-xs font-medium">Algorithm</label>
-								<Input id="key-algorithm" bind:value={keyForm.algorithm} disabled={busy} required />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-usage" class="text-xs font-medium">Usage</label>
-								<select
-									id="key-usage"
-									class={selectClass}
-									bind:value={keyForm.keyUsage}
-									disabled={busy}
-								>
-									{#each KEY_USAGES as usage (usage)}
-										<option value={usage}>{humanize(usage)}</option>
-									{/each}
-								</select>
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-kind" class="text-xs font-medium">Kind (optional)</label>
-								<select
-									id="key-kind"
-									class={selectClass}
-									bind:value={keyForm.keyKind}
-									disabled={busy}
-								>
-									<option value="">Not set</option>
-									{#each KEY_KINDS as kind (kind)}
-										<option value={kind}>{humanize(kind)}</option>
-									{/each}
-								</select>
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-visibility" class="text-xs font-medium">Visibility</label>
-								<select
-									id="key-visibility"
-									class={selectClass}
-									bind:value={keyForm.visibility}
-									disabled={busy}
-								>
-									<option value="public">Public</option>
-									<option value="private">Private</option>
-								</select>
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-fingerprint" class="text-xs font-medium">
-									Fingerprint (optional)
-								</label>
-								<Input id="key-fingerprint" bind:value={keyForm.fingerprint} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-comment" class="text-xs font-medium">Comment (optional)</label>
-								<Input id="key-comment" bind:value={keyForm.comment} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-expires" class="text-xs font-medium">Expires at (optional)</label>
-								<Input id="key-expires" bind:value={keyForm.expiresAt} disabled={busy} />
-							</div>
-							<div class="flex flex-col gap-1.5">
-								<label for="key-description" class="text-xs font-medium">
-									Description (optional)
-								</label>
-								<Input id="key-description" bind:value={keyForm.description} disabled={busy} />
-							</div>
-							<label class="flex items-center gap-2 text-sm">
-								<input type="checkbox" bind:checked={keyForm.disabled} disabled={busy} />
-								Disabled
-							</label>
-						</div>
-						<div class="flex flex-col gap-1.5">
-							<label for="key-public-blob" class="text-xs font-medium">Public key (optional)</label>
-							<textarea
-								id="key-public-blob"
-								class={textareaClass}
-								rows={3}
-								spellcheck={false}
-								bind:value={keyForm.publicBlob}
-								disabled={busy}></textarea>
-						</div>
-						{#if keyForm.visibility === 'private'}
-							<div class="flex flex-col gap-1.5">
-								<label for="key-private" class="text-xs font-medium">
-									Private key material
-									{editingId ? ' (leave empty to keep the stored value)' : ''}
-								</label>
-								<textarea
-									id="key-private"
-									class={textareaClass}
-									rows={4}
-									spellcheck={false}
-									autocomplete="off"
-									disabled={busy}
-									oninput={(event) => setPrivateInput(event.currentTarget.value)}></textarea>
-							</div>
-						{/if}
-						<div class="flex flex-wrap gap-2">
-							<Button type="submit" disabled={busy}>
-								{busy ? 'Saving…' : editingId ? 'Save key' : 'Create key'}
-							</Button>
-							<Button
-								type="button"
-								variant="outline"
-								disabled={busy}
-								onclick={() => {
-									wipeBuffers([privateInputBuffer]);
-									privateInputBuffer = null;
-									formOpen = false;
-									editingId = null;
-								}}
-							>
-								Cancel
-							</Button>
-						</div>
-					</form>
-				{/if}
-			{:else if domain === 'cert' && selectedCert}
-				<div class="flex flex-col gap-3">
-					<div class="flex flex-wrap items-center gap-2">
-						<h4 class="text-sm font-semibold">{selectedCert.name}</h4>
+	{#if detailOpen && domain === 'cert' && selectedCert}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeDetail();
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header class="sr-only">
+					<Sheet.Title>{selectedCert.name}</Sheet.Title>
+				</Sheet.Header>
+				<div class="flex flex-col gap-4">
+					<div class="flex flex-wrap items-center gap-2 pr-7">
+						<h4 class="text-base font-semibold">{selectedCert.name}</h4>
 						{#if selectedCert.disabled}
 							<Badge variant="outline">Disabled</Badge>
 						{/if}
-						{#if Date.parse(selectedCert.not_after) < Date.now() && !Number.isNaN(Date.parse(selectedCert.not_after))}
+						{#if certificateExpired(selectedCert)}
 							<Badge variant="destructive">Expired</Badge>
 						{/if}
 					</div>
-					<dl class="grid gap-2 text-xs sm:grid-cols-2">
+					<dl class="grid gap-2 border-y border-border py-3 text-xs sm:grid-cols-2">
 						<div>
 							<dt class="text-muted-foreground">Encoding</dt>
 							<dd>{humanize(selectedCert.encoding)}</dd>
@@ -1113,46 +976,39 @@
 								Create member link
 							</Button>
 						{/if}
-						{#if confirmDeleteCert}
-							<Button
-								type="button"
-								size="sm"
-								variant="destructive"
-								disabled={busy}
-								onclick={() => void handleDeleteCert()}
-							>
-								Confirm delete
-							</Button>
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								disabled={busy}
-								onclick={() => (confirmDeleteCert = false)}
-							>
-								Cancel
-							</Button>
-						{:else}
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								class="text-destructive"
-								disabled={busy}
-								onclick={() => (confirmDeleteCert = true)}
-							>
-								Delete
-							</Button>
-						{/if}
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							class="text-destructive"
+							disabled={busy}
+							onclick={() => (confirmDeleteCert = true)}
+						>
+							Delete
+						</Button>
 					</div>
 					{#if shareUnavailableNote}
 						<p class="text-xs text-muted-foreground">{shareUnavailableNote}</p>
 					{/if}
 				</div>
-			{:else if domain === 'key' && selectedKey}
-				<div class="flex flex-col gap-3">
-					<div class="flex flex-wrap items-center gap-2">
-						<h4 class="text-sm font-semibold">{selectedKey.name}</h4>
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+
+	{#if detailOpen && domain === 'key' && selectedKey}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeDetail();
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header class="sr-only">
+					<Sheet.Title>{selectedKey.name}</Sheet.Title>
+				</Sheet.Header>
+				<div class="flex flex-col gap-4">
+					<div class="flex flex-wrap items-center gap-2 pr-7">
+						<h4 class="text-base font-semibold">{selectedKey.name}</h4>
 						{#if selectedKey.revoked_at}
 							<Badge variant="destructive">Revoked</Badge>
 						{/if}
@@ -1160,7 +1016,7 @@
 							<Badge variant="outline">Disabled</Badge>
 						{/if}
 					</div>
-					<dl class="grid gap-2 text-xs sm:grid-cols-2">
+					<dl class="grid gap-2 border-y border-border py-3 text-xs sm:grid-cols-2">
 						<div>
 							<dt class="text-muted-foreground">Usage</dt>
 							<dd>{humanize(selectedKey.key_usage)}</dd>
@@ -1278,78 +1134,462 @@
 							</Button>
 						{/if}
 						{#if !selectedKey.revoked_at}
-							{#if confirmRevokeKey}
-								<Button
-									type="button"
-									size="sm"
-									variant="destructive"
-									disabled={busy}
-									onclick={() => void handleRevokeKey()}
-								>
-									Confirm revoke
-								</Button>
-								<Button
-									type="button"
-									size="sm"
-									variant="ghost"
-									disabled={busy}
-									onclick={() => (confirmRevokeKey = false)}
-								>
-									Cancel
-								</Button>
-							{:else}
-								<Button
-									type="button"
-									size="sm"
-									variant="outline"
-									disabled={busy}
-									onclick={() => (confirmRevokeKey = true)}
-								>
-									Revoke
-								</Button>
-							{/if}
-						{/if}
-						{#if confirmDeleteKey}
 							<Button
 								type="button"
 								size="sm"
-								variant="destructive"
+								variant="outline"
 								disabled={busy}
-								onclick={() => void handleDeleteKey()}
+								onclick={() => (confirmRevokeKey = true)}
 							>
-								Confirm delete
-							</Button>
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								disabled={busy}
-								onclick={() => (confirmDeleteKey = false)}
-							>
-								Cancel
-							</Button>
-						{:else}
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								class="text-destructive"
-								disabled={busy}
-								onclick={() => (confirmDeleteKey = true)}
-							>
-								Delete
+								Revoke
 							</Button>
 						{/if}
+						<Button
+							type="button"
+							size="sm"
+							variant="ghost"
+							class="text-destructive"
+							disabled={busy}
+							onclick={() => (confirmDeleteKey = true)}
+						>
+							Delete
+						</Button>
 					</div>
 					{#if shareUnavailableNote}
 						<p class="text-xs text-muted-foreground">{shareUnavailableNote}</p>
 					{/if}
 				</div>
-			{:else}
-				<p class="text-sm text-muted-foreground">Select an item, or create a new one.</p>
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+
+	{#if formOpen}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeForm();
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header>
+					<Sheet.Title>
+						{domain === 'cert'
+							? editingId
+								? 'Edit certificate'
+								: 'New certificate'
+							: editingId
+								? 'Edit key'
+								: 'New key'}
+					</Sheet.Title>
+				</Sheet.Header>
+				{#if domain === 'cert'}
+					<form class="flex flex-col gap-4" onsubmit={submitCert}>
+						<div class="grid gap-3 sm:grid-cols-2">
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-name" class="text-xs">Name</Label>
+								<Input id="cert-name" bind:value={certForm.name} disabled={busy} required />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-encoding" class="text-xs">Encoding</Label>
+								<Select.Root
+									type="single"
+									value={certForm.encoding}
+									onValueChange={(value: string) => {
+										if (value) certForm.encoding = value as CertEncoding;
+									}}
+									disabled={busy}
+								>
+									<Select.Trigger id="cert-encoding" class="w-full">
+										<span class="truncate">
+											{certForm.encoding === 'pem'
+												? 'PEM'
+												: certForm.encoding === 'der'
+													? 'DER'
+													: 'OpenSSH certificate'}
+										</span>
+									</Select.Trigger>
+									<Select.Content>
+										<Select.Item value="pem" label="PEM">PEM</Select.Item>
+										<Select.Item value="der" label="DER">DER</Select.Item>
+										<Select.Item value="openssh_cert" label="OpenSSH certificate">
+											OpenSSH certificate
+										</Select.Item>
+									</Select.Content>
+								</Select.Root>
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-subject" class="text-xs">Subject</Label>
+								<Input id="cert-subject" bind:value={certForm.subject} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-issuer" class="text-xs">Issuer</Label>
+								<Input id="cert-issuer" bind:value={certForm.issuer} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-serial" class="text-xs">Serial</Label>
+								<Input id="cert-serial" bind:value={certForm.serial} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-fingerprint" class="text-xs">
+									Fingerprint (SHA-256 hex, optional)
+								</Label>
+								<Input id="cert-fingerprint" bind:value={certForm.fingerprint} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-not-before" class="text-xs">Not before</Label>
+								<Input id="cert-not-before" bind:value={certForm.notBefore} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-not-after" class="text-xs">Not after</Label>
+								<Input id="cert-not-after" bind:value={certForm.notAfter} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-key-pair" class="text-xs">Paired key (optional)</Label>
+								<Select.Root
+									type="single"
+									value={certForm.keyId || NONE_KEY}
+									onValueChange={(value: string) => {
+										certForm.keyId = !value || value === NONE_KEY ? '' : value;
+									}}
+									disabled={busy}
+								>
+									<Select.Trigger id="cert-key-pair" class="w-full">
+										<span class="truncate">
+											{keysForPairing.find((key) => key.id === certForm.keyId)?.name ?? 'None'}
+										</span>
+									</Select.Trigger>
+									<Select.Content>
+										<Select.Item value={NONE_KEY} label="None">None</Select.Item>
+										{#each keysForPairing as key (key.id)}
+											<Select.Item value={key.id} label={key.name}>{key.name}</Select.Item>
+										{/each}
+									</Select.Content>
+								</Select.Root>
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-expires" class="text-xs">Expires at (optional)</Label>
+								<Input id="cert-expires" bind:value={certForm.expiresAt} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="cert-description" class="text-xs">Description (optional)</Label>
+								<Input id="cert-description" bind:value={certForm.description} disabled={busy} />
+							</div>
+							<div class="flex items-center gap-2">
+								<Checkbox
+									id="cert-disabled"
+									checked={certForm.disabled}
+									onCheckedChange={(checked: boolean) => (certForm.disabled = checked)}
+									disabled={busy}
+								/>
+								<Label for="cert-disabled" class="text-sm font-normal">Disabled</Label>
+							</div>
+						</div>
+						<div class="flex flex-col gap-1.5">
+							<Label for="cert-leaf" class="text-xs">
+								{certForm.encoding === 'pem'
+									? 'Certificate (PEM)'
+									: certForm.encoding === 'der'
+										? 'Certificate (base64 DER)'
+										: 'OpenSSH certificate'}
+								{editingId ? ' (leave empty to keep the stored value)' : ''}
+							</Label>
+							<Textarea
+								id="cert-leaf"
+								class="font-mono text-xs"
+								rows={5}
+								spellcheck={false}
+								autocomplete="off"
+								bind:value={certForm.leaf}
+								disabled={busy}
+							/>
+						</div>
+						<div class="flex flex-col gap-1.5">
+							<Label for="cert-chain" class="text-xs">
+								Chain certificates (one per line, optional)
+							</Label>
+							<Textarea
+								id="cert-chain"
+								class="font-mono text-xs"
+								rows={3}
+								spellcheck={false}
+								bind:value={certForm.chainText}
+								disabled={busy || clearChain}
+							/>
+							{#if editingId}
+								<div class="flex items-center gap-2">
+									<Checkbox
+										id="cert-clear-chain"
+										checked={clearChain}
+										onCheckedChange={(checked: boolean) => (clearChain = checked)}
+										disabled={busy}
+									/>
+									<Label for="cert-clear-chain" class="text-sm font-normal">Clear chain</Label>
+								</div>
+							{/if}
+						</div>
+						<Sheet.Footer>
+							<Button type="button" variant="outline" disabled={busy} onclick={closeForm}>
+								Cancel
+							</Button>
+							<Button type="submit" disabled={busy}>
+								{busy ? 'Saving…' : editingId ? 'Save certificate' : 'Create certificate'}
+							</Button>
+						</Sheet.Footer>
+					</form>
+				{:else}
+					<form class="flex flex-col gap-4" onsubmit={submitKey}>
+						<div class="grid gap-3 sm:grid-cols-2">
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-name" class="text-xs">Name</Label>
+								<Input id="key-name" bind:value={keyForm.name} disabled={busy} required />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-algorithm" class="text-xs">Algorithm</Label>
+								<Input id="key-algorithm" bind:value={keyForm.algorithm} disabled={busy} required />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-usage" class="text-xs">Usage</Label>
+								<Select.Root
+									type="single"
+									value={keyForm.keyUsage}
+									onValueChange={(value: string) => {
+										if (value) keyForm.keyUsage = value as KeyUsage;
+									}}
+									disabled={busy}
+								>
+									<Select.Trigger id="key-usage" class="w-full">
+										<span class="truncate">{humanize(keyForm.keyUsage)}</span>
+									</Select.Trigger>
+									<Select.Content>
+										{#each KEY_USAGES as usage (usage)}
+											<Select.Item value={usage} label={humanize(usage)}>
+												{humanize(usage)}
+											</Select.Item>
+										{/each}
+									</Select.Content>
+								</Select.Root>
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-kind" class="text-xs">Kind (optional)</Label>
+								<Select.Root
+									type="single"
+									value={keyForm.keyKind || NONE_KEY}
+									onValueChange={(value: string) => {
+										keyForm.keyKind = !value || value === NONE_KEY ? '' : (value as KeyKind);
+									}}
+									disabled={busy}
+								>
+									<Select.Trigger id="key-kind" class="w-full">
+										<span class="truncate">
+											{keyForm.keyKind ? humanize(keyForm.keyKind) : 'Not set'}
+										</span>
+									</Select.Trigger>
+									<Select.Content>
+										<Select.Item value={NONE_KEY} label="Not set">Not set</Select.Item>
+										{#each KEY_KINDS as kind (kind)}
+											<Select.Item value={kind} label={humanize(kind)}>
+												{humanize(kind)}
+											</Select.Item>
+										{/each}
+									</Select.Content>
+								</Select.Root>
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-visibility" class="text-xs">Visibility</Label>
+								<Select.Root
+									type="single"
+									value={keyForm.visibility}
+									onValueChange={(value: string) => {
+										if (value) keyForm.visibility = value as KeyVisibility;
+									}}
+									disabled={busy}
+								>
+									<Select.Trigger id="key-visibility" class="w-full">
+										<span class="truncate">
+											{keyForm.visibility === 'public' ? 'Public' : 'Private'}
+										</span>
+									</Select.Trigger>
+									<Select.Content>
+										<Select.Item value="public" label="Public">Public</Select.Item>
+										<Select.Item value="private" label="Private">Private</Select.Item>
+									</Select.Content>
+								</Select.Root>
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-fingerprint" class="text-xs">Fingerprint (optional)</Label>
+								<Input id="key-fingerprint" bind:value={keyForm.fingerprint} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-comment" class="text-xs">Comment (optional)</Label>
+								<Input id="key-comment" bind:value={keyForm.comment} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-expires" class="text-xs">Expires at (optional)</Label>
+								<Input id="key-expires" bind:value={keyForm.expiresAt} disabled={busy} />
+							</div>
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-description" class="text-xs">Description (optional)</Label>
+								<Input id="key-description" bind:value={keyForm.description} disabled={busy} />
+							</div>
+							<div class="flex items-center gap-2">
+								<Checkbox
+									id="key-disabled"
+									checked={keyForm.disabled}
+									onCheckedChange={(checked: boolean) => (keyForm.disabled = checked)}
+									disabled={busy}
+								/>
+								<Label for="key-disabled" class="text-sm font-normal">Disabled</Label>
+							</div>
+						</div>
+						<div class="flex flex-col gap-1.5">
+							<Label for="key-public-blob" class="text-xs">Public key (optional)</Label>
+							<Textarea
+								id="key-public-blob"
+								class="font-mono text-xs"
+								rows={3}
+								spellcheck={false}
+								bind:value={keyForm.publicBlob}
+								disabled={busy}
+							/>
+						</div>
+						{#if keyForm.visibility === 'private'}
+							<div class="flex flex-col gap-1.5">
+								<Label for="key-private" class="text-xs">
+									Private key material
+									{editingId ? ' (leave empty to keep the stored value)' : ''}
+								</Label>
+								<Textarea
+									id="key-private"
+									class="font-mono text-xs"
+									rows={4}
+									spellcheck={false}
+									autocomplete="off"
+									disabled={busy}
+									oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
+										setPrivateInput(event.currentTarget.value)}
+								/>
+							</div>
+						{/if}
+						<Sheet.Footer>
+							<Button type="button" variant="outline" disabled={busy} onclick={closeForm}>
+								Cancel
+							</Button>
+							<Button type="submit" disabled={busy}>
+								{busy ? 'Saving…' : editingId ? 'Save key' : 'Create key'}
+							</Button>
+						</Sheet.Footer>
+					</form>
+				{/if}
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+
+	<Dialog.Root
+		open={confirmDeleteCert}
+		onOpenChange={(open: boolean) => {
+			if (!open && !busy) confirmDeleteCert = false;
+		}}
+	>
+		<Dialog.Content class="sm:max-w-md">
+			<Dialog.Header>
+				<Dialog.Title>Delete certificate</Dialog.Title>
+				<Dialog.Description>Delete “{selectedCert?.name ?? ''}”?</Dialog.Description>
+			</Dialog.Header>
+			{#if errorMsg}
+				<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
 			{/if}
-		</div>
-	</div>
+			<Dialog.Footer>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={busy}
+					onclick={() => (confirmDeleteCert = false)}
+				>
+					Cancel
+				</Button>
+				<Button
+					type="button"
+					variant="destructive"
+					disabled={busy}
+					onclick={() => void handleDeleteCert()}
+				>
+					{busy ? 'Deleting…' : 'Delete certificate'}
+				</Button>
+			</Dialog.Footer>
+		</Dialog.Content>
+	</Dialog.Root>
+
+	<Dialog.Root
+		open={confirmRevokeKey}
+		onOpenChange={(open: boolean) => {
+			if (!open && !busy) confirmRevokeKey = false;
+		}}
+	>
+		<Dialog.Content class="sm:max-w-md">
+			<Dialog.Header>
+				<Dialog.Title>Revoke key</Dialog.Title>
+				<Dialog.Description>
+					Revoke “{selectedKey?.name ?? ''}”? Its private material can no longer be revealed.
+				</Dialog.Description>
+			</Dialog.Header>
+			{#if errorMsg}
+				<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+			{/if}
+			<Dialog.Footer>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={busy}
+					onclick={() => (confirmRevokeKey = false)}
+				>
+					Cancel
+				</Button>
+				<Button
+					type="button"
+					variant="destructive"
+					disabled={busy}
+					onclick={() => void handleRevokeKey()}
+				>
+					{busy ? 'Revoking…' : 'Revoke key'}
+				</Button>
+			</Dialog.Footer>
+		</Dialog.Content>
+	</Dialog.Root>
+
+	<Dialog.Root
+		open={confirmDeleteKey}
+		onOpenChange={(open: boolean) => {
+			if (!open && !busy) confirmDeleteKey = false;
+		}}
+	>
+		<Dialog.Content class="sm:max-w-md">
+			<Dialog.Header>
+				<Dialog.Title>Delete key</Dialog.Title>
+				<Dialog.Description>Delete “{selectedKey?.name ?? ''}”?</Dialog.Description>
+			</Dialog.Header>
+			{#if errorMsg}
+				<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+			{/if}
+			<Dialog.Footer>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={busy}
+					onclick={() => (confirmDeleteKey = false)}
+				>
+					Cancel
+				</Button>
+				<Button
+					type="button"
+					variant="destructive"
+					disabled={busy}
+					onclick={() => void handleDeleteKey()}
+				>
+					{busy ? 'Deleting…' : 'Delete key'}
+				</Button>
+			</Dialog.Footer>
+		</Dialog.Content>
+	</Dialog.Root>
 
 	{#if shareOpen && sharingAvailable}
 		{#if domain === 'cert' && selectedCert}

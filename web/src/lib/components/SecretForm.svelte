@@ -11,7 +11,11 @@
 	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import {
 		buildVgUri,
 		humanize,
@@ -44,6 +48,7 @@
 	type Props = {
 		vaultId: string;
 		vaultSlug: string;
+		vaultName?: string;
 		viewMode: 'tree' | 'flat';
 		groups: GroupDto[];
 		groupTree: GroupTreeNode[];
@@ -61,6 +66,7 @@
 	let {
 		vaultId,
 		vaultSlug,
+		vaultName = 'Vault',
 		viewMode,
 		groups,
 		groupTree,
@@ -75,10 +81,7 @@
 		onunauthorized
 	}: Props = $props();
 
-	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
-	const textareaClass =
-		'w-full rounded-md border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+	const VAULT_PARENT = '__vault__';
 	const TYPE_HINTS: FieldTypeHint[] = [
 		'text',
 		'secret',
@@ -579,11 +582,8 @@
 	}
 </script>
 
-<section
-	class="flex min-w-0 flex-col gap-4 border-t border-border pt-4"
-	aria-label={isEditing ? 'Edit item' : 'New item'}
->
-	<div class="flex flex-wrap items-center justify-between gap-2">
+<section class="flex min-w-0 flex-col gap-4" aria-label={isEditing ? 'Edit item' : 'New item'}>
+	<div class="flex flex-wrap items-center justify-between gap-2 pr-7">
 		<h3 class="text-base font-semibold">
 			{isEditing ? `Edit ${editDetail?.secret.leaf_key ?? 'item'}` : 'New item'}
 		</h3>
@@ -593,47 +593,59 @@
 	<form class="flex flex-col gap-4" onsubmit={handleSubmit}>
 		<div class="grid gap-3 sm:grid-cols-2">
 			<div class="flex flex-col gap-1.5">
-				<label for="{compId}-template" class="text-xs font-medium">Type</label>
-				<select
-					id="{compId}-template"
-					class={selectClass}
-					value={templateIndex}
+				<Label for="{compId}-template" class="text-xs">Type</Label>
+				<Select.Root
+					type="single"
+					value={templateIndex >= 0 ? String(templateIndex) : ''}
+					onValueChange={(value: string) => handleTemplateChange(value)}
 					disabled={busy || isEditing || publishedTemplates.length === 0}
-					onchange={(event) => handleTemplateChange(event.currentTarget.value)}
 				>
-					{#each publishedTemplates as option, index (index)}
-						<option value={index}>{option.display_name}</option>
-					{/each}
-				</select>
-				{#if isEditing}
-					<span class="text-xs text-muted-foreground">The type is fixed for an existing item.</span>
-				{/if}
+					<Select.Trigger id="{compId}-template" class="w-full">
+						<span class="truncate">{template?.display_name ?? 'Select type'}</span>
+					</Select.Trigger>
+					<Select.Content>
+						{#each publishedTemplates as option, index (index)}
+							<Select.Item value={String(index)} label={option.display_name}>
+								{option.display_name}
+							</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
 			</div>
 
 			{#if viewMode === 'tree'}
 				<div class="flex flex-col gap-1.5">
-					<label for="{compId}-group" class="text-xs font-medium">Group</label>
-					<select
-						id="{compId}-group"
-						class={selectClass}
-						bind:value={selectedGroupId}
+					<Label for="{compId}-group" class="text-xs">Group</Label>
+					<Select.Root
+						type="single"
+						value={selectedGroupId ?? VAULT_PARENT}
+						onValueChange={(value: string) => {
+							selectedGroupId = value === VAULT_PARENT || value === '' ? null : value;
+						}}
 						disabled={busy}
 					>
-						<option value={null}>Root</option>
-						{#each groups as group (group.id)}
-							<option value={group.id}>{group.full_prefix}</option>
-						{/each}
-					</select>
+						<Select.Trigger id="{compId}-group" class="w-full">
+							<span class="truncate">{selectedGroup?.full_prefix ?? vaultName}</span>
+						</Select.Trigger>
+						<Select.Content>
+							<Select.Item value={VAULT_PARENT} label={vaultName}>{vaultName}</Select.Item>
+							{#each groups as group (group.id)}
+								<Select.Item value={group.id} label={group.full_prefix}>
+									{group.full_prefix}
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
 				</div>
 				<div class="flex flex-col gap-1.5">
-					<label for="{compId}-leaf" class="text-xs font-medium">
+					<Label for="{compId}-leaf" class="text-xs">
 						{template?.leaf_label ?? 'Title'}
-					</label>
+					</Label>
 					<Input id="{compId}-leaf" bind:value={leafKey} disabled={busy} required />
 				</div>
 			{:else}
 				<div class="flex flex-col gap-1.5 sm:col-span-2">
-					<label for="{compId}-key" class="text-xs font-medium">Key</label>
+					<Label for="{compId}-key" class="text-xs">Key</Label>
 					<Input
 						id="{compId}-key"
 						bind:value={fullKey}
@@ -648,49 +660,48 @@
 							<option value={suggestion}></option>
 						{/each}
 					</datalist>
-					<span class="text-xs text-muted-foreground">
-						Full key. Missing groups are created with this item.
-					</span>
 				</div>
 			{/if}
 
-			<div class="flex flex-col gap-1.5 sm:col-span-2" aria-label="Item address">
-				<span class="text-xs font-medium">Address</span>
-				{#if vgPreview}
-					<code class="font-mono text-xs break-all">{vgPreview}</code>
-				{:else if effectiveKey !== ''}
-					<span class="text-xs text-muted-foreground">The address is not valid yet.</span>
-				{:else}
-					<span class="text-xs text-muted-foreground">The address preview appears here.</span>
-				{/if}
-			</div>
+			{#if vgPreview || effectiveKey !== ''}
+				<div class="flex flex-col gap-1.5 sm:col-span-2" aria-label="Item address">
+					<span class="text-xs font-medium">Address</span>
+					{#if vgPreview}
+						<code class="font-mono text-xs break-all">{vgPreview}</code>
+					{:else}
+						<span class="text-xs text-muted-foreground">The address is not valid yet.</span>
+					{/if}
+				</div>
+			{/if}
 		</div>
 
 		<div class="flex flex-col gap-1.5">
-			<label for="{compId}-value" class="text-xs font-medium">
+			<Label for="{compId}-value" class="text-xs">
 				{template?.value_label ?? 'Value'}
 				{#if isEditing}<span class="font-normal text-muted-foreground">
 						(leave empty to keep)
 					</span>{/if}
-			</label>
-			<textarea
+			</Label>
+			<Textarea
 				id="{compId}-value"
-				class={textareaClass}
+				class="font-mono text-xs"
 				rows={3}
 				spellcheck={false}
 				autocomplete="off"
 				placeholder={valueTargetField?.label ?? 'Value'}
 				disabled={busy}
-				oninput={(event) => setValueBuffer(event.currentTarget.value)}></textarea>
+				oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
+					setValueBuffer(event.currentTarget.value)}
+			/>
 		</div>
 
 		<div class="grid gap-3 sm:grid-cols-2">
 			<div class="flex flex-col gap-1.5">
-				<label for="{compId}-username" class="text-xs font-medium">{usernameLabel}</label>
+				<Label for="{compId}-username" class="text-xs">{usernameLabel}</Label>
 				<Input id="{compId}-username" bind:value={username} autocomplete="off" disabled={busy} />
 			</div>
 			<div class="flex flex-col gap-1.5">
-				<label for="{compId}-url" class="text-xs font-medium">{urlLabel}</label>
+				<Label for="{compId}-url" class="text-xs">{urlLabel}</Label>
 				<Input
 					id="{compId}-url"
 					bind:value={url}
@@ -700,30 +711,34 @@
 				/>
 			</div>
 		</div>
-		<p class="text-xs text-muted-foreground">
-			Username and URL are stored as plain metadata and are never fetched by this page.
-		</p>
 
 		<div class="flex flex-col gap-1.5">
-			<label for="{compId}-notes" class="text-xs font-medium">
+			<Label for="{compId}-notes" class="text-xs">
 				{notesLabel}
 				{#if isEditing}<span class="font-normal text-muted-foreground">
 						(leave empty to keep)
 					</span>{/if}
-			</label>
-			<textarea
+			</Label>
+			<Textarea
 				id="{compId}-notes"
-				class={textareaClass}
+				class="font-mono text-xs"
 				rows={3}
 				spellcheck={false}
 				autocomplete="off"
 				disabled={busy || clearNotes}
-				oninput={(event) => setNotesBuffer(event.currentTarget.value)}></textarea>
+				oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
+					setNotesBuffer(event.currentTarget.value)}
+			/>
 			{#if isEditing}
-				<label class="flex items-center gap-2 text-sm">
-					<input type="checkbox" bind:checked={clearNotes} disabled={busy} />
-					Clear notes
-				</label>
+				<div class="flex items-center gap-2">
+					<Checkbox
+						id="{compId}-clear-notes"
+						checked={clearNotes}
+						onCheckedChange={(checked: boolean) => (clearNotes = checked)}
+						disabled={busy}
+					/>
+					<Label for="{compId}-clear-notes" class="text-sm font-normal">Clear notes</Label>
+				</div>
 			{/if}
 		</div>
 
@@ -732,13 +747,13 @@
 			{#each fieldRows as row (row.id)}
 				<div class="flex flex-col gap-1.5">
 					<div class="flex items-center justify-between gap-2">
-						<label for="{compId}-field-{row.id}" class="text-xs font-medium">
+						<Label for="{compId}-field-{row.id}" class="text-xs">
 							{row.label}
 							{#if row.required}<span class="text-muted-foreground">(required)</span>{/if}
 							{#if row.encrypted}<span class="font-normal text-muted-foreground">
 									(sealed)
 								</span>{/if}
-						</label>
+						</Label>
 						{#if !row.fromTemplate || isEditing}
 							<Button
 								type="button"
@@ -754,9 +769,9 @@
 					</div>
 					{#if row.encrypted}
 						{#if row.typeHint === 'multiline' || row.typeHint === 'recovery_codes' || row.typeHint === 'passkey'}
-							<textarea
+							<Textarea
 								id="{compId}-field-{row.id}"
-								class={textareaClass}
+								class="font-mono text-xs"
 								rows={3}
 								spellcheck={false}
 								autocomplete="off"
@@ -764,7 +779,9 @@
 									? 'Leave empty to keep the stored value'
 									: ''}
 								disabled={busy}
-								oninput={(event) => setRowBuffer(row, event.currentTarget.value)}></textarea>
+								oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
+									setRowBuffer(row, event.currentTarget.value)}
+							/>
 						{:else}
 							<Input
 								id="{compId}-field-{row.id}"
@@ -779,14 +796,15 @@
 							/>
 						{/if}
 					{:else if row.typeHint === 'multiline' || row.typeHint === 'ssh_public_key'}
-						<textarea
+						<Textarea
 							id="{compId}-field-{row.id}"
-							class={textareaClass}
+							class="font-mono text-xs"
 							rows={3}
 							spellcheck={false}
 							autocomplete="off"
 							bind:value={row.plainValue}
-							disabled={busy}></textarea>
+							disabled={busy}
+						/>
 					{:else}
 						<Input
 							id="{compId}-field-{row.id}"
@@ -810,7 +828,7 @@
 				<span class="text-xs font-medium">Add a custom field</span>
 				<div class="grid gap-2 sm:grid-cols-2">
 					<div class="flex flex-col gap-1">
-						<label for="{compId}-new-key" class="text-xs text-muted-foreground">Field key</label>
+						<Label for="{compId}-new-key" class="text-xs text-muted-foreground">Field key</Label>
 						<Input
 							id="{compId}-new-key"
 							bind:value={newFieldKey}
@@ -820,38 +838,49 @@
 						/>
 					</div>
 					<div class="flex flex-col gap-1">
-						<label for="{compId}-new-label" class="text-xs text-muted-foreground">
+						<Label for="{compId}-new-label" class="text-xs text-muted-foreground">
 							Label (optional)
-						</label>
+						</Label>
 						<Input id="{compId}-new-label" bind:value={newFieldLabel} disabled={busy} />
 					</div>
 					<div class="flex flex-col gap-1">
-						<label for="{compId}-new-type" class="text-xs text-muted-foreground">Type</label>
-						<select
-							id="{compId}-new-type"
-							class={selectClass}
-							bind:value={newFieldType}
-							disabled={busy}
-							onchange={() => {
+						<Label for="{compId}-new-type" class="text-xs text-muted-foreground">Type</Label>
+						<Select.Root
+							type="single"
+							value={newFieldType}
+							onValueChange={(value: string) => {
+								if (!value) return;
+								newFieldType = value as FieldTypeHint;
 								if (isMandatorySealedTypeHint(newFieldType)) newFieldEncrypted = true;
 							}}
+							disabled={busy}
 						>
-							{#each TYPE_HINTS as hint (hint)}
-								<option value={hint}>{humanize(hint)}</option>
-							{/each}
-						</select>
+							<Select.Trigger id="{compId}-new-type" class="w-full">
+								<span class="truncate">{humanize(newFieldType)}</span>
+							</Select.Trigger>
+							<Select.Content>
+								{#each TYPE_HINTS as hint (hint)}
+									<Select.Item value={hint} label={humanize(hint)}>{humanize(hint)}</Select.Item>
+								{/each}
+							</Select.Content>
+						</Select.Root>
 					</div>
-					<label class="flex items-center gap-2 text-sm">
-						<input
-							type="checkbox"
-							bind:checked={newFieldEncrypted}
+					<div class="flex items-center gap-2">
+						<Checkbox
+							id="{compId}-new-sealed"
+							checked={newFieldEncrypted || isMandatorySealedTypeHint(newFieldType)}
+							onCheckedChange={(checked: boolean) => {
+								if (!isMandatorySealedTypeHint(newFieldType)) newFieldEncrypted = checked;
+							}}
 							disabled={busy || isMandatorySealedTypeHint(newFieldType)}
 						/>
-						Sealed
-						{#if isMandatorySealedTypeHint(newFieldType)}
-							<span class="text-xs text-muted-foreground">(always sealed)</span>
-						{/if}
-					</label>
+						<Label for="{compId}-new-sealed" class="text-sm font-normal">
+							Sealed
+							{#if isMandatorySealedTypeHint(newFieldType)}
+								<span class="text-xs text-muted-foreground">(always sealed)</span>
+							{/if}
+						</Label>
+					</div>
 				</div>
 				<div>
 					<Button
@@ -868,7 +897,7 @@
 		</fieldset>
 
 		<div class="flex flex-col gap-1.5">
-			<label for="{compId}-tags" class="text-xs font-medium">Tags</label>
+			<Label for="{compId}-tags" class="text-xs">Tags</Label>
 			<Input
 				id="{compId}-tags"
 				bind:value={tagsInput}
@@ -877,10 +906,6 @@
 			/>
 			{#if tagsError}
 				<p class="text-xs text-destructive" role="alert">{tagsError}</p>
-			{:else}
-				<span class="text-xs text-muted-foreground">
-					Strict key=value pairs, separated by commas.
-				</span>
 			{/if}
 		</div>
 

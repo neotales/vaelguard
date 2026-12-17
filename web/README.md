@@ -1,10 +1,24 @@
 # vaelguard web
 
 The Vaelguard browser vault client, built with SvelteKit 3, Tailwind CSS v4,
-and shadcn-svelte. It provides sign-in and vault, entry, access, and audit
-workflows over the `vaelguard-server` API. It is a client, not a separate
-vault store: secret material is held ephemerally in memory and is not written
-to persistent browser storage.
+and shadcn-svelte (`style: "nova"`). It provides sign-in and vault, entry,
+access, and audit workflows over the `vaelguard-server` API. It is a client,
+not a separate vault store: secret material is held ephemerally in memory and
+is not written to persistent browser storage.
+
+## Interface structure
+
+Copy-in shadcn-svelte primitives live under `src/lib/components/ui/` (`dialog`,
+`sheet`, `popover`, `select`, `dropdown-menu`, `tabs`, `checkbox`, `switch`,
+`label`, `textarea`, and `table`) backed by `bits-ui` and the Vael semantic
+theme tokens.
+
+The vault workspace is a file-explorer layout: a top vault selector with a
+dedicated **Manage vaults** view (create, edit, delete, and open vaults), domain
+and view-mode tabs, a compact filter and view-options popover, a folder tree
+rooted at the active vault, and a clean entry table. Item details and
+create/edit forms open in right-side sheets; group management and destructive
+confirmations use dialogs.
 
 In development, same-origin API requests are proxied to
 `vaelguard-server` on `127.0.0.1:8787`; the server also serves the embedded
@@ -49,8 +63,9 @@ Copy explicitly leaves a plaintext system-clipboard copy.
 ```sh
 pnpm check
 pnpm lint
-VAELGUARD_UI=static pnpm build
+pnpm lint:colors
 pnpm test:unit
+VAELGUARD_UI=static pnpm build
 vjs scripts/ui-smoke.vts
 pnpm test:smoke
 vjs scripts/live-e2e.vts

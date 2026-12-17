@@ -2,6 +2,7 @@
 	import { Lock, LogOut, Search } from '@lucide/svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
 	import DragonsGateMark from './DragonsGateMark.svelte';
 	import { humanize } from '#lib/hierarchy';
 	import { VAEL_THEMES, type ThemeId } from '#lib/theme';
@@ -55,6 +56,8 @@
 			Boolean(systemStatus && !systemStatus.locked) &&
 			(me?.is_admin === true || me?.role === 'owner' || me?.role === 'admin')
 	);
+	const themeLabel = $derived(VAEL_THEMES.find((option) => option.id === theme)?.name ?? theme);
+	const themeItems = VAEL_THEMES.map((option) => ({ value: option.id, label: option.name }));
 </script>
 
 <header class="border-b border-border bg-card">
@@ -87,18 +90,23 @@
 					<Lock class="size-4" aria-hidden="true" />{locking ? 'Locking…' : 'Lock'}
 				</Button>
 			{/if}
-			<label class="sr-only" for="theme-select">Color theme</label>
-			<select
-				id="theme-select"
-				aria-label="Color theme"
+			<Select.Root
+				type="single"
 				value={theme}
-				onchange={(event) => ontheme(event.currentTarget.value as ThemeId)}
-				class="max-w-40 rounded-md border [border-width:var(--vael-border-width,1px)] border-border bg-[var(--vael-bg-input)] px-2 py-1 text-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+				onValueChange={(value: string) => {
+					if (value) ontheme(value as ThemeId);
+				}}
+				items={themeItems}
 			>
-				{#each VAEL_THEMES as option (option.id)}<option value={option.id}>
-						{option.name}
-					</option>{/each}
-			</select>
+				<Select.Trigger id="theme-select" aria-label="Color theme" class="h-8 w-40 text-xs">
+					<span class="truncate">{themeLabel}</span>
+				</Select.Trigger>
+				<Select.Content>
+					{#each VAEL_THEMES as option (option.id)}
+						<Select.Item value={option.id} label={option.name}>{option.name}</Select.Item>
+					{/each}
+				</Select.Content>
+			</Select.Root>
 			{#if me}
 				<Button variant="ghost" size="sm" disabled={signingOut} onclick={onsignout}>
 					<LogOut class="size-4" aria-hidden="true" />{signingOut ? 'Signing out…' : 'Sign out'}

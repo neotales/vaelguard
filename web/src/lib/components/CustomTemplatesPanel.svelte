@@ -7,7 +7,13 @@
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import * as Sheet from '#lib/components/ui/sheet/index.js';
+	import * as Table from '#lib/components/ui/table/index.js';
 	import { humanize, isMandatorySealedTypeHint, type FieldTypeHint } from '#lib/hierarchy';
 	import {
 		describeVaultError,
@@ -28,9 +34,6 @@
 	};
 
 	let { onannounce = () => {}, onlocked = () => {}, onunauthorized = () => {} }: Props = $props();
-
-	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 
 	const TYPE_HINTS: FieldTypeHint[] = [
 		'text',
@@ -66,7 +69,7 @@
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
 	let noticeMsg = $state<string | null>(null);
-	let confirmRetireKey = $state<string | null>(null);
+	let retireTarget = $state<TemplateDto | null>(null);
 	let showCreate = $state(false);
 
 	let displayName = $state('');
@@ -87,8 +90,9 @@
 	let aliasRows = $state<AliasRow[]>([]);
 	let nextRowId = 2;
 
-	const builtins = $derived(templates.filter((t) => t.owner_scope_id === null));
-	const customs = $derived(templates.filter((t) => t.owner_scope_id !== null));
+	const builtins = $derived(templates.filter((template) => template.owner_scope_id === null));
+	const customs = $derived(templates.filter((template) => template.owner_scope_id !== null));
+	const aliasFieldCandidates = $derived(fieldRows.filter((field) => field.field_key.trim() !== ''));
 
 	function fail(error: unknown) {
 		if (isUnauthorizedError(error)) {
@@ -117,6 +121,12 @@
 	$effect(() => {
 		void load();
 	});
+
+	function openCreate() {
+		errorMsg = null;
+		noticeMsg = null;
+		showCreate = true;
+	}
 
 	function addFieldRow() {
 		if (fieldRows.length >= 64) return;
@@ -222,15 +232,21 @@
 		}
 	}
 
+	function openRetire(template: TemplateDto) {
+		errorMsg = null;
+		retireTarget = template;
+	}
+
 	async function handleRetire(template: TemplateDto) {
 		if (busy) return;
 		busy = true;
 		errorMsg = null;
 		try {
 			await retireTemplate(template.secret_type, template.revision);
-			confirmRetireKey = null;
-			noticeMsg = `Retired ${template.display_name} revision ${template.revision}. Existing items remain readable.`;
-			onannounce(noticeMsg);
+			retireTarget = null;
+			const message = `Retired ${template.display_name} revision ${template.revision}. Existing items remain readable.`;
+			noticeMsg = message;
+			onannounce(message);
 			await load();
 		} catch (error) {
 			fail(error);
@@ -259,192 +275,15 @@
 			>
 				Refresh
 			</Button>
-			<Button type="button" size="sm" disabled={busy} onclick={() => (showCreate = !showCreate)}>
-				{showCreate ? 'Close' : 'New template'}
-			</Button>
+			<Button type="button" size="sm" disabled={busy} onclick={openCreate}>New template</Button>
 		</div>
 	</div>
 
-	{#if errorMsg}
+	{#if errorMsg && !showCreate}
 		<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
 	{/if}
 	{#if noticeMsg}
 		<p class="text-sm text-muted-foreground" role="status">{noticeMsg}</p>
-	{/if}
-
-	{#if showCreate}
-		<form class="flex flex-col gap-4 border-t border-border pt-4" onsubmit={handlePublish}>
-			<h3 class="text-sm font-semibold">Publish a custom template</h3>
-			<div class="grid gap-3 sm:grid-cols-3">
-				<div class="flex flex-col gap-1.5">
-					<label for="tpl-display-name" class="text-xs font-medium">Display name</label>
-					<Input id="tpl-display-name" bind:value={displayName} disabled={busy} required />
-				</div>
-				<div class="flex flex-col gap-1.5">
-					<label for="tpl-leaf-label" class="text-xs font-medium">Name label</label>
-					<Input id="tpl-leaf-label" bind:value={leafLabel} disabled={busy} required />
-				</div>
-				<div class="flex flex-col gap-1.5">
-					<label for="tpl-value-label" class="text-xs font-medium">Value label</label>
-					<Input id="tpl-value-label" bind:value={valueLabel} disabled={busy} required />
-				</div>
-			</div>
-
-			<fieldset class="flex flex-col gap-2">
-				<legend class="text-xs font-medium">Fields</legend>
-				{#each fieldRows as row, index (row.id)}
-					<div
-						class="grid grid-cols-1 gap-2 rounded-md border border-border p-2.5 sm:grid-cols-2 lg:grid-cols-4"
-					>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-field-key-${row.id}`} class="text-xs text-muted-foreground">
-								Field key
-							</label>
-							<Input
-								id={`tpl-field-key-${row.id}`}
-								bind:value={row.field_key}
-								class="font-mono text-xs"
-								disabled={busy}
-								required
-							/>
-						</div>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-field-label-${row.id}`} class="text-xs text-muted-foreground">
-								Label
-							</label>
-							<Input id={`tpl-field-label-${row.id}`} bind:value={row.label} disabled={busy} />
-						</div>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-field-target-${row.id}`} class="text-xs text-muted-foreground">
-								Target
-							</label>
-							<select
-								id={`tpl-field-target-${row.id}`}
-								class={selectClass}
-								bind:value={row.target}
-								disabled={busy}
-							>
-								{#each TARGETS as target (target)}
-									<option value={target}>{humanize(target)}</option>
-								{/each}
-							</select>
-						</div>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-field-hint-${row.id}`} class="text-xs text-muted-foreground">
-								Type
-							</label>
-							<select
-								id={`tpl-field-hint-${row.id}`}
-								class={selectClass}
-								bind:value={row.type_hint}
-								disabled={busy}
-								onchange={() => {
-									if (isMandatorySealedTypeHint(row.type_hint)) row.storage = 'sealed';
-								}}
-							>
-								{#each TYPE_HINTS as hint (hint)}
-									<option value={hint}>{humanize(hint)}</option>
-								{/each}
-							</select>
-						</div>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-field-storage-${row.id}`} class="text-xs text-muted-foreground">
-								Storage
-							</label>
-							<select
-								id={`tpl-field-storage-${row.id}`}
-								class={selectClass}
-								value={storageFor(row)}
-								disabled={busy || isMandatorySealedTypeHint(row.type_hint)}
-								onchange={(event) => (row.storage = event.currentTarget.value as FieldStorage)}
-							>
-								<option value="plain">Plain</option>
-								<option value="sealed">Sealed</option>
-							</select>
-							{#if isMandatorySealedTypeHint(row.type_hint)}
-								<span class="text-xs text-muted-foreground">Always sealed for this type.</span>
-							{/if}
-						</div>
-						<label class="flex items-center gap-2 text-sm">
-							<input type="checkbox" bind:checked={row.required} disabled={busy} />
-							Required
-						</label>
-						<label class="flex items-center gap-2 text-sm">
-							<input type="checkbox" bind:checked={row.featured} disabled={busy} />
-							Show on the main form
-						</label>
-						<div>
-							<Button
-								type="button"
-								size="sm"
-								variant="ghost"
-								class="text-destructive"
-								disabled={busy || fieldRows.length <= 1}
-								onclick={() => removeFieldRow(row.id)}
-							>
-								Remove field {index + 1}
-							</Button>
-						</div>
-					</div>
-				{/each}
-				<div>
-					<Button type="button" size="sm" variant="outline" disabled={busy} onclick={addFieldRow}>
-						Add field
-					</Button>
-				</div>
-			</fieldset>
-
-			<fieldset class="flex flex-col gap-2">
-				<legend class="text-xs font-medium">Aliases (optional)</legend>
-				{#each aliasRows as row (row.id)}
-					<div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto]">
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-alias-${row.id}`} class="text-xs text-muted-foreground">Alias</label>
-							<Input
-								id={`tpl-alias-${row.id}`}
-								bind:value={row.alias}
-								class="font-mono text-xs"
-								disabled={busy}
-								placeholder="password"
-							/>
-						</div>
-						<div class="flex flex-col gap-1">
-							<label for={`tpl-alias-field-${row.id}`} class="text-xs text-muted-foreground">
-								For field
-							</label>
-							<select
-								id={`tpl-alias-field-${row.id}`}
-								class={selectClass}
-								bind:value={row.field_key}
-								disabled={busy}
-							>
-								{#each fieldRows as field (field.id)}
-									<option value={field.field_key}>{field.field_key || '(unnamed)'}</option>
-								{/each}
-							</select>
-						</div>
-						<Button
-							type="button"
-							size="sm"
-							variant="ghost"
-							disabled={busy}
-							onclick={() => removeAliasRow(row.id)}
-						>
-							Remove alias
-						</Button>
-					</div>
-				{/each}
-				<div>
-					<Button type="button" size="sm" variant="outline" disabled={busy} onclick={addAliasRow}>
-						Add alias
-					</Button>
-				</div>
-			</fieldset>
-
-			<div>
-				<Button type="submit" disabled={busy}>{busy ? 'Publishing…' : 'Publish template'}</Button>
-			</div>
-		</form>
 	{/if}
 
 	<div class="flex flex-col gap-2">
@@ -454,56 +293,54 @@
 		{:else if customs.length === 0}
 			<p class="text-sm text-muted-foreground">No custom templates yet.</p>
 		{:else}
-			<ul class="divide-y divide-border">
-				{#each customs as template (`${template.secret_type}:${template.revision}`)}
-					<li class="flex flex-wrap items-center justify-between gap-2 py-2.5">
-						<div class="min-w-0">
-							<span class="text-sm font-medium">{template.display_name}</span>
-							{#if template.state === 'retired'}
-								<Badge variant="outline" class="ml-2">Retired</Badge>
-							{/if}
-							<p class="font-mono text-xs break-all text-muted-foreground">
-								{template.secret_type} · revision {template.revision} · {template.fields.length} fields
-							</p>
-						</div>
-						{#if template.state === 'published'}
-							{#if confirmRetireKey === `${template.secret_type}:${template.revision}`}
-								<div class="flex gap-2">
-									<Button
-										type="button"
-										size="sm"
-										variant="destructive"
-										disabled={busy}
-										onclick={() => void handleRetire(template)}
-									>
-										Confirm retire
-									</Button>
-									<Button
-										type="button"
-										size="sm"
-										variant="ghost"
-										disabled={busy}
-										onclick={() => (confirmRetireKey = null)}
-									>
-										Cancel
-									</Button>
-								</div>
-							{:else}
-								<Button
-									type="button"
-									size="sm"
-									variant="outline"
-									disabled={busy}
-									onclick={() =>
-										(confirmRetireKey = `${template.secret_type}:${template.revision}`)}
-								>
-									Retire
-								</Button>
-							{/if}
-						{/if}
-					</li>
-				{/each}
-			</ul>
+			<div
+				class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+			>
+				<Table.Root>
+					<Table.Header>
+						<Table.Row>
+							<Table.Head>Name</Table.Head>
+							<Table.Head>Type</Table.Head>
+							<Table.Head>Revision</Table.Head>
+							<Table.Head>Fields</Table.Head>
+							<Table.Head>Status</Table.Head>
+							<Table.Head class="text-right">Actions</Table.Head>
+						</Table.Row>
+					</Table.Header>
+					<Table.Body>
+						{#each customs as template (`${template.secret_type}:${template.revision}`)}
+							<Table.Row>
+								<Table.Cell class="text-sm font-medium">{template.display_name}</Table.Cell>
+								<Table.Cell>
+									<code class="font-mono text-xs">{template.secret_type}</code>
+								</Table.Cell>
+								<Table.Cell class="text-sm">{template.revision}</Table.Cell>
+								<Table.Cell class="text-sm">{template.fields.length}</Table.Cell>
+								<Table.Cell>
+									{#if template.state === 'retired'}
+										<Badge variant="outline">Retired</Badge>
+									{/if}
+								</Table.Cell>
+								<Table.Cell>
+									<div class="flex justify-end">
+										{#if template.state === 'published'}
+											<Button
+												type="button"
+												size="xs"
+												variant="outline"
+												disabled={busy}
+												onclick={() => openRetire(template)}
+											>
+												Retire
+											</Button>
+										{/if}
+									</div>
+								</Table.Cell>
+							</Table.Row>
+						{/each}
+					</Table.Body>
+				</Table.Root>
+			</div>
 		{/if}
 	</div>
 
@@ -511,17 +348,340 @@
 		<h3 class="text-sm font-semibold">Built-in templates ({builtins.length})</h3>
 		{#if builtins.length === 0 && !loading}
 			<p class="text-sm text-muted-foreground">No built-in templates returned.</p>
-		{:else}
-			<ul class="divide-y divide-border">
-				{#each builtins as template (`${template.secret_type}:${template.revision}`)}
-					<li class="py-2.5">
-						<span class="text-sm font-medium">{template.display_name}</span>
-						<p class="font-mono text-xs text-muted-foreground">
-							{template.secret_type} · revision {template.revision} · {template.fields.length} fields
-						</p>
-					</li>
-				{/each}
-			</ul>
+		{:else if builtins.length > 0}
+			<div
+				class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+			>
+				<Table.Root>
+					<Table.Header>
+						<Table.Row>
+							<Table.Head>Name</Table.Head>
+							<Table.Head>Type</Table.Head>
+							<Table.Head>Revision</Table.Head>
+							<Table.Head>Fields</Table.Head>
+						</Table.Row>
+					</Table.Header>
+					<Table.Body>
+						{#each builtins as template (`${template.secret_type}:${template.revision}`)}
+							<Table.Row>
+								<Table.Cell class="text-sm font-medium">{template.display_name}</Table.Cell>
+								<Table.Cell>
+									<code class="font-mono text-xs">{template.secret_type}</code>
+								</Table.Cell>
+								<Table.Cell class="text-sm">{template.revision}</Table.Cell>
+								<Table.Cell class="text-sm">{template.fields.length}</Table.Cell>
+							</Table.Row>
+						{/each}
+					</Table.Body>
+				</Table.Root>
+			</div>
 		{/if}
 	</div>
+
+	{#if showCreate}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open && !busy) showCreate = false;
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header>
+					<Sheet.Title>New template</Sheet.Title>
+					<Sheet.Description>Define the fields shown when an item is created.</Sheet.Description>
+				</Sheet.Header>
+				<form class="flex flex-col gap-4" onsubmit={handlePublish}>
+					<div class="grid gap-3 sm:grid-cols-3">
+						<div class="flex flex-col gap-1.5">
+							<Label for="tpl-display-name" class="text-xs">Display name</Label>
+							<Input id="tpl-display-name" bind:value={displayName} disabled={busy} required />
+						</div>
+						<div class="flex flex-col gap-1.5">
+							<Label for="tpl-leaf-label" class="text-xs">Name label</Label>
+							<Input id="tpl-leaf-label" bind:value={leafLabel} disabled={busy} required />
+						</div>
+						<div class="flex flex-col gap-1.5">
+							<Label for="tpl-value-label" class="text-xs">Value label</Label>
+							<Input id="tpl-value-label" bind:value={valueLabel} disabled={busy} required />
+						</div>
+					</div>
+
+					<fieldset class="flex flex-col gap-2">
+						<legend class="text-xs font-medium">Fields</legend>
+						{#each fieldRows as row, index (row.id)}
+							<div class="flex flex-col gap-2 border-b border-border pb-3 last:border-b-0">
+								<div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+									<div class="flex flex-col gap-1">
+										<Label for={`tpl-field-key-${row.id}`} class="text-xs text-muted-foreground">
+											Field key
+										</Label>
+										<Input
+											id={`tpl-field-key-${row.id}`}
+											bind:value={row.field_key}
+											class="font-mono text-xs"
+											disabled={busy}
+											required
+										/>
+									</div>
+									<div class="flex flex-col gap-1">
+										<Label for={`tpl-field-label-${row.id}`} class="text-xs text-muted-foreground">
+											Label
+										</Label>
+										<Input
+											id={`tpl-field-label-${row.id}`}
+											bind:value={row.label}
+											disabled={busy}
+										/>
+									</div>
+									<div class="flex flex-col gap-1">
+										<Label for={`tpl-field-target-${row.id}`} class="text-xs text-muted-foreground">
+											Target
+										</Label>
+										<Select.Root
+											type="single"
+											value={row.target}
+											onValueChange={(value: string) => {
+												if (value) row.target = value as TemplateFieldTarget;
+											}}
+											disabled={busy}
+										>
+											<Select.Trigger id={`tpl-field-target-${row.id}`} class="w-full">
+												<span class="truncate">{humanize(row.target)}</span>
+											</Select.Trigger>
+											<Select.Content>
+												{#each TARGETS as target (target)}
+													<Select.Item value={target} label={humanize(target)}>
+														{humanize(target)}
+													</Select.Item>
+												{/each}
+											</Select.Content>
+										</Select.Root>
+									</div>
+									<div class="flex flex-col gap-1">
+										<Label for={`tpl-field-hint-${row.id}`} class="text-xs text-muted-foreground">
+											Type
+										</Label>
+										<Select.Root
+											type="single"
+											value={row.type_hint}
+											onValueChange={(value: string) => {
+												if (!value) return;
+												row.type_hint = value as FieldTypeHint;
+												if (isMandatorySealedTypeHint(row.type_hint)) row.storage = 'sealed';
+											}}
+											disabled={busy}
+										>
+											<Select.Trigger id={`tpl-field-hint-${row.id}`} class="w-full">
+												<span class="truncate">{humanize(row.type_hint)}</span>
+											</Select.Trigger>
+											<Select.Content>
+												{#each TYPE_HINTS as hint (hint)}
+													<Select.Item value={hint} label={humanize(hint)}>
+														{humanize(hint)}
+													</Select.Item>
+												{/each}
+											</Select.Content>
+										</Select.Root>
+									</div>
+								</div>
+								<div class="flex flex-wrap items-end gap-3">
+									<div class="flex min-w-36 flex-col gap-1">
+										<Label
+											for={`tpl-field-storage-${row.id}`}
+											class="text-xs text-muted-foreground"
+										>
+											Storage
+										</Label>
+										<Select.Root
+											type="single"
+											value={storageFor(row)}
+											onValueChange={(value: string) => {
+												if (value) row.storage = value as FieldStorage;
+											}}
+											disabled={busy || isMandatorySealedTypeHint(row.type_hint)}
+										>
+											<Select.Trigger id={`tpl-field-storage-${row.id}`} class="w-full">
+												<span class="truncate">
+													{storageFor(row) === 'sealed' ? 'Sealed' : 'Plain'}
+												</span>
+											</Select.Trigger>
+											<Select.Content>
+												<Select.Item value="plain" label="Plain">Plain</Select.Item>
+												<Select.Item value="sealed" label="Sealed">Sealed</Select.Item>
+											</Select.Content>
+										</Select.Root>
+									</div>
+									<div class="flex items-center gap-2 pb-1">
+										<Checkbox
+											id={`tpl-field-required-${row.id}`}
+											checked={row.required}
+											onCheckedChange={(checked: boolean) => (row.required = checked)}
+											disabled={busy}
+										/>
+										<Label for={`tpl-field-required-${row.id}`} class="text-sm font-normal">
+											Required
+										</Label>
+									</div>
+									<div class="flex items-center gap-2 pb-1">
+										<Checkbox
+											id={`tpl-field-featured-${row.id}`}
+											checked={row.featured}
+											onCheckedChange={(checked: boolean) => (row.featured = checked)}
+											disabled={busy}
+										/>
+										<Label for={`tpl-field-featured-${row.id}`} class="text-sm font-normal">
+											Show on the main form
+										</Label>
+									</div>
+									<Button
+										type="button"
+										size="sm"
+										variant="ghost"
+										class="ml-auto text-destructive"
+										disabled={busy || fieldRows.length <= 1}
+										onclick={() => removeFieldRow(row.id)}
+									>
+										Remove field {index + 1}
+									</Button>
+								</div>
+								{#if isMandatorySealedTypeHint(row.type_hint)}
+									<p class="text-xs text-muted-foreground">Always sealed for this type.</p>
+								{/if}
+							</div>
+						{/each}
+						<div>
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								disabled={busy}
+								onclick={addFieldRow}
+							>
+								Add field
+							</Button>
+						</div>
+					</fieldset>
+
+					<fieldset class="flex flex-col gap-2">
+						<legend class="text-xs font-medium">Aliases (optional)</legend>
+						{#each aliasRows as row (row.id)}
+							<div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1fr_auto] sm:items-end">
+								<div class="flex flex-col gap-1">
+									<Label for={`tpl-alias-${row.id}`} class="text-xs text-muted-foreground">
+										Alias
+									</Label>
+									<Input
+										id={`tpl-alias-${row.id}`}
+										bind:value={row.alias}
+										class="font-mono text-xs"
+										disabled={busy}
+										placeholder="password"
+									/>
+								</div>
+								<div class="flex flex-col gap-1">
+									<Label for={`tpl-alias-field-${row.id}`} class="text-xs text-muted-foreground">
+										For field
+									</Label>
+									<Select.Root
+										type="single"
+										value={row.field_key}
+										onValueChange={(value: string) => {
+											if (value) row.field_key = value;
+										}}
+										disabled={busy}
+									>
+										<Select.Trigger id={`tpl-alias-field-${row.id}`} class="w-full">
+											<span class="truncate">{row.field_key || '(unnamed)'}</span>
+										</Select.Trigger>
+										<Select.Content>
+											{#each aliasFieldCandidates as field (field.id)}
+												<Select.Item value={field.field_key} label={field.field_key}>
+													{field.field_key}
+												</Select.Item>
+											{/each}
+										</Select.Content>
+									</Select.Root>
+								</div>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={busy}
+									onclick={() => removeAliasRow(row.id)}
+								>
+									Remove alias
+								</Button>
+							</div>
+						{/each}
+						<div>
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								disabled={busy}
+								onclick={addAliasRow}
+							>
+								Add alias
+							</Button>
+						</div>
+					</fieldset>
+
+					{#if errorMsg}
+						<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+					{/if}
+					<Sheet.Footer>
+						<Button
+							type="button"
+							variant="outline"
+							disabled={busy}
+							onclick={() => (showCreate = false)}
+						>
+							Cancel
+						</Button>
+						<Button type="submit" disabled={busy}>
+							{busy ? 'Publishing…' : 'Publish template'}
+						</Button>
+					</Sheet.Footer>
+				</form>
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+
+	<Dialog.Root
+		open={retireTarget !== null}
+		onOpenChange={(open: boolean) => {
+			if (!open && !busy) retireTarget = null;
+		}}
+	>
+		<Dialog.Content class="sm:max-w-md">
+			<Dialog.Header>
+				<Dialog.Title>Retire template</Dialog.Title>
+				<Dialog.Description>
+					Retire “{retireTarget?.display_name}” revision {retireTarget?.revision}? Existing items
+					remain readable.
+				</Dialog.Description>
+			</Dialog.Header>
+			{#if errorMsg}
+				<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+			{/if}
+			<Dialog.Footer>
+				<Button
+					type="button"
+					variant="outline"
+					disabled={busy}
+					onclick={() => (retireTarget = null)}
+				>
+					Cancel
+				</Button>
+				<Button
+					type="button"
+					variant="destructive"
+					disabled={busy}
+					onclick={() => retireTarget && void handleRetire(retireTarget)}
+				>
+					{busy ? 'Retiring…' : 'Retire'}
+				</Button>
+			</Dialog.Footer>
+		</Dialog.Content>
+	</Dialog.Root>
 </section>

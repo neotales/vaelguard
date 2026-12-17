@@ -1,14 +1,39 @@
 <script lang="ts">
 	/**
-	 * Vault workspace (Mark 2): vault sidebar, Secrets/Certs/Keys domains,
-	 * Tree (default) and Flat Key/Value secret views, group management, and
-	 * the template-driven item form and detail panel.
+	 * Vault workspace: a file-explorer style workspace with a top vault selector,
+	 * a folder tree rooted at the active vault, a clean entry table, and
+	 * right-side sheets for item details and forms.
 	 */
-	import { ChevronDown, ChevronRight } from '@lucide/svelte';
+	import {
+		ArrowDown,
+		ArrowUp,
+		ChevronDown,
+		ChevronRight,
+		Ellipsis,
+		Folder,
+		FolderOpen,
+		FolderPlus,
+		Pencil,
+		Plus,
+		RefreshCw,
+		SlidersHorizontal,
+		Trash2
+	} from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
+	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Dialog from '#lib/components/ui/dialog/index.js';
+	import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { Label } from '#lib/components/ui/label/index.js';
+	import * as Popover from '#lib/components/ui/popover/index.js';
+	import * as Select from '#lib/components/ui/select/index.js';
+	import { Separator } from '#lib/components/ui/separator/index.js';
+	import * as Sheet from '#lib/components/ui/sheet/index.js';
+	import { Switch } from '#lib/components/ui/switch/index.js';
+	import * as Table from '#lib/components/ui/table/index.js';
+	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		buildGroupTree,
 		flatKeyForSecret,
@@ -38,10 +63,11 @@
 	import CertsKeysPanel from './CertsKeysPanel.svelte';
 	import SecretDetailPanel from './SecretDetailPanel.svelte';
 	import SecretForm from './SecretForm.svelte';
-	import VaultSidebar from './VaultSidebar.svelte';
+	import VaultManagementView from './VaultManagementView.svelte';
 
 	type Domain = 'secrets' | 'certs' | 'keys';
 	type ViewMode = 'tree' | 'flat';
+	const VAULT_PARENT = '__vault__';
 
 	type Props = {
 		initialSecretId?: string | null;
@@ -81,9 +107,7 @@
 		onunauthorized
 	}: Props = $props();
 
-	const selectClass =
-		'h-8 w-full rounded-md border border-input bg-[var(--vael-bg-input)] px-2 text-sm [border-width:var(--vael-border-width,1px)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
-
+	let managingVaults = $state(false);
 	let domain = $state<Domain>('secrets');
 	let viewMode = $state<ViewMode>('tree');
 	let groups = $state<GroupDto[]>([]);
@@ -95,29 +119,33 @@
 	let filterText = $state('');
 	let includeDeleted = $state(untrack(() => initialTrashed));
 	let appliedInitial = false;
+	let viewOptionsOpen = $state(false);
 
 	let selectedGroupId = $state<string | null>(null);
 	let expandedGroups = $state<Set<string>>(new Set());
+	let rootExpanded = $state(true);
 	let selectedSecretId = $state<string | null>(null);
 	let formMode = $state<'closed' | 'create' | 'edit'>('closed');
 	let editDetail = $state<SecretDetailDto | null>(null);
 
-	let newGroupName = $state('');
-	let newGroupParent = $state('');
-	let editingGroupId = $state<string | null>(null);
-	let editGroupName = $state('');
-	let editGroupSlug = $state('');
-	let editGroupParent = $state('');
+	let groupDialog = $state<'create' | 'edit' | 'delete' | null>(null);
+	let groupTarget = $state<GroupDto | null>(null);
+	let groupName = $state('');
+	let groupSlug = $state('');
+	let groupParent = $state(VAULT_PARENT);
 	let groupBusy = $state(false);
 	let groupError = $state<string | null>(null);
-	let confirmDeleteGroupId = $state<string | null>(null);
 
-	const selectedVault = $derived(vaults.find((v) => v.id === selectedVaultId) ?? null);
+	const selectedVault = $derived(vaults.find((vault) => vault.id === selectedVaultId) ?? null);
+	const vaultItems = $derived(vaults.map((vault) => ({ value: vault.id, label: vault.name })));
+	const vaultSelectLabel = $derived(
+		selectedVault?.name ?? (loadingVaults ? 'Loading vaults…' : 'Select vault')
+	);
 	const filteredSecrets = $derived.by(() => {
 		const needle = filterText.trim().toLowerCase();
 		return secretsAll.filter((secret) => {
 			if (needle === '') return true;
-			const tags = secret.tags.map((t) => `${t.key}=${t.value}`).join(' ');
+			const tags = secret.tags.map((tag) => `${tag.key}=${tag.value}`).join(' ');
 			const haystack =
 				`${secret.key} ${secret.leaf_key} ${secret.secret_type} ${secret.username ?? ''} ${tags}`.toLowerCase();
 			return haystack.includes(needle);
@@ -125,9 +153,12 @@
 	});
 	const groupTree = $derived(buildGroupTree(groups, filteredSecrets));
 	const visibleGroupRows = $derived(flattenVisibleGroups(groupTree, expandedGroups));
+	const rootCount = $derived(filteredSecrets.filter((secret) => secret.group_id === null).length);
 	const templateName = (secret: SecretSummaryDto): string =>
 		templates.find(
-			(t) => t.secret_type === secret.secret_type && t.revision === secret.template_revision
+			(template) =>
+				template.secret_type === secret.secret_type &&
+				template.revision === secret.template_revision
 		)?.display_name ?? humanize(secret.secret_type);
 
 	const treeSecrets = $derived(
@@ -139,11 +170,26 @@
 	const flatRows = $derived(
 		projectFlatSecrets(filteredSecrets, groups).sort((a, b) => a.key.localeCompare(b.key))
 	);
+	const activeEntryCount = $derived(viewMode === 'flat' ? flatRows.length : treeSecrets.length);
 	const selectedSecret = $derived(
 		secretsAll.find((secret) => secret.id === selectedSecretId) ?? null
 	);
+	const breadcrumbGroups = $derived.by(() => {
+		const chain: GroupDto[] = [];
+		const seen = new SvelteSet<string>();
+		let current = selectedGroupId
+			? (groups.find((group) => group.id === selectedGroupId) ?? null)
+			: null;
+		while (current && !seen.has(current.id)) {
+			seen.add(current.id);
+			chain.unshift(current);
+			const parentId = current.parent_id;
+			current = parentId ? (groups.find((group) => group.id === parentId) ?? null) : null;
+		}
+		return chain;
+	});
 
-	function fail(error: unknown): boolean {
+	function handleAuthError(error: unknown): boolean {
 		if (isUnauthorizedError(error)) {
 			onunauthorized();
 			return true;
@@ -152,7 +198,22 @@
 			onlocked();
 			return true;
 		}
+		return false;
+	}
+
+	function fail(error: unknown): boolean {
+		if (handleAuthError(error)) return true;
 		itemsError = describeVaultError(error);
+		return false;
+	}
+
+	function failGroup(error: unknown): boolean {
+		if (handleAuthError(error)) {
+			groupDialog = null;
+			groupTarget = null;
+			return true;
+		}
+		groupError = describeVaultError(error);
 		return false;
 	}
 
@@ -193,9 +254,7 @@
 					const ancestors = new SvelteSet(expandedGroups);
 					let currentId = target.group_id;
 					while (currentId) {
-						const current: GroupDto | undefined = loadedGroups.find(
-							(group) => group.id === currentId
-						);
+						const current = loadedGroups.find((group) => group.id === currentId);
 						if (!current?.parent_id) break;
 						ancestors.add(current.parent_id);
 						currentId = current.parent_id;
@@ -203,6 +262,9 @@
 					expandedGroups = ancestors;
 				}
 				appliedInitial = true;
+			}
+			if (selectedGroupId !== null && !loadedGroups.some((group) => group.id === selectedGroupId)) {
+				selectedGroupId = null;
 			}
 			if (
 				selectedSecretId !== null &&
@@ -227,13 +289,15 @@
 		void currentLocked;
 		selectedGroupId = null;
 		expandedGroups = new Set();
+		rootExpanded = true;
 		selectedSecretId = null;
 		formMode = 'closed';
 		editDetail = null;
+		groupDialog = null;
+		groupTarget = null;
+		groupError = null;
 		domain = 'secrets';
 		appliedInitial = false;
-		editingGroupId = null;
-		confirmDeleteGroupId = null;
 		void loadItems();
 	});
 
@@ -242,13 +306,29 @@
 	});
 
 	function groupById(id: string | null): GroupDto | null {
-		return id ? (groups.find((g) => g.id === id) ?? null) : null;
+		return id ? (groups.find((group) => group.id === id) ?? null) : null;
 	}
 
 	function siblingsOf(parentId: string | null): GroupDto[] {
 		return groups
-			.filter((g) => (parentId === null ? g.parent_id === null : g.parent_id === parentId))
+			.filter((group) =>
+				parentId === null ? group.parent_id === null : group.parent_id === parentId
+			)
 			.sort((a, b) => a.sort_order - b.sort_order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+	}
+
+	function canMoveGroup(group: GroupDto, direction: -1 | 1): boolean {
+		const siblings = siblingsOf(group.parent_id);
+		const index = siblings.findIndex((sibling) => sibling.id === group.id);
+		const target = index + direction;
+		return index >= 0 && target >= 0 && target < siblings.length;
+	}
+
+	function parentLabel(value: string): string {
+		if (value === VAULT_PARENT) return selectedVault?.name ?? 'Vault';
+		return (
+			groups.find((group) => group.id === value)?.full_prefix ?? selectedVault?.name ?? 'Vault'
+		);
 	}
 
 	async function reloadGroups() {
@@ -256,84 +336,116 @@
 		groups = await listGroups(selectedVault.id);
 	}
 
+	function openCreateGroup(parentId: string | null) {
+		groupTarget = null;
+		groupName = '';
+		groupSlug = '';
+		groupParent = parentId ?? VAULT_PARENT;
+		groupError = null;
+		groupDialog = 'create';
+	}
+
+	function openEditGroup(group: GroupDto) {
+		groupTarget = group;
+		groupName = group.name;
+		groupSlug = group.slug;
+		groupParent = group.parent_id ?? VAULT_PARENT;
+		groupError = null;
+		groupDialog = 'edit';
+	}
+
+	function openDeleteGroup(group: GroupDto) {
+		groupTarget = group;
+		groupError = null;
+		groupDialog = 'delete';
+	}
+
+	function closeGroupDialog() {
+		if (groupBusy) return;
+		groupDialog = null;
+		groupTarget = null;
+		groupError = null;
+	}
+
 	async function handleCreateGroup(event: SubmitEvent) {
 		event.preventDefault();
 		if (groupBusy || !selectedVault) return;
 		groupError = null;
-		const groupName = newGroupName.trim();
-		if (groupName === '') {
+		const cleanName = groupName.trim();
+		if (cleanName === '') {
 			groupError = 'Group name is required.';
 			return;
 		}
 		groupBusy = true;
 		try {
 			const created = await createGroup(selectedVault.id, {
-				name: groupName,
-				parent_id: newGroupParent === '' ? undefined : newGroupParent
+				name: cleanName,
+				parent_id: groupParent === VAULT_PARENT ? undefined : groupParent
 			});
-			newGroupName = '';
+			groupDialog = null;
+			groupTarget = null;
+			rootExpanded = true;
 			if (created.parent_id) {
-				expandedGroups = toggleGroup(
-					new Set([...expandedGroups].filter((id) => id !== created.parent_id)),
-					created.parent_id
-				);
+				expandedGroups = new Set([...expandedGroups, created.parent_id]);
 			}
 			onannounce(`Created group ${created.full_prefix}.`);
 			await reloadGroups();
 		} catch (error) {
-			if (!fail(error)) groupError = describeVaultError(error);
+			failGroup(error);
 		} finally {
 			groupBusy = false;
 		}
 	}
 
-	function startEditGroup(group: GroupDto) {
-		editingGroupId = group.id;
-		editGroupName = group.name;
-		editGroupSlug = group.slug;
-		editGroupParent = group.parent_id ?? '';
+	async function handleSaveGroup(event: SubmitEvent) {
+		event.preventDefault();
+		if (groupBusy || !selectedVault || !groupTarget) return;
 		groupError = null;
-	}
-
-	async function handleSaveGroup(group: GroupDto) {
-		if (groupBusy || !selectedVault) return;
-		groupError = null;
-		if (editGroupName.trim() === '') {
+		const cleanName = groupName.trim();
+		if (cleanName === '') {
 			groupError = 'Group name is required.';
 			return;
 		}
 		groupBusy = true;
 		try {
-			await updateGroup(selectedVault.id, group.id, {
-				expected_row_version: group.row_version,
-				name: editGroupName.trim(),
-				slug: editGroupSlug.trim() === '' ? undefined : editGroupSlug.trim(),
-				parent_id: editGroupParent === '' ? null : editGroupParent
+			const nextParent = groupParent === VAULT_PARENT ? null : groupParent;
+			await updateGroup(selectedVault.id, groupTarget.id, {
+				expected_row_version: groupTarget.row_version,
+				name: cleanName,
+				slug: groupSlug.trim() === '' ? undefined : groupSlug.trim(),
+				parent_id: nextParent
 			});
-			editingGroupId = null;
-			onannounce(`Saved group ${group.name}.`);
+			if (nextParent) {
+				rootExpanded = true;
+				expandedGroups = new Set([...expandedGroups, nextParent]);
+			}
+			groupDialog = null;
+			groupTarget = null;
+			onannounce(`Saved group ${cleanName}.`);
 			await reloadGroups();
 		} catch (error) {
-			if (!fail(error)) groupError = describeVaultError(error);
+			failGroup(error);
 		} finally {
 			groupBusy = false;
 		}
 	}
 
-	async function handleDeleteGroup(group: GroupDto) {
-		if (groupBusy || !selectedVault) return;
+	async function handleDeleteGroup() {
+		if (groupBusy || !selectedVault || !groupTarget) return;
+		const targetId = groupTarget.id;
+		const targetName = groupTarget.name;
 		groupBusy = true;
 		groupError = null;
 		try {
-			await deleteGroup(selectedVault.id, group.id, group.row_version);
-			confirmDeleteGroupId = null;
-			if (selectedGroupId === group.id) selectedGroupId = null;
-			if (editingGroupId === group.id) editingGroupId = null;
-			onannounce(`Deleted group ${group.full_prefix}.`);
+			await deleteGroup(selectedVault.id, targetId, groupTarget.row_version);
+			groupDialog = null;
+			groupTarget = null;
+			if (selectedGroupId === targetId) selectedGroupId = null;
+			onannounce(`Deleted group ${targetName}.`);
 			await reloadGroups();
 			await loadItems();
 		} catch (error) {
-			if (!fail(error)) groupError = describeVaultError(error);
+			failGroup(error);
 		} finally {
 			groupBusy = false;
 		}
@@ -356,7 +468,7 @@
 				group.parent_id ?? undefined
 			);
 		} catch (error) {
-			if (!fail(error)) groupError = describeVaultError(error);
+			failGroup(error);
 		} finally {
 			groupBusy = false;
 		}
@@ -364,8 +476,8 @@
 
 	function switchDomain(next: Domain) {
 		if (next === domain) return;
-		// Confirm nothing is left revealed behind the detail panel: closing the
-		// form and clearing the selection unmounts it (and wipes its buffers).
+		// Unmount any open detail or form before changing domains so their
+		// SecretBuffers are wiped immediately.
 		formMode = 'closed';
 		editDetail = null;
 		selectedSecretId = null;
@@ -374,12 +486,23 @@
 
 	function openCreate() {
 		editDetail = null;
+		selectedSecretId = null;
 		formMode = 'create';
 	}
 
 	function openEdit(detail: SecretDetailDto) {
+		selectedSecretId = null;
 		editDetail = detail;
 		formMode = 'edit';
+	}
+
+	function closeDetail() {
+		selectedSecretId = null;
+	}
+
+	function closeForm() {
+		formMode = 'closed';
+		editDetail = null;
 	}
 
 	async function handleSecretSaved(saved: SecretSummaryDto, isNew: boolean) {
@@ -396,126 +519,259 @@
 		formMode = 'closed';
 		editDetail = null;
 	}
+
+	function handleVaultSelect(vaultId: string) {
+		if (!vaultId || vaultId === selectedVaultId) return;
+		selectedSecretId = null;
+		selectedGroupId = null;
+		formMode = 'closed';
+		editDetail = null;
+		onselectvault(vaultId);
+	}
+
+	function selectVaultFromManagement(vaultId: string) {
+		selectedSecretId = null;
+		selectedGroupId = null;
+		formMode = 'closed';
+		editDetail = null;
+		onselectvault(vaultId);
+		managingVaults = false;
+	}
 </script>
 
-<div class="grid min-w-0 gap-6 lg:grid-cols-[280px_1fr]">
-	<VaultSidebar
-		{vaults}
-		{selectedVaultId}
-		loading={loadingVaults}
-		{locked}
-		{isAdmin}
-		{flavor}
-		{certKeyEnabled}
-		{oncertkeytoggle}
-		onselect={(v: VaultDto) => {
-			selectedSecretId = null;
-			selectedGroupId = null;
-			formMode = 'closed';
-			editDetail = null;
-			onselectvault(v.id);
-		}}
-		oncreated={(v: VaultDto) => {
-			onannounce(`Created vault ${v.name} (${v.slug}).`);
-			onselectvault(v.id);
-			onvaultschanged();
-		}}
-		ondeleted={(vaultId: string) => {
-			onannounce('Vault deleted.');
-			if (selectedVaultId === vaultId) onselectvault(null);
-			onvaultschanged();
-		}}
-		{onlocked}
-		{onunauthorized}
-	/>
+{#snippet statusBadges(deletedAt: string | null, disabled: boolean)}
+	{#if deletedAt || disabled}
+		<div class="flex flex-wrap gap-1">
+			{#if deletedAt}
+				<Badge variant="destructive">Trashed</Badge>
+			{/if}
+			{#if disabled}
+				<Badge variant="outline">Disabled</Badge>
+			{/if}
+		</div>
+	{/if}
+{/snippet}
 
-	<section class="flex min-w-0 flex-col gap-4" aria-label="Vault workspace">
-		{#if locked}
-			<p class="text-sm text-muted-foreground">
-				Unlock the server to browse vaults, reveal secrets, or create new items.
-			</p>
-		{:else if !selectedVault}
-			<p class="text-sm text-muted-foreground">
-				Select a vault from the sidebar or create a new vault to begin.
-			</p>
-		{:else}
-			<div class="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
-				<div class="min-w-0">
-					<h2 class="text-base font-semibold">{selectedVault.name}</h2>
-					<p class="mt-0.5 text-xs text-muted-foreground">
-						<code class="font-mono">{selectedVault.slug}</code>
-						· {selectedVault.encryption_mode === 'server_sealed' ? 'Server-sealed' : 'Client E2EE'}
-						· {selectedVault.vault_kind === 'shared'
-							? 'Shared'
-							: selectedVault.vault_kind === 'service'
-								? 'Service'
-								: 'Personal'}
-					</p>
-					{#if selectedVault.description}
-						<p class="mt-1 text-sm text-muted-foreground">{selectedVault.description}</p>
+{#snippet explorerHeader(showBreadcrumb: boolean)}
+	{#if filterText.trim() !== ''}
+		<div class="flex flex-wrap items-center gap-2">
+			<span class="text-sm font-medium">Matches across {selectedVault?.name ?? ''}</span>
+			<span class="text-xs text-muted-foreground">
+				{activeEntryCount}
+				{activeEntryCount === 1 ? 'item' : 'items'}
+			</span>
+			<Button type="button" size="xs" variant="ghost" onclick={() => (filterText = '')}>
+				Clear
+			</Button>
+		</div>
+	{:else if showBreadcrumb}
+		<nav class="flex flex-wrap items-center gap-1" aria-label="Breadcrumb">
+			<button
+				type="button"
+				class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+				onclick={() => (selectedGroupId = null)}
+			>
+				{selectedVault?.name ?? ''}
+			</button>
+			{#each breadcrumbGroups as group (group.id)}
+				<span class="text-sm text-muted-foreground" aria-hidden="true">/</span>
+				<button
+					type="button"
+					class="rounded-sm text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+					onclick={() => (selectedGroupId = group.id)}
+				>
+					{group.name}
+				</button>
+			{/each}
+			<span class="ml-1 text-xs text-muted-foreground">
+				{activeEntryCount}
+				{activeEntryCount === 1 ? 'item' : 'items'}
+			</span>
+		</nav>
+	{:else}
+		<div class="flex flex-wrap items-center gap-2">
+			<span class="text-sm font-medium">{selectedVault?.name ?? ''}</span>
+			<span class="text-xs text-muted-foreground">
+				{activeEntryCount}
+				{activeEntryCount === 1 ? 'item' : 'items'}
+			</span>
+		</div>
+	{/if}
+{/snippet}
+
+<section class="flex min-w-0 flex-col gap-3" aria-label="Vault workspace">
+	{#if managingVaults}
+		<VaultManagementView
+			{vaults}
+			{selectedVaultId}
+			loading={loadingVaults}
+			{locked}
+			{isAdmin}
+			onback={() => (managingVaults = false)}
+			onselect={selectVaultFromManagement}
+			oncreated={(vault: VaultDto) => {
+				onselectvault(vault.id);
+				onvaultschanged();
+			}}
+			onupdated={() => onvaultschanged()}
+			ondeleted={(vaultId: string) => {
+				if (selectedVaultId === vaultId) onselectvault(null);
+				onvaultschanged();
+			}}
+			{onannounce}
+			{onlocked}
+			{onunauthorized}
+		/>
+	{:else}
+		<div class="flex flex-wrap items-center gap-2 border-b border-border pb-3">
+			<div class="flex min-w-0 items-center gap-2">
+				<Select.Root
+					type="single"
+					value={selectedVaultId ?? ''}
+					onValueChange={handleVaultSelect}
+					disabled={locked || loadingVaults || vaults.length === 0}
+					items={vaultItems}
+				>
+					<Select.Trigger class="w-44 sm:w-56" aria-label="Active vault">
+						<span class="truncate">{vaultSelectLabel}</span>
+					</Select.Trigger>
+					<Select.Content>
+						{#each vaults as vault (vault.id)}
+							<Select.Item value={vault.id} label={vault.name}>{vault.name}</Select.Item>
+						{/each}
+					</Select.Content>
+				</Select.Root>
+				<Button type="button" size="sm" variant="outline" onclick={() => (managingVaults = true)}>
+					Manage vaults
+				</Button>
+			</div>
+
+			{#if selectedVault}
+				<div class="flex flex-wrap items-center gap-2">
+					<Tabs.Root
+						value={domain}
+						onValueChange={(value: string) => switchDomain(value as Domain)}
+					>
+						<Tabs.List aria-label="Domain">
+							<Tabs.Trigger value="secrets">Secrets</Tabs.Trigger>
+							{#if certKeyEnabled}
+								<Tabs.Trigger value="certs">Certs</Tabs.Trigger>
+								<Tabs.Trigger value="keys">Keys</Tabs.Trigger>
+							{/if}
+						</Tabs.List>
+					</Tabs.Root>
+					{#if domain === 'secrets'}
+						<Tabs.Root
+							value={viewMode}
+							onValueChange={(value: string) => (viewMode = value as ViewMode)}
+						>
+							<Tabs.List aria-label="View mode">
+								<Tabs.Trigger value="tree">Tree</Tabs.Trigger>
+								<Tabs.Trigger value="flat">Flat K/V</Tabs.Trigger>
+							</Tabs.List>
+						</Tabs.Root>
 					{/if}
 				</div>
-				<div class="flex gap-2">
-					<Button
-						type="button"
-						size="sm"
-						variant="outline"
-						disabled={loadingItems}
-						onclick={() => void loadItems()}
-					>
-						Refresh
-					</Button>
-					{#if domain === 'secrets'}
+
+				{#if domain === 'secrets'}
+					<div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
+						<Input
+							id="workspace-filter"
+							aria-label="Filter items"
+							bind:value={filterText}
+							placeholder="Filter"
+							class="h-8 w-40 sm:w-52"
+						/>
+						<Popover.Root
+							open={viewOptionsOpen}
+							onOpenChange={(open: boolean) => (viewOptionsOpen = open)}
+						>
+							<Popover.Trigger
+								aria-label="View options"
+								class="inline-flex size-8 items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-background text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+							>
+								<SlidersHorizontal class="size-4" aria-hidden="true" />
+							</Popover.Trigger>
+							<Popover.Content align="end" sideOffset={6} class="w-64 p-3">
+								<div class="flex flex-col gap-3">
+									<div class="flex items-center justify-between gap-3">
+										<Label for="option-include-trashed" class="text-xs font-normal">
+											Include trashed
+										</Label>
+										<Switch
+											id="option-include-trashed"
+											checked={includeDeleted}
+											onCheckedChange={(checked: boolean) => {
+												includeDeleted = checked;
+												void loadItems();
+											}}
+										/>
+									</div>
+									<div class="flex items-center justify-between gap-3">
+										<Label for="option-show-certs-keys" class="text-xs font-normal">
+											Show Certs and Keys
+										</Label>
+										<Switch
+											id="option-show-certs-keys"
+											checked={certKeyEnabled}
+											disabled={!oncertkeytoggle}
+											onCheckedChange={(checked: boolean) => oncertkeytoggle?.(checked)}
+										/>
+									</div>
+									<Separator />
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										disabled={loadingItems}
+										onclick={() => {
+											viewOptionsOpen = false;
+											void loadItems();
+										}}
+									>
+										<RefreshCw class="size-3.5" aria-hidden="true" />
+										Refresh
+									</Button>
+								</div>
+							</Popover.Content>
+						</Popover.Root>
 						<Button
 							type="button"
 							size="sm"
 							disabled={selectedVault.encryption_mode === 'client_e2ee_double'}
 							onclick={openCreate}
 						>
+							<Plus class="size-4" aria-hidden="true" />
 							New item
 						</Button>
-					{/if}
-				</div>
-			</div>
+					</div>
+				{/if}
+			{/if}
+		</div>
 
+		{#if locked}
+			<p class="text-sm text-muted-foreground">
+				Unlock the server to browse vaults, reveal secrets, or create new items.
+			</p>
+		{:else if !selectedVault}
+			<p class="text-sm text-muted-foreground">
+				No vault selected. Use Manage vaults to choose or create one.
+			</p>
+		{:else}
+			{#if itemsError}
+				<p class="text-sm text-destructive" role="alert">{itemsError}</p>
+			{/if}
+			{#if templatesError}
+				<p class="text-sm text-destructive" role="alert">{templatesError}</p>
+			{/if}
+			{#if groupError && groupDialog === null}
+				<p class="text-sm text-destructive" role="alert">{groupError}</p>
+			{/if}
 			{#if selectedVault.encryption_mode === 'client_e2ee_double' && domain === 'secrets'}
-				<p class="text-sm text-muted-foreground">
-					This vault uses client E2EE. Server-side plaintext creation is disabled; you can browse
-					item metadata or use the CLI/desktop app to manage sealed values.
+				<p class="text-xs text-muted-foreground">
+					Client E2EE vault: create items with the CLI or desktop app.
 				</p>
 			{/if}
-
-			<div class="flex flex-wrap gap-1.5" role="group" aria-label="Domain">
-				<Button
-					type="button"
-					size="sm"
-					aria-pressed={domain === 'secrets'}
-					variant={domain === 'secrets' ? 'default' : 'outline'}
-					onclick={() => switchDomain('secrets')}
-				>
-					Secrets
-				</Button>
-				{#if certKeyEnabled}
-					<Button
-						type="button"
-						size="sm"
-						aria-pressed={domain === 'certs'}
-						variant={domain === 'certs' ? 'default' : 'outline'}
-						onclick={() => switchDomain('certs')}
-					>
-						Certs
-					</Button>
-					<Button
-						type="button"
-						size="sm"
-						aria-pressed={domain === 'keys'}
-						variant={domain === 'keys' ? 'default' : 'outline'}
-						onclick={() => switchDomain('keys')}
-					>
-						Keys
-					</Button>
-				{/if}
-			</div>
 
 			{#if domain === 'certs' || domain === 'keys'}
 				{#key `${selectedVault.id}:${domain}`}
@@ -530,458 +786,470 @@
 						{onunauthorized}
 					/>
 				{/key}
-			{:else}
-				<div class="flex flex-wrap items-center gap-2">
-					<div class="flex gap-1.5" role="group" aria-label="View mode">
-						<Button
-							type="button"
-							size="sm"
-							aria-pressed={viewMode === 'tree'}
-							variant={viewMode === 'tree' ? 'default' : 'outline'}
-							onclick={() => (viewMode = 'tree')}
-						>
-							Tree
-						</Button>
-						<Button
-							type="button"
-							size="sm"
-							aria-pressed={viewMode === 'flat'}
-							variant={viewMode === 'flat' ? 'default' : 'outline'}
-							onclick={() => (viewMode = 'flat')}
-						>
-							Flat key/value
-						</Button>
-					</div>
-					<form
-						class="flex min-w-0 flex-1 flex-wrap items-center gap-2"
-						onsubmit={(event) => event.preventDefault()}
+			{:else if viewMode === 'tree'}
+				<div class="grid min-w-0 gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
+					<aside
+						class="flex min-w-0 flex-col gap-2 self-start rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card p-2"
+						aria-label="Folders"
 					>
-						<label class="sr-only" for="workspace-filter">Filter items</label>
-						<Input
-							id="workspace-filter"
-							bind:value={filterText}
-							placeholder="Filter by key, type, or tag"
-							class="min-w-40 flex-1"
-						/>
-						<label class="flex items-center gap-1.5 text-xs text-muted-foreground">
-							<input
-								type="checkbox"
-								checked={includeDeleted}
-								onchange={(event) => {
-									includeDeleted = event.currentTarget.checked;
-									void loadItems();
-								}}
-							/>
-							Include trashed
-						</label>
-					</form>
-				</div>
-
-				{#if itemsError}
-					<p class="text-sm text-destructive" role="alert">{itemsError}</p>
-				{/if}
-				{#if templatesError}
-					<p class="text-sm text-destructive" role="alert">{templatesError}</p>
-				{/if}
-				{#if groupError}
-					<p class="text-sm text-destructive" role="alert">{groupError}</p>
-				{/if}
-
-				{#if formMode !== 'closed'}
-					{#key formMode === 'edit' ? `edit-${editDetail?.secret.id}-${editDetail?.secret.row_version}` : `create-${selectedVault.id}-${viewMode}-${selectedGroupId ?? 'root'}`}
-						<SecretForm
-							vaultId={selectedVault.id}
-							vaultSlug={selectedVault.slug}
-							{viewMode}
-							{groups}
-							{groupTree}
-							items={secretsAll}
-							{templates}
-							initialGroupId={selectedGroupId}
-							editDetail={formMode === 'edit' ? editDetail : null}
-							vaultEncryptionMode={selectedVault.encryption_mode}
-							onclose={() => {
-								formMode = 'closed';
-								editDetail = null;
-							}}
-							onsaved={(saved: SecretSummaryDto, isNew: boolean) =>
-								void handleSecretSaved(saved, isNew)}
-							{onlocked}
-							{onunauthorized}
-						/>
-					{/key}
-				{/if}
-
-				<div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(260px,360px)_1fr]">
-					<div class="min-w-0">
-						{#if viewMode === 'tree'}
-							<div class="flex flex-col gap-2 border-b border-border pb-3">
-								<h3 class="text-sm font-semibold">Groups</h3>
-								<form class="flex flex-wrap items-end gap-2" onsubmit={handleCreateGroup}>
-									<div class="flex min-w-40 flex-1 flex-col gap-1">
-										<label for="new-group-name" class="text-xs font-medium">New group name</label>
-										<Input
-											id="new-group-name"
-											bind:value={newGroupName}
-											placeholder="api"
-											disabled={groupBusy}
-										/>
-									</div>
-									<div class="flex min-w-40 flex-col gap-1">
-										<label for="new-group-parent" class="text-xs font-medium">Parent</label>
-										<select
-											id="new-group-parent"
-											class={selectClass}
-											bind:value={newGroupParent}
-											disabled={groupBusy}
-										>
-											<option value="">Root</option>
-											{#each groups as group (group.id)}
-												<option value={group.id}>{group.full_prefix}</option>
-											{/each}
-										</select>
-									</div>
-									<Button type="submit" size="sm" variant="outline" disabled={groupBusy}>
-										Create group
-									</Button>
-								</form>
-							</div>
-
-							<div class="py-2" aria-label="Group tree">
+						<div class="flex items-center justify-between gap-2 border-b border-border pb-2">
+							<h3 class="text-sm font-semibold">Folders</h3>
+							<Button
+								type="button"
+								size="icon-xs"
+								variant="ghost"
+								aria-label="New group"
+								onclick={() => openCreateGroup(selectedGroupId)}
+							>
+								<Plus class="size-3.5" aria-hidden="true" />
+							</Button>
+						</div>
+						<div class="flex max-h-[60vh] min-w-0 flex-col gap-0.5 overflow-y-auto py-1">
+							<div
+								class="flex items-center gap-1 rounded-md px-1 py-0.5"
+								class:bg-muted={selectedGroupId === null}
+							>
+								<button
+									type="button"
+									aria-label={rootExpanded
+										? `Collapse ${selectedVault.name}`
+										: `Expand ${selectedVault.name}`}
+									aria-expanded={rootExpanded}
+									class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+									onclick={() => (rootExpanded = !rootExpanded)}
+								>
+									{#if rootExpanded}
+										<ChevronDown class="size-3.5" aria-hidden="true" />
+									{:else}
+										<ChevronRight class="size-3.5" aria-hidden="true" />
+									{/if}
+								</button>
 								<button
 									type="button"
 									aria-current={selectedGroupId === null ? 'true' : undefined}
-									class="rounded-md px-2 py-1 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									class:bg-muted={selectedGroupId === null}
+									class="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 									class:font-semibold={selectedGroupId === null}
 									onclick={() => (selectedGroupId = null)}
 								>
-									Root ({filteredSecrets.filter((s) => s.group_id === null).length})
+									{#if rootExpanded}
+										<FolderOpen class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+									{:else}
+										<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+									{/if}
+									<span class="truncate">{selectedVault.name}</span>
+									<span class="ml-auto shrink-0 text-xs font-normal text-muted-foreground">
+										{rootCount}
+									</span>
 								</button>
+							</div>
+							{#if rootExpanded}
 								{#each visibleGroupRows as row (row.node.group_id ?? row.node.full_prefix)}
 									{@const group = groupById(row.node.group_id)}
-									<div
-										class="flex flex-col gap-1 py-0.5"
-										style={`padding-left: ${row.depth * 16}px`}
-									>
-										<div class="flex flex-wrap items-center gap-1">
-											{#if row.node.children.length > 0 && row.node.group_id}
+									{#if group}
+										{@const expanded = expandedGroups.has(group.id)}
+										<div
+											class="flex items-center gap-1 rounded-md py-0.5"
+											class:bg-muted={selectedGroupId === group.id}
+											style={`padding-left: ${(row.depth + 1) * 14 + 4}px`}
+										>
+											{#if row.node.children.length > 0}
 												<button
 													type="button"
-													aria-label={`${expandedGroups.has(row.node.group_id) ? 'Collapse' : 'Expand'} ${row.node.name}`}
-													aria-expanded={expandedGroups.has(row.node.group_id)}
-													class="rounded p-0.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-													onclick={() =>
-														row.node.group_id &&
-														(expandedGroups = toggleGroup(expandedGroups, row.node.group_id))}
+													aria-label={`${expanded ? 'Collapse' : 'Expand'} ${group.name}`}
+													aria-expanded={expanded}
+													class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+													onclick={() => (expandedGroups = toggleGroup(expandedGroups, group.id))}
 												>
-													{#if expandedGroups.has(row.node.group_id ?? '')}
-														<ChevronDown class="size-4" />
+													{#if expanded}
+														<ChevronDown class="size-3.5" aria-hidden="true" />
 													{:else}
-														<ChevronRight class="size-4" />
+														<ChevronRight class="size-3.5" aria-hidden="true" />
 													{/if}
 												</button>
+											{:else}
+												<span class="size-5 shrink-0" aria-hidden="true"></span>
 											{/if}
 											<button
 												type="button"
-												aria-current={selectedGroupId === row.node.group_id ? 'true' : undefined}
-												class="rounded-md px-2 py-1 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-												class:bg-muted={selectedGroupId === row.node.group_id}
-												class:font-semibold={selectedGroupId === row.node.group_id}
-												onclick={() => (selectedGroupId = row.node.group_id)}
+												aria-current={selectedGroupId === group.id ? 'true' : undefined}
+												class="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+												class:font-semibold={selectedGroupId === group.id}
+												onclick={() => (selectedGroupId = group.id)}
 											>
-												{row.node.name} ({row.node.count})
+												<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+												<span class="truncate">{row.node.name}</span>
+												<span class="ml-auto shrink-0 text-xs font-normal text-muted-foreground">
+													{row.node.count}
+												</span>
 											</button>
-											{#if group && selectedGroupId === group.id}
-												<Button
-													type="button"
-													size="xs"
-													variant="ghost"
-													disabled={groupBusy}
-													onclick={() => startEditGroup(group)}
+											<DropdownMenu.Root>
+												<DropdownMenu.Trigger
+													class="size-6 shrink-0 text-muted-foreground"
+													aria-label={`Actions for ${group.name}`}
 												>
-													Edit
-												</Button>
-												<Button
-													type="button"
-													size="xs"
-													variant="ghost"
-													aria-label={`Move ${group.name} up`}
-													disabled={groupBusy ||
-														siblingsOf(group.parent_id).findIndex(
-															(sibling) => sibling.id === group.id
-														) <= 0}
-													onclick={() => void moveGroup(group, -1)}
-												>
-													Up
-												</Button>
-												<Button
-													type="button"
-													size="xs"
-													variant="ghost"
-													aria-label={`Move ${group.name} down`}
-													disabled={groupBusy ||
-														siblingsOf(group.parent_id).findIndex(
-															(sibling) => sibling.id === group.id
-														) >=
-															siblingsOf(group.parent_id).length - 1}
-													onclick={() => void moveGroup(group, 1)}
-												>
-													Down
-												</Button>
-												{#if confirmDeleteGroupId === group.id}
-													<Button
-														type="button"
-														size="xs"
-														variant="destructive"
-														disabled={groupBusy}
-														onclick={() => void handleDeleteGroup(group)}
+													<Ellipsis class="size-3.5" aria-hidden="true" />
+												</DropdownMenu.Trigger>
+												<DropdownMenu.Content align="end">
+													<DropdownMenu.Item onSelect={() => openCreateGroup(group.id)}>
+														<FolderPlus aria-hidden="true" /> New subgroup
+													</DropdownMenu.Item>
+													<DropdownMenu.Item onSelect={() => openEditGroup(group)}>
+														<Pencil aria-hidden="true" /> Edit group
+													</DropdownMenu.Item>
+													<DropdownMenu.Item
+														disabled={groupBusy || !canMoveGroup(group, -1)}
+														onSelect={() => void moveGroup(group, -1)}
 													>
-														Confirm delete
-													</Button>
-													<Button
-														type="button"
-														size="xs"
-														variant="ghost"
-														disabled={groupBusy}
-														onclick={() => (confirmDeleteGroupId = null)}
+														<ArrowUp aria-hidden="true" /> Move up
+													</DropdownMenu.Item>
+													<DropdownMenu.Item
+														disabled={groupBusy || !canMoveGroup(group, 1)}
+														onSelect={() => void moveGroup(group, 1)}
 													>
-														Cancel
-													</Button>
-												{:else}
-													<Button
-														type="button"
-														size="xs"
-														variant="ghost"
-														class="text-destructive"
-														disabled={groupBusy}
-														onclick={() => (confirmDeleteGroupId = group.id)}
+														<ArrowDown aria-hidden="true" /> Move down
+													</DropdownMenu.Item>
+													<DropdownMenu.Separator />
+													<DropdownMenu.Item
+														class="text-destructive data-[highlighted]:bg-destructive/10"
+														onSelect={() => openDeleteGroup(group)}
 													>
-														Delete
-													</Button>
-												{/if}
-											{/if}
+														<Trash2 aria-hidden="true" /> Delete group
+													</DropdownMenu.Item>
+												</DropdownMenu.Content>
+											</DropdownMenu.Root>
 										</div>
-										{#if group && editingGroupId === group.id}
-											<form
-												class="flex flex-col gap-2 pl-6"
-												onsubmit={(event) => {
-													event.preventDefault();
-													void handleSaveGroup(group);
-												}}
-											>
-												<div class="flex flex-col gap-1">
-													<label for="edit-group-name-{group.id}" class="text-xs font-medium">
-														Name
-													</label>
-													<Input
-														id="edit-group-name-{group.id}"
-														bind:value={editGroupName}
-														disabled={groupBusy}
-													/>
-												</div>
-												<div class="flex flex-col gap-1">
-													<label for="edit-group-slug-{group.id}" class="text-xs font-medium">
-														Slug
-													</label>
-													<Input
-														id="edit-group-slug-{group.id}"
-														bind:value={editGroupSlug}
-														class="font-mono text-xs"
-														disabled={groupBusy}
-													/>
-												</div>
-												<div class="flex flex-col gap-1">
-													<label for="edit-group-parent-{group.id}" class="text-xs font-medium">
-														Parent
-													</label>
-													<select
-														id="edit-group-parent-{group.id}"
-														class={selectClass}
-														bind:value={editGroupParent}
-														disabled={groupBusy}
-													>
-														<option value="">Root</option>
-														{#each groups as candidate (candidate.id)}
-															{#if candidate.id !== group.id}
-																<option value={candidate.id}>{candidate.full_prefix}</option>
-															{/if}
-														{/each}
-													</select>
-												</div>
-												<div class="flex gap-2">
-													<Button type="submit" size="xs" disabled={groupBusy}>Save group</Button>
-													<Button
-														type="button"
-														size="xs"
-														variant="ghost"
-														disabled={groupBusy}
-														onclick={() => (editingGroupId = null)}
-													>
-														Cancel
-													</Button>
-												</div>
-											</form>
-										{/if}
-									</div>
+									{/if}
 								{/each}
+							{/if}
+						</div>
+					</aside>
+
+					<div class="flex min-w-0 flex-col gap-2">
+						{@render explorerHeader(true)}
+						{#if loadingItems}
+							<p class="text-sm text-muted-foreground">Loading items…</p>
+						{:else if treeSecrets.length === 0}
+							<p class="text-sm text-muted-foreground">
+								{filterText.trim() !== '' ? 'No matching items.' : 'No items in this folder.'}
+							</p>
+						{:else}
+							<div
+								class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+							>
+								<Table.Root>
+									<Table.Header>
+										<Table.Row>
+											<Table.Head>Name</Table.Head>
+											<Table.Head>Type</Table.Head>
+											<Table.Head>Metadata</Table.Head>
+											<Table.Head>Status</Table.Head>
+										</Table.Row>
+									</Table.Header>
+									<Table.Body>
+										{#each treeSecrets as secret (secret.id)}
+											<Table.Row>
+												<Table.Cell>
+													<button
+														type="button"
+														class="rounded-sm text-left text-sm font-medium hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+														onclick={() => selectSecret(secret.id)}
+													>
+														{secret.leaf_key}
+													</button>
+													{#if filterText.trim() !== ''}
+														<span class="block font-mono text-[11px] text-muted-foreground">
+															{flatKeyForSecret(secret, groups)}
+														</span>
+													{/if}
+												</Table.Cell>
+												<Table.Cell class="text-xs text-muted-foreground">
+													{templateName(secret)}
+												</Table.Cell>
+												<Table.Cell class="max-w-72 text-xs text-muted-foreground">
+													{#if secret.username || secret.tags.length > 0}
+														<span class="break-all">
+															{[
+																secret.username ?? '',
+																...secret.tags.map((tag) => `${tag.key}=${tag.value}`)
+															]
+																.filter((part) => part !== '')
+																.join(' ')}
+														</span>
+													{:else}
+														<span aria-hidden="true">—</span>
+													{/if}
+												</Table.Cell>
+												<Table.Cell>
+													{@render statusBadges(secret.deleted_at, secret.disabled)}
+												</Table.Cell>
+											</Table.Row>
+										{/each}
+									</Table.Body>
+								</Table.Root>
 							</div>
 						{/if}
-
-						<div class="border-t border-border pt-2">
-							<h3 class="pb-1 text-sm font-semibold">
-								{viewMode === 'tree' ? 'Items' : 'Items'} ({viewMode === 'tree'
-									? treeSecrets.length
-									: flatRows.length})
-							</h3>
-							{#if loadingItems}
-								<p class="text-xs text-muted-foreground">Loading items…</p>
-							{:else if viewMode === 'tree' && treeSecrets.length === 0}
-								<p class="text-xs text-muted-foreground">No items in this group.</p>
-							{:else if viewMode === 'flat' && flatRows.length === 0}
-								<p class="text-xs text-muted-foreground">No matching items.</p>
-							{:else if viewMode === 'tree'}
-								<ul class="flex min-w-0 flex-col divide-y divide-border">
-									{#each treeSecrets as secret (secret.id)}
-										<li>
-											<button
-												type="button"
-												aria-pressed={secret.id === selectedSecretId}
-												aria-current={secret.id === selectedSecretId ? 'true' : undefined}
-												class="flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-												class:bg-muted={secret.id === selectedSecretId}
-												onclick={() => selectSecret(secret.id)}
-											>
-												<span class="flex w-full items-center justify-between gap-2">
-													<span class="truncate text-sm font-medium">{secret.leaf_key}</span>
-													<span class="shrink-0 text-xs text-muted-foreground">
-														{templateName(secret)}
-													</span>
-												</span>
-												{#if secret.tags.length > 0 || secret.username}
-													<span class="truncate text-xs text-muted-foreground">
-														{[
-															secret.username ?? '',
-															...secret.tags.map((t) => `${t.key}=${t.value}`)
-														]
-															.filter((part) => part !== '')
-															.join(' ')}
-													</span>
-												{/if}
-												{#if filterText.trim() !== ''}
-													<span class="truncate font-mono text-xs text-muted-foreground">
-														{flatKeyForSecret(secret, groups)}
-													</span>
-												{/if}
-												{#if secret.deleted_at || secret.disabled}
-													<span class="flex flex-wrap gap-1">
-														{#if secret.deleted_at}
-															<span
-																class="rounded border border-destructive/40 px-1 text-[10px] text-destructive"
-															>
-																Trashed
-															</span>
-														{/if}
-														{#if secret.disabled}
-															<span
-																class="rounded border border-border px-1 text-[10px] text-muted-foreground"
-															>
-																Disabled
-															</span>
-														{/if}
-													</span>
-												{/if}
-											</button>
-										</li>
-									{/each}
-								</ul>
-							{:else}
-								<ul class="flex min-w-0 flex-col divide-y divide-border">
+					</div>
+				</div>
+			{:else}
+				<div class="flex min-w-0 flex-col gap-2">
+					{@render explorerHeader(false)}
+					{#if loadingItems}
+						<p class="text-sm text-muted-foreground">Loading items…</p>
+					{:else if flatRows.length === 0}
+						<p class="text-sm text-muted-foreground">No matching items.</p>
+					{:else}
+						<div
+							class="overflow-hidden rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card"
+						>
+							<Table.Root>
+								<Table.Header>
+									<Table.Row>
+										<Table.Head>Name</Table.Head>
+										<Table.Head>Type</Table.Head>
+										<Table.Head>Metadata</Table.Head>
+										<Table.Head>Status</Table.Head>
+									</Table.Row>
+								</Table.Header>
+								<Table.Body>
 									{#each flatRows as row (row.secret_id)}
-										<li>
-											<button
-												type="button"
-												aria-pressed={row.secret_id === selectedSecretId}
-												aria-current={row.secret_id === selectedSecretId ? 'true' : undefined}
-												class="flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-2 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-												class:bg-muted={row.secret_id === selectedSecretId}
-												onclick={() => selectSecret(row.secret_id)}
-											>
-												<span class="flex w-full items-center justify-between gap-2">
-													<code class="truncate font-mono text-sm">{row.key}</code>
-													<span class="shrink-0 text-xs text-muted-foreground">
-														{templates.find((t) => t.secret_type === row.secret_type)
-															?.display_name ?? humanize(row.secret_type)}
-													</span>
-												</span>
-												{#if row.tags.length > 0 || row.username}
-													<span class="truncate text-xs text-muted-foreground">
+										<Table.Row>
+											<Table.Cell>
+												<button
+													type="button"
+													class="rounded-sm text-left hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+													onclick={() => selectSecret(row.secret_id)}
+												>
+													<code class="font-mono text-xs">{row.key}</code>
+												</button>
+											</Table.Cell>
+											<Table.Cell class="text-xs text-muted-foreground">
+												{templates.find((template) => template.secret_type === row.secret_type)
+													?.display_name ?? humanize(row.secret_type)}
+											</Table.Cell>
+											<Table.Cell class="max-w-72 text-xs text-muted-foreground">
+												{#if row.username || row.tags.length > 0}
+													<span class="break-all">
 														{[row.username ?? '', ...row.tags]
 															.filter((part) => part !== '')
 															.join(' ')}
 													</span>
+												{:else}
+													<span aria-hidden="true">—</span>
 												{/if}
-												{#if row.deleted_at || row.disabled}
-													<span class="flex flex-wrap gap-1">
-														{#if row.deleted_at}
-															<span
-																class="rounded border border-destructive/40 px-1 text-[10px] text-destructive"
-															>
-																Trashed
-															</span>
-														{/if}
-														{#if row.disabled}
-															<span
-																class="rounded border border-border px-1 text-[10px] text-muted-foreground"
-															>
-																Disabled
-															</span>
-														{/if}
-													</span>
-												{/if}
-											</button>
-										</li>
+											</Table.Cell>
+											<Table.Cell>
+												{@render statusBadges(row.deleted_at, row.disabled)}
+											</Table.Cell>
+										</Table.Row>
 									{/each}
-								</ul>
-							{/if}
+								</Table.Body>
+							</Table.Root>
 						</div>
-					</div>
-
-					<div class="min-w-0">
-						{#if selectedSecret}
-							{#key `${selectedVault.id}:${selectedSecret.id}:${selectedSecret.row_version}`}
-								<SecretDetailPanel
-									vaultId={selectedVault.id}
-									vaultSlug={selectedVault.slug}
-									secretSummary={selectedSecret}
-									{groups}
-									{templates}
-									{flavor}
-									vaultEncryptionMode={selectedVault.encryption_mode}
-									{mePrincipalId}
-									onedit={openEdit}
-									{onannounce}
-									onmutated={(msg: string) => {
-										onannounce(msg);
-										void loadItems();
-									}}
-									ondeleted={(msg: string) => {
-										onannounce(msg);
-										selectedSecretId = null;
-										void loadItems();
-									}}
-									{onlocked}
-									{onunauthorized}
-								/>
-							{/key}
-						{:else}
-							<p class="text-sm text-muted-foreground">
-								Select an item to view its fields, attachments, and version history.
-							</p>
-						{/if}
-					</div>
+					{/if}
 				</div>
 			{/if}
 		{/if}
-	</section>
-</div>
+	{/if}
+
+	{#if groupDialog === 'create' || groupDialog === 'edit'}
+		<Dialog.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeGroupDialog();
+			}}
+		>
+			<Dialog.Content class="sm:max-w-md">
+				<Dialog.Header>
+					<Dialog.Title>{groupDialog === 'edit' ? 'Edit group' : 'New group'}</Dialog.Title>
+					<Dialog.Description>
+						{groupDialog === 'edit'
+							? 'Update this folder.'
+							: `Create a folder in ${selectedVault?.name ?? 'this vault'}.`}
+					</Dialog.Description>
+				</Dialog.Header>
+				<form
+					class="flex flex-col gap-4"
+					onsubmit={(event) => {
+						if (groupDialog === 'edit') void handleSaveGroup(event);
+						else void handleCreateGroup(event);
+					}}
+				>
+					<div class="flex flex-col gap-1.5">
+						<Label for="group-name" class="text-xs">Name</Label>
+						<Input
+							id="group-name"
+							bind:value={groupName}
+							placeholder="api"
+							disabled={groupBusy}
+							required
+						/>
+					</div>
+					{#if groupDialog === 'edit'}
+						<div class="flex flex-col gap-1.5">
+							<Label for="group-slug" class="text-xs">Slug</Label>
+							<Input
+								id="group-slug"
+								bind:value={groupSlug}
+								class="font-mono text-xs"
+								disabled={groupBusy}
+							/>
+						</div>
+					{/if}
+					<div class="flex flex-col gap-1.5">
+						<Label for="group-parent" class="text-xs">Parent</Label>
+						<Select.Root
+							type="single"
+							value={groupParent}
+							onValueChange={(value: string) => {
+								if (value) groupParent = value;
+							}}
+							disabled={groupBusy}
+						>
+							<Select.Trigger id="group-parent" class="w-full">
+								<span class="truncate">{parentLabel(groupParent)}</span>
+							</Select.Trigger>
+							<Select.Content>
+								<Select.Item value={VAULT_PARENT} label={selectedVault?.name ?? 'Vault'}>
+									{selectedVault?.name ?? 'Vault'}
+								</Select.Item>
+								{#each groups as candidate (candidate.id)}
+									{#if groupDialog !== 'edit' || candidate.id !== groupTarget?.id}
+										<Select.Item value={candidate.id} label={candidate.full_prefix}>
+											{candidate.full_prefix}
+										</Select.Item>
+									{/if}
+								{/each}
+							</Select.Content>
+						</Select.Root>
+					</div>
+					{#if groupError}
+						<p class="text-sm text-destructive" role="alert">{groupError}</p>
+					{/if}
+					<Dialog.Footer>
+						<Button type="button" variant="outline" disabled={groupBusy} onclick={closeGroupDialog}>
+							Cancel
+						</Button>
+						<Button type="submit" disabled={groupBusy}>
+							{groupBusy
+								? groupDialog === 'edit'
+									? 'Saving…'
+									: 'Creating…'
+								: groupDialog === 'edit'
+									? 'Save group'
+									: 'Create group'}
+						</Button>
+					</Dialog.Footer>
+				</form>
+			</Dialog.Content>
+		</Dialog.Root>
+	{/if}
+
+	{#if groupDialog === 'delete' && groupTarget}
+		<Dialog.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeGroupDialog();
+			}}
+		>
+			<Dialog.Content class="sm:max-w-md">
+				<Dialog.Header>
+					<Dialog.Title>Delete group</Dialog.Title>
+					<Dialog.Description>Delete “{groupTarget.name}”?</Dialog.Description>
+				</Dialog.Header>
+				{#if groupError}
+					<p class="text-sm text-destructive" role="alert">{groupError}</p>
+				{/if}
+				<Dialog.Footer>
+					<Button type="button" variant="outline" disabled={groupBusy} onclick={closeGroupDialog}>
+						Cancel
+					</Button>
+					<Button
+						type="button"
+						variant="destructive"
+						disabled={groupBusy}
+						onclick={() => void handleDeleteGroup()}
+					>
+						{groupBusy ? 'Deleting…' : 'Delete group'}
+					</Button>
+				</Dialog.Footer>
+			</Dialog.Content>
+		</Dialog.Root>
+	{/if}
+
+	{#if selectedSecret && selectedVault}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeDetail();
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header class="sr-only">
+					<Sheet.Title>{selectedSecret.leaf_key}</Sheet.Title>
+				</Sheet.Header>
+				{#key `${selectedVault.id}:${selectedSecret.id}:${selectedSecret.row_version}`}
+					<SecretDetailPanel
+						vaultId={selectedVault.id}
+						vaultSlug={selectedVault.slug}
+						secretSummary={selectedSecret}
+						{groups}
+						{templates}
+						{flavor}
+						vaultEncryptionMode={selectedVault.encryption_mode}
+						{mePrincipalId}
+						onedit={openEdit}
+						{onannounce}
+						onmutated={(message: string) => {
+							onannounce(message);
+							void loadItems();
+						}}
+						ondeleted={(message: string) => {
+							onannounce(message);
+							selectedSecretId = null;
+							void loadItems();
+						}}
+						{onlocked}
+						{onunauthorized}
+					/>
+				{/key}
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+
+	{#if formMode !== 'closed' && selectedVault}
+		<Sheet.Root
+			open={true}
+			onOpenChange={(open: boolean) => {
+				if (!open) closeForm();
+			}}
+		>
+			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+				<Sheet.Header class="sr-only">
+					<Sheet.Title>
+						{formMode === 'edit' ? `Edit ${editDetail?.secret.leaf_key ?? 'item'}` : 'New item'}
+					</Sheet.Title>
+				</Sheet.Header>
+				{#key formMode === 'edit' ? `edit-${editDetail?.secret.id}-${editDetail?.secret.row_version}` : `create-${selectedVault.id}-${viewMode}-${selectedGroupId ?? 'vault'}`}
+					<SecretForm
+						vaultId={selectedVault.id}
+						vaultSlug={selectedVault.slug}
+						vaultName={selectedVault.name}
+						{viewMode}
+						{groups}
+						{groupTree}
+						items={secretsAll}
+						{templates}
+						initialGroupId={selectedGroupId}
+						editDetail={formMode === 'edit' ? editDetail : null}
+						vaultEncryptionMode={selectedVault.encryption_mode}
+						onclose={closeForm}
+						onsaved={(saved: SecretSummaryDto, isNew: boolean) =>
+							void handleSecretSaved(saved, isNew)}
+						{onlocked}
+						{onunauthorized}
+					/>
+				{/key}
+			</Sheet.Content>
+		</Sheet.Root>
+	{/if}
+</section>
