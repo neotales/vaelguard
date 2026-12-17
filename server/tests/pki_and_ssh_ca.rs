@@ -1797,7 +1797,8 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
             StatusCode::OK,
         )
         .await;
-    assert_eq!(rotation["rotated_slots"], 1);
+    // Admin + three sign-up Personal vaults, plus the `native` vault slot.
+    assert_eq!(rotation["rotated_slots"], 5);
     assert_eq!(rotation["kek_id"], "kek-v2");
     for ca in ext.pki().list::<PkiCa>(tenant_id, None).await.unwrap() {
         assert_eq!(ca.kek_id, "kek-v2");

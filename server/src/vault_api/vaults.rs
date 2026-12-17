@@ -219,6 +219,11 @@ pub(super) async fn list_vaults(
     if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
+    if caller.principal_kind == ActorKind::User
+        && let Err(err) = super::ensure_default_personal_vault(&state, caller.user_id).await
+    {
+        return map_store_error(err);
+    }
     let vaults = match state.vault_store.list_vaults(caller.scope_id).await {
         Ok(v) => v,
         Err(err) => return map_store_error(err),

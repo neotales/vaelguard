@@ -649,6 +649,10 @@ pub(super) async fn vaelspire_callback(
     {
         return redirect("vaelspire_failed");
     }
+    let principal_id = verifier.caller(&claims, state.tenant_id).user_id;
+    if let Err(err) = crate::vault_api::ensure_default_personal_vault(&state, principal_id).await {
+        tracing::warn!(error = ?err, "personal vault bootstrap failed after vaelspire sign-in");
+    }
     let mut raw = [0u8; 32];
     if getrandom::fill(&mut raw).is_err() {
         return redirect("vaelspire_failed");
@@ -1127,11 +1131,19 @@ pub(super) async fn create_user(
         .sign_up(state.tenant_id, &body.email, &hash, Timestamp::now_utc())
         .await
     {
-        Ok(user) => (
-            StatusCode::CREATED,
-            Json(json!({ "user": { "id": user.id.to_string(), "email": user.email } })),
-        )
-            .into_response(),
+        Ok(user) => {
+            if let Ok(principal_id) = vaelguard_core::Id::parse_str(&user.id.to_string())
+                && let Err(err) =
+                    crate::vault_api::ensure_default_personal_vault(&state, principal_id).await
+            {
+                tracing::warn!(error = ?err, "personal vault bootstrap failed after sign-up");
+            }
+            (
+                StatusCode::CREATED,
+                Json(json!({ "user": { "id": user.id.to_string(), "email": user.email } })),
+            )
+                .into_response()
+        }
         Err(error) => auth_error(error),
     }
 }

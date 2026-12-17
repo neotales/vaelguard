@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes};
+use vaelguard_core::{Id, KeyBytes, PrincipalKind};
 use vaelguard_remote::{
     KdbxBundle, KdbxCredentialsInput, KdbxEntry, SecretBytes, export_bytes, import_bytes,
     server_limits,
@@ -212,14 +212,15 @@ async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisi
     let state = &built.vault_state;
     // Mark 2: KEK slots and KDBX blobs are keyed by scope_id.
     let tenant = state.scope_id;
-    assert_eq!(
-        state
-            .vault_store
-            .list_server_kek_slots(tenant)
-            .await
-            .unwrap(),
-        []
-    );
+    let slots = state
+        .vault_store
+        .list_server_kek_slots(tenant)
+        .await
+        .unwrap();
+    // Startup bootstrap adds one Personal vault server-KEK slot; KDBX rows stay separate.
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].principal_kind, PrincipalKind::ServerKek);
+    assert!(slots[0].revoked_at.is_none());
     assert!(!state.ext.pki().has_ca_keys().await.unwrap());
     let blobs = state.ext.remote_blobs();
     let deleted = blobs.get(tenant, "deleted").await.unwrap();
@@ -315,7 +316,8 @@ async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisi
     let rotated = admin.req(Method::POST, "/api/v1/system/rotate-kek",
         json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek.v2"}),
         StatusCode::OK).await;
-    assert_eq!(rotated["rotated_slots"], 0);
+    // Startup bootstrap adds one Personal vault server-KEK slot beside the KDBX rows.
+    assert_eq!(rotated["rotated_slots"], 1);
     let rotated_row = blobs.get(tenant, "database").await.unwrap();
     assert_eq!(rotated_row.row_version, row.row_version + 1);
     assert_ne!(rotated_row.blob_cipher, row.blob_cipher);

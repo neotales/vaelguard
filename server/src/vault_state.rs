@@ -124,6 +124,8 @@ pub struct VaultServerState {
     pub backends: Arc<BackendRegistry>,
     /// Outbound agent credential-injection HTTP proxy configuration.
     pub agent_proxy: AgentProxySettings,
+    /// Serializes default Personal vault bootstrap so one user is never double-provisioned.
+    pub personal_vault_lock: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -232,6 +234,7 @@ impl VaultServerState {
             passkey_lock: Arc::new(Mutex::new(())),
             backends,
             agent_proxy,
+            personal_vault_lock: Arc::new(Mutex::new(())),
         }
     }
 

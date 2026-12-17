@@ -202,7 +202,8 @@ async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
     assert_eq!(resp.status(), StatusCode::OK);
     let rot_json = body_json(resp).await;
     assert_eq!(rot_json["kek_id"], "kek-v2");
-    assert_eq!(rot_json["rotated_slots"], 1);
+    // Unlock also bootstraps the caller's Personal vault (one server-KEK slot).
+    assert_eq!(rot_json["rotated_slots"], 2);
 
     let reveal = admin
         .post(

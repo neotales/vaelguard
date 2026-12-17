@@ -12,7 +12,7 @@ use vaelguard_access::{
 };
 use vaelguard_core::{
     ActorKind, FieldKey, Id, SecretKey, SecretTemplateManifest, Vault, VaultCapability,
-    VaultSecret, VaultSecretTag, VaultStore, VgSelector,
+    VaultSecret, VaultSecretTag, VaultStore, VgAuthority, VgSelector, VgUri,
 };
 
 pub(super) struct PolicySnapshot {
@@ -248,10 +248,9 @@ pub(super) fn native_request(
         format!("slug:{}", vault.slug.as_str()),
     ];
     if let Some(key) = &secret_key {
-        targets.push(format!(
-            "vg://{vault_slug}/{key}",
-            vault_slug = vault.slug.as_str()
-        ));
+        // Canonical percent-encoding: raw spaces fail `VgUri::parse` and fail closed.
+        let uri = VgUri::new(VgAuthority::Vault(vault.slug.clone()), key.clone(), None);
+        targets.push(uri.to_string());
     }
     AccessRequest {
         targets,

@@ -1000,6 +1000,21 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             "VAELGUARD_VAULT_KEK failed verification against existing vault key slots",
         ));
     }
+    if vault_state.lock_key.read().await.is_some() {
+        let members = vault_state
+            .vault_store
+            .list_members(scope_id, false)
+            .await
+            .map_err(|_| StartupError::Query)?;
+        for member in members {
+            if member.state != MemberState::Active {
+                continue;
+            }
+            crate::vault_api::ensure_default_personal_vault(&vault_state, member.principal_id)
+                .await
+                .map_err(|_| StartupError::Query)?;
+        }
+    }
 
     let config_bridge = build_config_bridge(&settings, opened.db_mode, opened.auth_dialect);
 

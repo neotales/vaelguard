@@ -535,7 +535,8 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
             StatusCode::OK,
         )
         .await;
-    assert_eq!(rotated["rotated_slots"], 0);
+    // Startup bootstrap adds one Personal vault server-KEK slot; wrap rows are separate.
+    assert_eq!(rotated["rotated_slots"], 1);
     {
         let mut db = state.ext.pool.acquire_async().await.unwrap();
         let row = db

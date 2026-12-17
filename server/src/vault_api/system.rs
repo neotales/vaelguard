@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use vaelguard_core::api::{UnlockRequestDto, WireSecretText};
-use vaelguard_core::{AuditOutcome, VaultStore};
+use vaelguard_core::{ActorKind, AuditOutcome, VaultStore};
 
 use crate::quorum::{
     QuorumError, QuorumSubmission, derive_quorum_mac_key, parse_quorum_share_authenticated,
@@ -97,7 +97,12 @@ pub(super) async fn post_system_unlock(
     };
 
     match state.unlock(kek_id, candidate, &caller).await {
-        Ok(()) => Json(state.system_status().await).into_response(),
+        Ok(()) => {
+            if let Err(resp) = bootstrap_unlocker(&state, &caller).await {
+                return resp;
+            }
+            Json(state.system_status().await).into_response()
+        }
         Err(UnlockError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
         Err(UnlockError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unlock_key"),
         Err(UnlockError::Internal) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
@@ -389,14 +394,19 @@ pub(super) async fn post_system_quorum_share(
         } => {
             let kek_id = req.kek_id.unwrap_or_else(|| DEFAULT_KEK_ID.to_owned());
             match state.unlock(kek_id.clone(), kek, &caller).await {
-                Ok(()) => Json(json!({
-                    "unlocked": true,
-                    "quorum_epoch_id": quorum_epoch_id,
-                    "received": threshold,
-                    "threshold": threshold,
-                    "kek_id": kek_id,
-                }))
-                .into_response(),
+                Ok(()) => {
+                    if let Err(resp) = bootstrap_unlocker(&state, &caller).await {
+                        return resp;
+                    }
+                    Json(json!({
+                        "unlocked": true,
+                        "quorum_epoch_id": quorum_epoch_id,
+                        "received": threshold,
+                        "threshold": threshold,
+                        "kek_id": kek_id,
+                    }))
+                    .into_response()
+                }
                 Err(UnlockError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
                 Err(UnlockError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unlock_key"),
                 Err(UnlockError::Internal) => {
@@ -405,6 +415,18 @@ pub(super) async fn post_system_quorum_share(
             }
         }
     }
+}
+
+async fn bootstrap_unlocker(
+    state: &VaultServerState,
+    caller: &CallerContext,
+) -> Result<(), Response> {
+    if caller.principal_kind != ActorKind::User {
+        return Ok(());
+    }
+    crate::vault_api::ensure_default_personal_vault(state, caller.user_id)
+        .await
+        .map_err(map_store_error)
 }
 
 pub(super) async fn post_system_quorum_reset(

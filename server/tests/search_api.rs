@@ -414,15 +414,17 @@ async fn native_filters_facets_and_status_surfaces() {
         .await;
 
     let all = admin.search("").await;
-    assert_eq!(total(&all), 7, "{all}");
-    assert_eq!(facet(&all, "secret_types", "login"), 3);
+    // Includes the bootstrapped Personal vault sample login.
+    assert_eq!(total(&all), 8, "{all}");
+    assert_eq!(facet(&all, "secret_types", "login"), 4);
     assert_eq!(facet(&all, "secret_types", "ssh"), 1);
     assert_eq!(facet(&all, "secret_types", "api_key"), 1);
     assert_eq!(facet(&all, "secret_types", "cert"), 1);
     assert_eq!(facet(&all, "secret_types", "key"), 1);
     assert_eq!(facet(&all, "vaults", "alpha"), 5);
     assert_eq!(facet(&all, "vaults", "beta"), 2);
-    assert_eq!(facet(&all, "kinds", "secret"), 5);
+    assert_eq!(facet(&all, "vaults", "personal"), 1);
+    assert_eq!(facet(&all, "kinds", "secret"), 6);
     assert_eq!(facet(&all, "kinds", "cert"), 1);
     assert_eq!(facet(&all, "kinds", "key"), 1);
     assert_eq!(facet(&all, "tags", "env=prod"), 3);
@@ -443,8 +445,8 @@ async fn native_filters_facets_and_status_surfaces() {
     }
 
     let by_type = admin.search("?secret_type=login").await;
-    assert_eq!(total(&by_type), 3);
-    assert_eq!(facet(&by_type, "secret_types", "login"), 3);
+    assert_eq!(total(&by_type), 4);
+    assert_eq!(facet(&by_type, "secret_types", "login"), 4);
     let by_tag = admin.search("?tag=env%3Dprod").await;
     assert_eq!(total(&by_tag), 3);
     let mut keys = hit_keys(&by_tag);
@@ -462,7 +464,7 @@ async fn native_filters_facets_and_status_surfaces() {
     let by_group = admin.search("?group=prod").await;
     assert_eq!(total(&by_group), 1);
     assert_eq!(hit_keys(&by_group), ["prod/db-main"]);
-    assert_eq!(total(&admin.search("?group=root").await), 3);
+    assert_eq!(total(&admin.search("?group=root").await), 4);
     let by_group_id = admin.search(&format!("?group={staging_id}")).await;
     assert_eq!(total(&by_group_id), 1);
     assert_eq!(hit_keys(&by_group_id), ["staging/ssh-key"]);
@@ -471,21 +473,21 @@ async fn native_filters_facets_and_status_surfaces() {
     let by_q_user = admin.search("?q=ALICE").await;
     assert_eq!(total(&by_q_user), 1);
     assert_eq!(by_q_user["hits"][0]["matched_fields"], json!(["username"]));
-    assert_eq!(total(&admin.search("?kind=login").await), 3);
+    assert_eq!(total(&admin.search("?kind=login").await), 4);
     assert_eq!(total(&admin.search("?kind=cert").await), 1);
     assert_eq!(total(&admin.search("?kind=key").await), 1);
-    assert_eq!(total(&admin.search("?kind=secret").await), 5);
+    assert_eq!(total(&admin.search("?kind=secret").await), 6);
     assert_eq!(total(&admin.search("?vault=alpha").await), 5);
     assert_eq!(total(&admin.search(&format!("?vault={beta_id}")).await), 2);
     // A backend filter excludes native vaults; this boot mounts no remotes.
     assert_eq!(total(&admin.search("?backend=remote1").await), 0);
-    assert_eq!(total(&admin.search("?status=live").await), 7);
+    assert_eq!(total(&admin.search("?status=live").await), 8);
     assert_eq!(total(&admin.search("?status=disabled").await), 0);
 
     // Pagination truncates hits after facets/total are computed.
     let page = admin.search("?status=live&limit=2").await;
     assert_eq!(page["hits"].as_array().unwrap().len(), 2);
-    assert_eq!(total(&page), 7);
+    assert_eq!(total(&page), 8);
     assert_eq!(facet(&page, "vaults", "alpha"), 5);
 
     // Invalid queries fail closed.
@@ -558,7 +560,7 @@ async fn native_filters_facets_and_status_surfaces() {
         hit_keys(&admin.search("?status=trashed").await),
         ["trashed-item"]
     );
-    assert_eq!(total(&admin.search("?status=live").await), 8);
+    assert_eq!(total(&admin.search("?status=live").await), 9);
     assert_eq!(total(&admin.search("?vault=alpha&status=live").await), 6);
     let expiring = admin.search("?expiring_within_days=5").await;
     assert_eq!(hit_keys(&expiring), ["expiring-soon"]);

@@ -38,6 +38,7 @@ mod identity;
 mod jit;
 mod kdbx_transfer;
 mod member_shares;
+mod personal;
 mod pki;
 mod policies;
 mod remote_items;
@@ -50,6 +51,7 @@ mod wrap;
 
 pub use crate::vault_query::parse_composite_link_id;
 pub use jit::validate_jit_http_json;
+pub(crate) use personal::ensure_default_personal_vault;
 pub use pki::validate_pki_http_json;
 pub use remote_items::validate_upload_json;
 
