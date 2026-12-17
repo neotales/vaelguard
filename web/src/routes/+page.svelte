@@ -324,6 +324,17 @@
 		}
 	}
 
+	function acceptCreatedVault(vault: VaultDto) {
+		if (phase !== 'in' || systemStatus?.locked) return;
+		vaults = vaults.some((entry) => entry.id === vault.id)
+			? vaults.map((entry) => (entry.id === vault.id ? vault : entry))
+			: [...vaults, vault];
+		if (selectedVaultId !== vault.id) wipeShare();
+		searchEntry = null;
+		selectedVaultId = vault.id;
+		void loadVaultList();
+	}
+
 	async function loadVaultList() {
 		const gen = vaultListGen;
 		const req = ++vaultListReqSeq;
@@ -515,7 +526,7 @@
 	<title>vaelguard</title>
 </svelte:head>
 
-<div class="min-h-screen bg-background text-foreground">
+<div class="min-h-screen bg-background text-foreground lg:flex lg:h-dvh lg:flex-col">
 	<HeaderBar
 		{health}
 		{me}
@@ -531,7 +542,7 @@
 		onsignout={() => void handleSignOut()}
 	/>
 
-	<main inert={locking || signingOut} class="flex w-full min-w-0 flex-col">
+	<main inert={locking || signingOut} class="flex w-full min-w-0 flex-col lg:min-h-0 lg:flex-1">
 		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
 
 		{#if shareToken || revealedShare}
@@ -717,7 +728,7 @@
 				/>
 			{/if}
 
-			<div class="flex min-w-0 flex-col lg:min-h-[calc(100vh-4rem)] lg:flex-row">
+			<div class="flex min-w-0 flex-col lg:min-h-0 lg:flex-1 lg:flex-row">
 				<div class="flex items-center gap-2 border-b border-border bg-card p-2 text-sm lg:hidden">
 					<span>Section</span>
 					<Select.Root
@@ -768,7 +779,7 @@
 						</div>
 					{/each}
 				</nav>
-				<div class="min-w-0 flex-1 p-4 sm:p-6">
+				<div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-4 sm:p-6">
 					{#if activeTab === 'vaults'}
 						<VaultWorkspace
 							initialSecretId={searchEntry?.secret_id ?? null}
@@ -787,6 +798,7 @@
 								searchEntry = null;
 								selectedVaultId = id;
 							}}
+							onvaultcreated={acceptCreatedVault}
 							onvaultschanged={() => void loadVaultList()}
 							onannounce={announce}
 							onlocked={handleLocked}

@@ -60,7 +60,7 @@
 	const themeItems = VAEL_THEMES.map((option) => ({ value: option.id, label: option.name }));
 </script>
 
-<header class="border-b border-border bg-card">
+<header class="shrink-0 border-b border-border bg-card">
 	<div class="flex w-full flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
 		<div class="flex items-center gap-2">
 			<DragonsGateMark class="size-6 text-primary" />

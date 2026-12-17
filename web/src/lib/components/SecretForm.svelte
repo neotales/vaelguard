@@ -7,8 +7,7 @@
 	 * groups. Sealed values (primary value, notes, sealed fields) are held in
 	 * SecretBuffers and wiped on cancel, submit, or destroy.
 	 */
-	import { onDestroy } from 'svelte';
-	import { untrack } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Checkbox } from '#lib/components/ui/checkbox/index.js';
@@ -35,6 +34,7 @@
 		updateSecret,
 		type CreateSecretInput,
 		type EncryptionMode,
+		type FieldValueRule,
 		type GroupDto,
 		type SecretDetailDto,
 		type SecretFieldInput,
@@ -54,6 +54,9 @@
 		groupTree: GroupTreeNode[];
 		items: SecretSummaryDto[];
 		templates: TemplateDto[];
+		loadingTemplates?: boolean;
+		templatesError?: string | null;
+		onretrytemplates?: () => void;
 		initialGroupId?: string | null;
 		editDetail?: SecretDetailDto | null;
 		vaultEncryptionMode?: EncryptionMode | null;
@@ -73,6 +76,9 @@
 		groupTree,
 		items,
 		templates,
+		loadingTemplates = false,
+		templatesError = null,
+		onretrytemplates,
 		initialGroupId = null,
 		editDetail = null,
 		vaultEncryptionMode = null,
@@ -277,16 +283,28 @@
 		}
 	});
 
-	const templateByIndex = (value: string): TemplateDto | null => {
-		const index = Number(value);
-		return Number.isInteger(index) ? (publishedTemplates[index] ?? null) : null;
-	};
-	const templateIndex = $derived.by(() => {
-		const current = template;
-		if (!current) return -1;
-		return publishedTemplates.findIndex(
-			(t) => t.secret_type === current.secret_type && t.revision === current.revision
-		);
+	function templateOptionValue(option: TemplateDto): string {
+		return `${option.secret_type}@${option.revision}`;
+	}
+	const templateItems = $derived(
+		publishedTemplates.map((option) => ({
+			value: templateOptionValue(option),
+			label: option.display_name
+		}))
+	);
+	const templateByValue = (value: string): TemplateDto | null =>
+		publishedTemplates.find((option) => templateOptionValue(option) === value) ?? null;
+
+	$effect(() => {
+		const available = publishedTemplates;
+		if (available.length === 0) return;
+		untrack(() => {
+			if (template !== null) return;
+			const next = initialTemplate();
+			if (!next) return;
+			template = next;
+			fieldRows = buildRows(next, editDetail);
+		});
 	});
 
 	const valueTargetField = $derived(template?.fields.find((f) => f.target === 'value') ?? null);
@@ -340,7 +358,7 @@
 	});
 
 	function handleTemplateChange(value: string) {
-		const next = templateByIndex(value);
+		const next = templateByValue(value);
 		if (!next || next === template) return;
 		const oldByKey = new Map(fieldRows.map((row) => [row.fieldKey, row]));
 		const transferred = new SvelteSet<SecretBuffer>();
@@ -414,6 +432,54 @@
 		fieldRows = fieldRows.filter((candidate) => candidate.id !== row.id);
 	}
 
+	function sshPublicKeyOptional(row: FieldRow): boolean {
+		return (
+			template?.secret_type === 'ssh' &&
+			row.fieldKey === 'public_key' &&
+			vaultEncryptionMode !== 'client_e2ee_double'
+		);
+	}
+
+	function rowRequired(row: FieldRow): boolean {
+		return row.required && !sshPublicKeyOptional(row);
+	}
+
+	function formatHint(
+		typeHint: FieldTypeHint | undefined,
+		rule: FieldValueRule | null | undefined,
+		fieldKey: string
+	): string {
+		if (rule === 'date_month_only') return 'YYYY-MM';
+		if (rule && typeof rule === 'object' && 'integer_range' in rule) {
+			const { min, max } = rule.integer_range;
+			if (fieldKey === 'port' || (min === 1 && max === 65_535)) return 'Port (1–65535)';
+			return `${min}–${max}`;
+		}
+		if (typeHint === 'date') return 'YYYY-MM-DD';
+		if (typeHint === 'number') {
+			if (template?.secret_type === 'credit_card' || template?.secret_type === 'bank_account') {
+				return 'Digits only';
+			}
+			return 'Number';
+		}
+		return '';
+	}
+
+	function fieldPlaceholder(row: FieldRow, keepStored: boolean): string {
+		if (sshPublicKeyOptional(row)) return 'Auto-derived from private key if empty';
+		if (keepStored) return 'Leave empty to keep the stored value';
+		const rule = template?.fields.find((field) => field.field_key === row.fieldKey)?.value_rule;
+		return formatHint(row.typeHint, rule, row.fieldKey);
+	}
+
+	const valuePlaceholder = $derived(
+		formatHint(
+			valueTargetField?.type_hint,
+			valueTargetField?.value_rule,
+			valueTargetField?.field_key ?? ''
+		)
+	);
+
 	function rowHasValue(row: FieldRow): boolean {
 		return row.encrypted
 			? row.sealedBuffer !== null && row.sealedBuffer.length > 0
@@ -431,7 +497,7 @@
 		fieldRows.forEach((row) => assertMandatorySealed(row));
 		fieldRows.forEach((row, index) => {
 			if (!rowHasValue(row)) {
-				if (row.required) throw new Error(`${row.label} is required.`);
+				if (rowRequired(row)) throw new Error(`${row.label} is required.`);
 				return;
 			}
 			out.push({
@@ -465,7 +531,7 @@
 					out.push({ action: 'set', field: base });
 				} else if (row.existingFieldId) {
 					out.push({ action: 'keep', field: { field_key: row.fieldKey } });
-				} else if (row.required) {
+				} else if (rowRequired(row)) {
 					throw new Error(`${row.label} is required.`);
 				}
 			} else if (row.fromTemplate || row.existingFieldId || row.plainValue !== '') {
@@ -610,23 +676,33 @@
 		<div class="grid gap-3 sm:grid-cols-2">
 			<div class="flex flex-col gap-1.5">
 				<Label for="{compId}-template" class="text-xs">Type</Label>
-				<Select.Root
-					type="single"
-					value={templateIndex >= 0 ? String(templateIndex) : ''}
-					onValueChange={(value: string) => handleTemplateChange(value)}
-					disabled={busy || isEditing || publishedTemplates.length === 0}
-				>
-					<Select.Trigger id="{compId}-template" class="w-full">
-						<span class="truncate">{template?.display_name ?? 'Select type'}</span>
-					</Select.Trigger>
-					<Select.Content>
-						{#each publishedTemplates as option, index (index)}
-							<Select.Item value={String(index)} label={option.display_name}>
-								{option.display_name}
-							</Select.Item>
-						{/each}
-					</Select.Content>
-				</Select.Root>
+				{#if loadingTemplates && publishedTemplates.length === 0}
+					<p class="text-xs text-muted-foreground">Loading types…</p>
+				{:else if templatesError && publishedTemplates.length === 0}
+					<p class="text-xs text-destructive" role="alert">{templatesError}</p>
+					<Button type="button" size="xs" variant="outline" onclick={() => onretrytemplates?.()}>
+						Retry
+					</Button>
+				{:else}
+					<Select.Root
+						type="single"
+						value={template ? templateOptionValue(template) : ''}
+						onValueChange={(value: string) => handleTemplateChange(value)}
+						items={templateItems}
+						disabled={busy || isEditing || publishedTemplates.length === 0}
+					>
+						<Select.Trigger id="{compId}-template" class="w-full">
+							<span class="truncate">{template?.display_name ?? 'Select type'}</span>
+						</Select.Trigger>
+						<Select.Content strategy="fixed">
+							{#each publishedTemplates as option (`${option.secret_type}:${option.revision}`)}
+								<Select.Item value={templateOptionValue(option)} label={option.display_name}>
+									{option.display_name}
+								</Select.Item>
+							{/each}
+						</Select.Content>
+					</Select.Root>
+				{/if}
 			</div>
 
 			{#if viewMode === 'tree'}
@@ -643,7 +719,7 @@
 						<Select.Trigger id="{compId}-group" class="w-full">
 							<span class="truncate">{selectedGroup?.full_prefix ?? vaultName}</span>
 						</Select.Trigger>
-						<Select.Content>
+						<Select.Content strategy="fixed">
 							<Select.Item value={VAULT_PARENT} label={vaultName}>{vaultName}</Select.Item>
 							{#each groups as group (group.id)}
 								<Select.Item value={group.id} label={group.full_prefix}>
@@ -704,7 +780,7 @@
 				rows={3}
 				spellcheck={false}
 				autocomplete="off"
-				placeholder={valueTargetField?.label ?? 'Value'}
+				placeholder={valuePlaceholder || (valueTargetField?.label ?? 'Value')}
 				disabled={busy}
 				oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
 					setValueBuffer(event.currentTarget.value)}
@@ -765,7 +841,7 @@
 					<div class="flex items-center justify-between gap-2">
 						<Label for="{compId}-field-{row.id}" class="text-xs">
 							{row.label}
-							{#if row.required}<span class="text-muted-foreground">(required)</span>{/if}
+							{#if rowRequired(row)}<span class="text-muted-foreground">(required)</span>{/if}
 							{#if row.encrypted}<span class="font-normal text-muted-foreground">
 									(sealed)
 								</span>{/if}
@@ -791,9 +867,7 @@
 								rows={3}
 								spellcheck={false}
 								autocomplete="off"
-								placeholder={isEditing && row.existingFieldId
-									? 'Leave empty to keep the stored value'
-									: ''}
+								placeholder={fieldPlaceholder(row, isEditing && Boolean(row.existingFieldId))}
 								disabled={busy}
 								oninput={(event: Event & { currentTarget: HTMLTextAreaElement }) =>
 									setRowBuffer(row, event.currentTarget.value)}
@@ -803,9 +877,7 @@
 								id="{compId}-field-{row.id}"
 								type="password"
 								autocomplete="off"
-								placeholder={isEditing && row.existingFieldId
-									? 'Leave empty to keep the stored value'
-									: ''}
+								placeholder={fieldPlaceholder(row, isEditing && Boolean(row.existingFieldId))}
 								disabled={busy}
 								oninput={(event: Event & { currentTarget: HTMLInputElement }) =>
 									setRowBuffer(row, event.currentTarget.value)}
@@ -819,12 +891,14 @@
 							spellcheck={false}
 							autocomplete="off"
 							bind:value={row.plainValue}
+							placeholder={fieldPlaceholder(row, false)}
 							disabled={busy}
 						/>
 					{:else}
 						<Input
 							id="{compId}-field-{row.id}"
 							bind:value={row.plainValue}
+							placeholder={fieldPlaceholder(row, false)}
 							type={row.typeHint === 'date'
 								? 'date'
 								: row.typeHint === 'number'

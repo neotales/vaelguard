@@ -12,6 +12,7 @@ import {
 	createSecret,
 	decodeBase64Text,
 	deleteSecret,
+	describeVaultError,
 	encodeWireSecretBytes,
 	encodeWireSecretText,
 	getCapabilities,
@@ -24,6 +25,7 @@ import {
 	updateCert,
 	updateKey,
 	updateSecret,
+	VaultApiError,
 	VAULT_CAPABILITIES,
 	wipeRevealedSecret,
 	wrapCreatedMemberShare,
@@ -500,4 +502,22 @@ void test('decodeBase64Text and revealed member share decode base64 leaf and pub
 	});
 	assert.equal(bare.leaf, undefined);
 	assert.equal(bare.public_blob, undefined);
+});
+
+void test('describeVaultError maps field and template validation codes', () => {
+	const expected: Record<string, string> = {
+		invalid_field_value: 'A field value is not valid for this type.',
+		invalid_address: 'The address is not valid.',
+		invalid_url: 'The URL is not valid.',
+		invalid_username: 'The username is not valid.',
+		invalid_tag: 'A tag is not valid. Use key=value form.',
+		invalid_name: 'The name is not valid.',
+		invalid_description: 'The description is not valid.',
+		invalid_ssh_private_key: 'The SSH private key is not valid.',
+		ssh_public_key_mismatch: 'The public key does not match the private key.',
+		template_retired: 'This type is retired and cannot be used for new items.'
+	};
+	for (const [code, message] of Object.entries(expected)) {
+		assert.equal(describeVaultError(new VaultApiError(400, code)), message);
+	}
 });
