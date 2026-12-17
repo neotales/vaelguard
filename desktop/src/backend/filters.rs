@@ -241,19 +241,38 @@ pub(crate) struct SearchMetadata {
     pub revoked: bool,
 }
 
-/// Group scoping filter for the sidebar tree (`All Items`, `Root (No Group)`, or specific group).
+/// Directory scope for the file-explorer tree.
+///
+/// The vault root ([`Self::RootOnly`]) is the default. [`Self::All`] remains
+/// for an explicit whole-vault match (Flat K/V, search, or
+/// [`Self::effective`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GroupScope {
-    /// Show items across all groups and root.
-    #[default]
+    /// Show items across all groups and the vault root.
     All,
-    /// Show only ungrouped root items (`group_id == None`).
+    /// Show only direct root entries (`group_id == None`).
+    #[default]
     RootOnly,
     /// Show items inside a specific group ID.
     Group(Id),
 }
 
 impl GroupScope {
+    /// Scope actually applied to the entry list.
+    ///
+    /// Tree view with an empty search keeps the selected directory
+    /// ([`Self::RootOnly`] is direct root entries, [`Self::Group`] is that
+    /// group's entries). Flat K/V and any non-empty search match the whole
+    /// vault.
+    #[must_use]
+    pub const fn effective(self, flat_kv: bool, search_active: bool) -> Self {
+        if flat_kv || search_active {
+            Self::All
+        } else {
+            self
+        }
+    }
+
     /// Return the selected group ID if [`Self::Group`].
     #[must_use]
     pub const fn group_id(self) -> Option<Id> {

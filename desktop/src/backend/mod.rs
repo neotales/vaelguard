@@ -38,7 +38,7 @@ use vaelguard_core::api::{
     ApiKeyMetaDto, AttachmentMetaDto, AuditEntryDto, CapabilitiesDto, CertSummaryDto,
     CreateVaultDto, GroupDto, KeySummaryDto, MeDto, MemberDto, MemberShareRedeemResponseDto,
     RoleDto, SecretDetailDto, SecretSummaryDto, SecretTagDto, SecretVersionSummaryDto,
-    SystemStatusDto, TemplateDto, VaultDto,
+    SystemStatusDto, TemplateDto, UpdateVaultDto, VaultDto,
 };
 use vaelguard_core::{
     ActorKind, AuditOutcome, Base64Bytes, EncryptionMode, GrantEffect, Id, InstanceFlavor, KeyBody,
@@ -291,6 +291,8 @@ pub struct VaultSummary {
     pub encryption_mode: EncryptionMode,
     /// Current sync sequence.
     pub sync_seq: u64,
+    /// Optimistic concurrency version.
+    pub row_version: u64,
 }
 
 impl From<vaelguard_core::Vault> for VaultSummary {
@@ -303,6 +305,7 @@ impl From<vaelguard_core::Vault> for VaultSummary {
             vault_kind: v.vault_kind,
             encryption_mode: v.encryption_mode,
             sync_seq: v.sync_seq,
+            row_version: v.row_version,
         }
     }
 }
@@ -317,6 +320,7 @@ impl From<VaultDto> for VaultSummary {
             vault_kind: v.vault_kind,
             encryption_mode: v.encryption_mode,
             sync_seq: v.sync_seq,
+            row_version: v.row_version,
         }
     }
 }
@@ -832,6 +836,8 @@ pub struct DesktopBackend {
     pub(crate) groups: Vec<GroupDto>,
     pub(crate) group_icon_ids: HashMap<Id, Option<String>>,
     pub(crate) group_scope: GroupScope,
+    /// When set, the entry list ignores directory scope (Flat K/V).
+    pub(crate) list_flat_kv: bool,
     pub(crate) filter_chip: EntryFilterChip,
     pub(crate) health_filter: HealthFilter,
     pub(crate) entry_sort: EntrySort,
@@ -975,7 +981,8 @@ impl DesktopBackend {
             selected_vault_id: None,
             groups: Vec::new(),
             group_icon_ids: HashMap::new(),
-            group_scope: GroupScope::All,
+            group_scope: GroupScope::RootOnly,
+            list_flat_kv: false,
             filter_chip: EntryFilterChip::All,
             health_filter: HealthFilter::All,
             entry_sort: EntrySort::Name,
@@ -1766,7 +1773,7 @@ impl DesktopBackend {
         self.secrets.clear();
         self.groups.clear();
         self.group_icon_ids.clear();
-        self.group_scope = GroupScope::All;
+        self.group_scope = GroupScope::RootOnly;
         self.filter_chip = EntryFilterChip::All;
         self.health_filter = HealthFilter::All;
         self.entry_sort = EntrySort::Name;
@@ -1873,7 +1880,8 @@ impl DesktopBackend {
             && !(self.search_all_vaults && self.mode == BackendMode::Remote))
             .then(|| q_trimmed.to_ascii_lowercase());
         let chip = self.filter_chip;
-        let group_scope = self.group_scope;
+        let search_active = !q_trimmed.is_empty() || self.search_all_vaults;
+        let group_scope = self.group_scope.effective(self.list_flat_kv, search_active);
         let tag_filter = self.tag_filter.clone();
 
         let source = if self.search_all_vaults {
@@ -1897,11 +1905,7 @@ impl DesktopBackend {
                 } {
                     return false;
                 }
-                match if self.search_all_vaults {
-                    GroupScope::All
-                } else {
-                    group_scope
-                } {
+                match group_scope {
                     GroupScope::All => {}
                     GroupScope::RootOnly => {
                         if it.group_id.is_some() {
@@ -1993,15 +1997,15 @@ impl DesktopBackend {
             || self.filter_chip != EntryFilterChip::All
             || self.health_filter != HealthFilter::All
             || self.tag_filter.is_some()
-            || self.group_scope != GroupScope::All
+            || matches!(self.group_scope, GroupScope::Group(_))
     }
-    /// Clear all entry filters and re-filter in memory.
+    /// Clear all entry filters and return the explorer to the vault root.
     pub fn clear_entry_filters(&mut self) {
         self.search_query.clear();
         self.filter_chip = EntryFilterChip::All;
         self.health_filter = HealthFilter::All;
         self.tag_filter = None;
-        self.group_scope = GroupScope::All;
+        self.group_scope = GroupScope::RootOnly;
         self.apply_secret_filters();
     }
 
@@ -2023,7 +2027,16 @@ impl DesktopBackend {
         self.apply_secret_filters();
     }
 
-    /// Update the active group filter (`None` = All groups) in memory.
+    /// Whether the entry list ignores directory scope (Flat K/V).
+    pub fn set_list_flat_kv(&mut self, flat: bool) {
+        if self.list_flat_kv == flat {
+            return;
+        }
+        self.list_flat_kv = flat;
+        self.apply_secret_filters();
+    }
+
+    /// Update the active group filter (`None` = all groups, not the vault root) in memory.
     pub fn set_group_filter(&mut self, group_id: Option<Id>) {
         self.group_scope = match group_id {
             Some(id) => GroupScope::Group(id),
@@ -2073,7 +2086,6 @@ impl DesktopBackend {
                 self.cross_vault_secrets = self.all_vault_secrets.clone();
                 self.search_all_vaults = true;
             }
-            self.group_scope = GroupScope::All;
             self.tag_filter = None;
             self.health_filter = HealthFilter::All;
         }
@@ -2233,7 +2245,7 @@ impl DesktopBackend {
         if let Some(sel) = self.selected_vault_id {
             if !self.vaults.iter().any(|v| v.id == sel) {
                 self.selected_vault_id = self.vaults.first().map(|v| v.id);
-                self.group_scope = GroupScope::All;
+                self.group_scope = GroupScope::RootOnly;
                 self.tag_filter = None;
                 self.selected_detail = None;
                 self.selected_secret_icon_id = None;
@@ -2289,7 +2301,7 @@ impl DesktopBackend {
             }
         };
         self.selected_vault_id = Some(created.id);
-        self.group_scope = GroupScope::All;
+        self.group_scope = GroupScope::RootOnly;
         self.tag_filter = None;
         self.selected_detail = None;
         self.selected_secret_icon_id = None;
@@ -2299,6 +2311,50 @@ impl DesktopBackend {
         self.hide_revealed();
         self.refresh_active().await?;
         Ok(created)
+    }
+
+    /// Rename a remote vault (`name`, `slug`, `description`). Local SQLite supports one vault.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Unsupported`] in Local mode, [`ClientError::NotFound`] when
+    /// the vault is not cached, or [`ClientError`] on a stale version or server failure.
+    pub async fn update_vault(
+        &mut self,
+        vault_id: Id,
+        slug: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<VaultSummary, ClientError> {
+        match self.mode {
+            BackendMode::Local => Err(ClientError::Unsupported("local SQLite supports one vault")),
+            BackendMode::Remote => {
+                let expected_row_version = self
+                    .vaults
+                    .iter()
+                    .find(|v| v.id == vault_id)
+                    .map(|v| v.row_version)
+                    .ok_or(ClientError::NotFound)?;
+                let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let updated = VaultSummary::from(
+                    remote
+                        .update_vault(
+                            vault_id,
+                            &UpdateVaultDto {
+                                expected_row_version,
+                                slug: Some(slug.trim().to_owned()),
+                                name: Some(name.trim().to_owned()),
+                                description: Some(description.unwrap_or("").to_owned()),
+                                vault_kind: None,
+                                encryption_mode: None,
+                                rekey_required: None,
+                            },
+                        )
+                        .await?,
+                );
+                self.refresh_active().await?;
+                Ok(updated)
+            }
+        }
     }
 
     /// Delete (trash) a remote vault. Local SQLite supports exactly one vault.
@@ -2313,10 +2369,9 @@ impl DesktopBackend {
                     .vaults
                     .iter()
                     .find(|v| v.id == vault_id)
-                    .map(|_| None::<u64>);
-                let _ = expected;
+                    .map(|v| v.row_version);
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                remote.delete_vault(vault_id, None).await?;
+                remote.delete_vault(vault_id, expected).await?;
                 if self.selected_vault_id == Some(vault_id) {
                     self.selected_vault_id = None;
                     self.hide_revealed();
@@ -2340,7 +2395,7 @@ impl DesktopBackend {
         }
         self.hide_revealed();
         self.selected_vault_id = Some(vault_id);
-        self.group_scope = GroupScope::All;
+        self.group_scope = GroupScope::RootOnly;
         self.tag_filter = None;
         self.selected_detail = None;
         self.selected_secret_icon_id = None;

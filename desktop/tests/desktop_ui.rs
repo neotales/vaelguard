@@ -391,6 +391,8 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
             .unwrap(),
         2
     );
+    // Facets below inspect the whole vault, not the vault-root directory.
+    backend.set_group_filter(None);
     let refreshes = backend.vault_refresh_count();
     backend.set_search_query("production");
     assert_eq!(backend.secrets().len(), 1);
@@ -410,6 +412,7 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
     backend.set_health_filter(HealthFilter::Revoked);
     assert!(backend.secrets().is_empty());
     backend.clear_entry_filters();
+    backend.set_group_filter(None);
     backend.set_entry_sort(EntrySort::Name);
     assert_eq!(backend.secrets()[0].leaf_key, "Archive");
     backend.set_entry_sort(EntrySort::Expiry);
@@ -1068,7 +1071,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     // Verify the pulled item landed in the local vault cache after sync.
     assert!(
         restored_backend
-            .secrets()
+            .all_vault_secrets()
             .iter()
             .any(|it| it.key == "cloud/welcome"),
         "synced remote note must exist in local vault"
@@ -1190,7 +1193,13 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
         find_a11y_node(&tree, "active-vault-badge").unwrap()["name"],
         "Default"
     );
-    assert!(find_a11y_node(&tree, "local-vault-summary").is_some());
+    assert!(find_a11y_node(&tree, "vault-selector-trigger").is_none());
+    assert!(find_a11y_node(&tree, "group-all").is_none());
+    assert_eq!(
+        find_a11y_node(&tree, "group-root").unwrap()["name"],
+        "Default"
+    );
+    assert!(find_a11y_node(&tree, "list-breadcrumb").is_some());
     assert!(find_a11y_node(&tree, "theme-selector-trigger").is_some());
     assert!(find_a11y_node(&tree, "lock-toggle-btn").is_some());
     assert!(find_a11y_node(&tree, "tools-menu-btn").is_some());
@@ -1216,9 +1225,10 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     for key in ["tools-menu-btn", "lock-toggle-btn"] {
         assert!(rt.presented(key).unwrap().0[3] >= 28.0, "{key} hit target");
     }
-    for key in ["group-all", "group-root"] {
-        assert!(rt.presented(key).unwrap().0[3] >= 32.0, "{key} row target");
-    }
+    assert!(
+        rt.presented("group-root").unwrap().0[3] >= 32.0,
+        "group-root row target"
+    );
     assert!(find_a11y_node(&tree, "kind-wifi").is_some());
     assert!(find_a11y_node(&tree, "kind-device").is_some());
 
@@ -1249,7 +1259,11 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(!rt.state.backend.has_entry_filters());
 
     let entry_key = format!("entry-{secret_id}");
-    assert!(find_a11y_node(&tree, &entry_key).is_some());
+    // Tree root lists only root entries. Flat K/V still finds subgroup entries.
+    assert!(find_a11y_node(&tree, &entry_key).is_none());
+    rt.update(|s, _| s.set_secret_view_mode(SecretViewMode::FlatKv));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), &entry_key).is_some());
 
     // 2. Click entry -> Reveal -> verify AccessKit hides revealed secret -> Copy -> Hide & Wipe.
     assert!(rt.accessibility_action(&entry_key, Ak::Click, None));
@@ -2027,7 +2041,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(merge_report.created >= 1);
     assert!(
         backend
-            .secrets()
+            .all_vault_secrets()
             .iter()
             .any(|it| it.key == "personal/only-in-personal")
     );
@@ -2069,7 +2083,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(backend.is_local_unlocked());
     assert!(backend.is_daemon_unlocked());
     assert!(!backend.vaults().is_empty());
-    assert!(!backend.secrets().is_empty());
+    assert!(!backend.all_vault_secrets().is_empty());
     assert_eq!(daemon.unlocked_db_paths().await.len(), 1);
 
     // Reject merge_vgdb_file while in daemon-only mode without direct local unlock.
@@ -2181,6 +2195,8 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     assert_eq!(rt.state.cached_icon_pixel_count(), 1);
     assert_eq!(rt.state.cached_icon_sha_count(), 1);
     let pk_key = format!("entry-{pk_id}");
+    rt.update(|s, _| s.backend.set_group_filter(None));
+    rt.frame(0.0);
     assert!(rt.accessibility_action(&pk_key, Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.accessibility_action("detail-reveal-toggle-btn", Ak::Click, None));
@@ -2476,6 +2492,8 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     // A. HOTP increment via UI + AccessKit redaction.
     let login_key = format!("entry-{login_id}");
     let secret_key = format!("entry-{secret_id}");
+    rt.update(|s, _| s.backend.set_group_filter(None));
+    rt.frame(0.0);
     assert!(rt.accessibility_action(&login_key, Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.accessibility_action("detail-hotp-btn", Ak::Click, None));
@@ -2544,7 +2562,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(rt.accessibility_action("group-root", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.state.backend.revealed().is_none());
-    assert!(rt.accessibility_action("group-all", Ak::Click, None));
+    rt.update(|s, _| s.backend.set_group_filter(None));
     rt.frame(0.0);
 
     // C. .age (VGA2) export/import + .vgdb merge via UI.
@@ -2752,7 +2770,9 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     rt.frame(0.0);
 
     let baseline_refreshes = rt.state.backend.vault_refresh_count();
-    assert_eq!(rt.state.backend.secrets().len(), 3);
+    // Default directory is the vault root: only `db-login` is ungrouped.
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].key, "db-login");
     assert_eq!(rt.state.backend.vault_tags().len(), 3);
 
     // Simulate repeated search keystrokes via `refresh_secrets_from_search` (the `on_change` handler)
@@ -2764,7 +2784,7 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
         ("POSTGRES", 1),     // postgres-admin (case-insensitive username match)
         ("backend/stripe", 1), // canonical key match
         ("nonexistent", 0),  // empty match
-        ("", 3),             // cleared
+        ("", 1),             // cleared search returns to the vault root
     ] {
         rt.update(|s, _tx| {
             s.search_edit.replace_text(typed);
@@ -2782,6 +2802,12 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
             "search keystroke '{typed}' must NOT re-query or re-decrypt vault items"
         );
     }
+
+    // Flat K/V matches every group while the stored directory stays at the root.
+    rt.update(|s, _| s.set_secret_view_mode(SecretViewMode::FlatKv));
+    assert_eq!(rt.state.backend.secrets().len(), 3);
+    rt.update(|s, _| s.set_secret_view_mode(SecretViewMode::Tree));
+    assert_eq!(rt.state.backend.secrets().len(), 1);
 
     // Template-type, group, and KV tag filters must also run purely in memory.
     rt.update(|s, _| s.backend.set_secret_type_filter(Some("login")));
@@ -3329,7 +3355,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         s.active_copy = Some(copy);
     });
     assert!(rt.state.cached_icon_pixel_count() > 0);
-    assert!(rt.accessibility_action("local-slots-btn", Ak::Click, None));
+    click_tools_item(&mut rt, "local-slots-btn");
     rt.frame(0.0);
     // Note: switch_pane clears username_edit & active_copy; repopulate right before clicking Disconnect!
     rt.update(|s, tx| {
@@ -3395,7 +3421,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         s.active_copy = Some(copy);
     });
     assert!(rt.state.backend.revealed().is_some());
-    assert!(!rt.state.backend.secrets().is_empty());
+    assert!(!rt.state.backend.all_vault_secrets().is_empty());
 
     // Lock the remote server out-of-band, then refresh status in DesktopApp!
     rt_tokio.block_on(async {
@@ -3687,8 +3713,8 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     assert!(rt.state.backend.is_local_unlocked());
     assert!(rt.state.backend.is_vgdb1_container());
     assert!(!rt.state.backend.is_fips_mode());
-    assert_eq!(rt.state.backend.secrets().len(), 1);
-    assert_eq!(rt.state.backend.secrets()[0].key, "prod/db");
+    assert_eq!(rt.state.backend.all_vault_secrets().len(), 1);
+    assert_eq!(rt.state.backend.all_vault_secrets()[0].key, "prod/db");
 
     // Standard VGDB1 must also reject Litestream YAML generation (UI disabled + backend error).
     click_tools_item(&mut rt, "backup-sync-btn");
@@ -4423,8 +4449,8 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         sniff_container_format(&plain_std_db).unwrap(),
         DetectedContainer::Vgdb1
     );
-    assert_eq!(rt.state.backend.secrets().len(), 1);
-    assert_eq!(rt.state.backend.secrets()[0].key, "legacy/secret");
+    assert_eq!(rt.state.backend.all_vault_secrets().len(), 1);
+    assert_eq!(rt.state.backend.all_vault_secrets()[0].key, "legacy/secret");
 
     // 3. Upgrade second legacy plaintext DB to FIPS VGDB1 via UI checkbox + seal-legacy-vgdb-btn!
     rt.update(|s, tx| s.on_lock(tx));
@@ -4494,8 +4520,8 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             .await
             .unwrap();
         assert!(verify_b.is_fips_mode());
-        assert_eq!(verify_b.secrets().len(), 1);
-        assert_eq!(verify_b.secrets()[0].key, "legacy/fips-ready");
+        assert_eq!(verify_b.all_vault_secrets().len(), 1);
+        assert_eq!(verify_b.all_vault_secrets()[0].key, "legacy/fips-ready");
     });
 
     // 4. Plaintext DB containing an Ed25519 SSH key refuses FIPS upgrade with FipsDisallowed,
@@ -4910,7 +4936,8 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     rt.update(|s, _| s.set_domain_view(DomainView::Secrets));
     rt.frame(0.0);
 
-    // Template chips filter secrets by `secret_type`.
+    // Template chips filter secrets by `secret_type` across the vault.
+    rt.update(|s, _| s.backend.set_group_filter(None));
     rt.update(|s, _| s.backend.set_filter_chip(EntryFilterChip::SshKeys));
     rt.frame(0.0);
     assert_eq!(rt.state.backend.secrets().len(), 1);
@@ -4953,18 +4980,18 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
             .any(|s| s.key == "platform/staging/api-token")
     );
 
-    // 3. Depth 8 group disables `+ Subgroup` button in sidebar!
+    // 3. Depth 8 group disables New Subgroup in the group actions menu.
     assert!(rt.accessibility_action(&format!("group-{depth8_id}"), Ak::Click, None));
     rt.frame(0.0);
+    assert!(rt.accessibility_action(&format!("group-menu-{depth8_id}"), Ak::Click, None));
+    rt.frame(0.0);
     let tree_d8 = rt.accessibility_json();
-    assert!(has_a11y_state(
-        find_a11y_node(&tree_d8, "sidebar-add-group-btn").unwrap(),
-        "disabled"
-    ));
     assert!(has_a11y_state(
         find_a11y_node(&tree_d8, &format!("group-add-sub-{depth8_id}")).unwrap(),
         "disabled"
     ));
+    rt.update(|s, _| s.open_dropdown = OpenDropdown::None);
+    rt.frame(0.0);
 
     // 4. Derived canonical `vg://` preview in Entry Editor (Tree addressing).
     assert!(rt.accessibility_action(&format!("group-{staging_id}"), Ak::Click, None));
@@ -4999,6 +5026,8 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     // 5. Rename "Platform" -> "Infra" (name + slug) via GroupRenameMove modal; paths cascade!
     assert!(rt.accessibility_action(&format!("group-{platform_id}"), Ak::Click, None));
     rt.frame(0.0);
+    assert!(rt.accessibility_action(&format!("group-menu-{platform_id}"), Ak::Click, None));
+    rt.frame(0.0);
     assert!(rt.accessibility_action(&format!("group-edit-{platform_id}"), Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _| {
@@ -5008,8 +5037,6 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     assert!(rt.accessibility_action("modal-group-rename-submit-btn", Ak::Click, None));
     rt.frame(0.0);
 
-    assert!(rt.accessibility_action("group-all", Ak::Click, None));
-    rt.frame(0.0);
     assert!(
         rt.state
             .backend
@@ -5766,7 +5793,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
         let ssh_value_bytes = ssh_rev.value.expose().to_vec();
         backend.hide_revealed();
         let ssh_detail_rv = backend
-            .secrets()
+            .all_vault_secrets()
             .iter()
             .find(|s| s.id == ssh_sum.id)
             .unwrap()
@@ -6098,7 +6125,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
         s.editor.leaf_key_edit.replace_text("Unsaved Draft Secret");
     });
     rt.frame(0.0);
-    assert!(rt.accessibility_action("sidebar-new-entry-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(find_a11y_node(&rt.accessibility_json(), "editor-discard-confirm").is_some());
     assert_eq!(rt.state.editor.leaf_key_edit.text, "Unsaved Draft Secret");
@@ -6564,6 +6591,19 @@ fn m4_remote_mode_payload_keygen_passphrase_and_bg_busy_offload() {
         find_a11y_node(&remote_tree, "list-import-btn").unwrap(),
         "disabled"
     ));
+    assert!(find_a11y_node(&remote_tree, "vault-selector-trigger").is_some());
+    assert!(find_a11y_node(&remote_tree, "vault-list").is_none());
+    assert!(find_a11y_node(&remote_tree, "group-all").is_none());
+    assert_eq!(
+        find_a11y_node(&remote_tree, "group-root").unwrap()["name"],
+        "Remote Vault"
+    );
+    assert!(rt.accessibility_action("manage-vaults-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "vault-management").is_some());
+    assert!(find_a11y_node(&rt.accessibility_json(), "vault-open-remote-v").is_some());
+    assert!(rt.accessibility_action("vault-form-cancel-btn", Ak::Click, None));
+    rt.frame(0.0);
 
     // Create Remote Login with TOTP via editor -> TOTP survives the round trip!
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));

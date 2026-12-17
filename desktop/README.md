@@ -10,10 +10,12 @@ Standalone native Rust themeable desktop client (`vaelguard-desktop`) powered by
 - **`backend`** — `DesktopBackend`: unified async controller bridging Rune UI state to [`vaelguard-client`](../crates/client/README.md) (`LocalVaultClient`, `RemoteClient`, `sync_vault`) and [`vaelguard-daemon`](../crates/daemon/README.md) (`DaemonClient`), supporting `BackendMode::{Local, Remote}`, `VaultSummary`, `ContainerProbe`, `RevealedSecret`, `RevealedSecretField`, `RevealedCustomField`, `classify_expiry`, `generate_ssh_key_body`, and `generate_passkey_body`.
 - **`theme`** — Token-driven OKLCH theme engine (`ThemePreset::{Dark, Light, HighContrast}` for **Vaelguard Dark**, **Vaelguard Light**, and **High Contrast**), `DesktopTheme`, `ThemeState`, `OklchSpec`, `preset_theme_json`, and bounded custom JSON theme loading (`load_theme_json`, `MAX_THEME_JSON_BYTES`).
 - **`state`** — `DesktopApp` and `RightPaneView`: shared Rune application state (entry editor drafts, modal/dropdown state, domain caches).
-- **`ui`** — `app_spec` and `view` implementing the 3-pane native Rune desktop UI, masked secret reveal/copy with timed clipboard auto-clear, and composite multi-factor unlock forms.
+- **`ui`** — `app_spec` and `view` implementing the 3-pane native Rune desktop UI. The sidebar is a file explorer whose root is the active vault name (root entries only). Remote vaults switch from the header selector; create, rename, and delete live in the Vaults pane. Group actions, Certs and Keys, and Tree / Flat K/V sit in compact menus. Masked secret reveal/copy uses a timed clipboard auto-clear.
 - **`ui/controls.rs`** — Reusable 28-point tactile Kit buttons, inset fields, gold focus rings, and flat navigation rows with selection rails.
 
 ## Search and KeePass transfer
+
+Tree view lists the selected directory: the vault root, or one group. Flat K/V and search match the whole vault, including subgroups. The list header shows `{vault}` or `{vault} / {group}` , and `Search results across {vault}` while a query is active.
 
 `Ctrl/Cmd+K` or `Ctrl/Cmd+F` focuses search. Text, kind, health (30-day expiry,
 expired, revoked), group, and tag facets compose in memory. Sort by name, update

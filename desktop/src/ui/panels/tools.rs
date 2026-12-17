@@ -25,9 +25,11 @@ use crate::ui::{
 };
 
 pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let editing = s.editing_vault_id.is_some();
     let kind_labels = ["Personal", "Shared", "Service"];
-    col()
-        .key("new-vault-panel")
+    let mut body = col()
+        .key("vault-management")
         .w_full()
         .grow(1.0)
         .shrink()
@@ -38,18 +40,147 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
             stick_bottom: false,
         })
         .child(
-            text("Create Vault")
+            text("Vaults")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
-                .color(k.c.text_base),
+                .color(c.text_base),
+        );
+
+    if s.backend.mode() != crate::backend::BackendMode::Remote {
+        let name = s
+            .backend
+            .selected_vault()
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "Local vault".to_owned());
+        let path = s
+            .backend
+            .local_db_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        return body.child(
+            col()
+                .key("local-vault-summary")
+                .w_full()
+                .gap(4.0)
+                .child(text(name).font(k.ty.ui_medium).color(c.text_base))
+                .child(
+                    text("This database holds one vault.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(path)
+                        .key("local-db-path")
+                        .font(k.ty.small.mono())
+                        .color(c.text_faint)
+                        .truncate(),
+                ),
+        );
+    }
+
+    if s.backend.vaults().is_empty() {
+        body = body.child(
+            text("No vaults yet. Create one below.")
+                .font(k.ty.ui)
+                .color(c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    } else {
+        let mut list = col()
+            .key("vault-management-list")
+            .role("list")
+            .label("Vaults")
+            .w_full()
+            .gap(2.0);
+        for v in s.backend.vaults() {
+            let vid = v.id;
+            let slug = v.slug.clone();
+            let name = v.name.clone();
+            let edit_slug = slug.clone();
+            let edit_name = name.clone();
+            let edit_desc = v.description.clone().unwrap_or_default();
+            let current = s.backend.selected_vault_id() == Some(vid);
+            list = list.child(
+                row()
+                    .key(format!("vault-row-{}", v.slug))
+                    .w_full()
+                    .min_h(36.0)
+                    .gap(8.0)
+                    .center_y()
+                    .py(4.0)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(name.clone())
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(if current {
+                                    format!("{slug} · open")
+                                } else {
+                                    slug.clone()
+                                })
+                                .font(k.ty.small.mono())
+                                .color(c.text_muted)
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Open")
+                            .variant(ButtonVariant::Outline)
+                            .disabled(current)
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.select_vault(vid);
+                            })
+                            .build(k)
+                            .key(format!("vault-open-{slug}")),
+                    )
+                    .child(
+                        Button::new("Edit")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.begin_edit_vault(vid, &edit_slug, &edit_name, &edit_desc);
+                            })
+                            .build(k)
+                            .key(format!("vault-edit-{slug}")),
+                    )
+                    .child(
+                        Button::new("Delete")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |s: &mut DesktopApp| s.request_delete_vault(vid))
+                            .build(k)
+                            .key(format!("vault-delete-{slug}")),
+                    ),
+            );
+        }
+        body = body.child(list);
+    }
+
+    body.child(Divider::horizontal().build(k))
+        .child(
+            text(if editing { "Edit vault" } else { "New vault" })
+                .key("new-vault-panel")
+                .role("heading")
+                .level(3)
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
         )
         .child(
             Field::new()
-                .label("Vault Slug")
+                .label("Slug")
                 .control(
                     TextInput::new(&s.vault_slug_edit)
-                        .label("Vault Slug")
+                        .label("Slug")
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.vault_slug_edit)
                         .build(k),
@@ -58,10 +189,10 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("Display Name")
+                .label("Name")
                 .control(
                     TextInput::new(&s.vault_name_edit)
-                        .label("Display Name")
+                        .label("Name")
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.vault_name_edit)
                         .build(k),
@@ -80,28 +211,48 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
                 )
                 .build(k),
         )
-        .child(
+        .child(if editing {
+            el()
+        } else {
             SegmentedControl::new(&kind_labels, Some(s.vault_kind_index))
-                .label("Vault Kind")
+                .label("Kind")
                 .fit()
                 .on_pick(|s: &mut DesktopApp, idx, _| s.vault_kind_index = idx)
-                .build(k),
-        )
+                .build(k)
+        })
         .child(
             row()
                 .gap(8.0)
                 .child(
-                    Button::new("Create Vault")
+                    Button::new(if editing { "Save" } else { "Create Vault" })
                         .variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut DesktopApp| s.submit_new_vault())
+                        .disabled(!s.backend.is_remote_connected())
+                        .on_press(|s: &mut DesktopApp| {
+                            if s.editing_vault_id.is_some() {
+                                s.submit_vault_edit();
+                            } else {
+                                s.submit_new_vault();
+                            }
+                        })
                         .build(k)
-                        .key("create-vault-btn"),
+                        .key(if editing {
+                            "save-vault-btn"
+                        } else {
+                            "create-vault-btn"
+                        }),
                 )
                 .child(
-                    Button::new("Cancel")
+                    Button::new(if editing { "Cancel" } else { "Close" })
                         .variant(ButtonVariant::GhostMuted)
-                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::Detail))
-                        .build(k),
+                        .on_press(|s: &mut DesktopApp| {
+                            if s.editing_vault_id.is_some() {
+                                s.cancel_vault_edit();
+                            } else {
+                                s.switch_pane(RightPaneView::Detail);
+                            }
+                        })
+                        .build(k)
+                        .key("vault-form-cancel-btn"),
                 ),
         )
 }
@@ -2238,6 +2389,56 @@ pub(crate) fn build_custom_theme_panel(s: &DesktopApp, k: &Kit) -> El {
 }
 
 impl DesktopApp {
+    pub(crate) fn begin_edit_vault(&mut self, vault_id: Id, slug: &str, name: &str, desc: &str) {
+        self.editing_vault_id = Some(vault_id);
+        self.vault_slug_edit.replace_text(slug);
+        self.vault_name_edit.replace_text(name);
+        self.vault_desc_edit.replace_text(desc);
+        self.pane = RightPaneView::NewVault;
+    }
+
+    pub(crate) fn cancel_vault_edit(&mut self) {
+        self.editing_vault_id = None;
+        self.vault_slug_edit.replace_text("");
+        self.vault_name_edit.replace_text("");
+        self.vault_desc_edit.replace_text("");
+    }
+
+    pub(crate) fn request_delete_vault(&mut self, vault_id: Id) {
+        let Some(vault) = self.backend.vaults().iter().find(|v| v.id == vault_id) else {
+            return;
+        };
+        let label = vault.name.clone();
+        self.active_modal =
+            ActiveModal::ConfirmDestructive(DestructiveAction::DeleteVault { vault_id, label });
+    }
+
+    pub(crate) fn submit_vault_edit(&mut self) {
+        let Some(vault_id) = self.editing_vault_id else {
+            return;
+        };
+        let slug = self.vault_slug_edit.text.trim().to_owned();
+        let name = self.vault_name_edit.text.trim().to_owned();
+        if slug.is_empty() || name.is_empty() {
+            self.set_error("Vault slug and name are required.");
+            return;
+        }
+        let desc_raw = self.vault_desc_edit.text.trim().to_owned();
+        let desc = (!desc_raw.is_empty()).then_some(desc_raw);
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(
+            self.backend
+                .update_vault(vault_id, &slug, &name, desc.as_deref()),
+        ) {
+            Ok(v) => {
+                self.cancel_vault_edit();
+                self.sync_domain_state();
+                self.set_info(format!("Vault '{}' updated.", v.name));
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
     pub(crate) fn submit_new_vault(&mut self) {
         let slug = self.vault_slug_edit.text.trim().to_owned();
         let name = self.vault_name_edit.text.trim().to_owned();
@@ -2254,6 +2455,7 @@ impl DesktopApp {
                 .create_vault(&slug, &name, desc.as_deref(), kind),
         ) {
             Ok(v) => {
+                self.cancel_vault_edit();
                 self.sync_domain_state();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;

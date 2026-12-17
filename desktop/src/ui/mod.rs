@@ -207,7 +207,7 @@ pub fn view(s: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .grow(1.0)
         .shrink()
         .min_h(0.0)
-        .child(sidebar::build_sidebar(s, &k))
+        .child(sidebar::build_sidebar(s, &k, &mut overlays))
         .child(Divider::vertical().build(&k))
         .child(list::build_entry_list(s, &k, &mut overlays))
         .child(Divider::vertical().build(&k))

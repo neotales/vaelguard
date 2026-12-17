@@ -141,6 +141,14 @@ pub enum OpenDropdown {
     MergeStrategy,
     /// Member-share domain select.
     MemberShareDomain,
+    /// Header remote vault selector.
+    VaultSelect,
+    /// List View menu (domain, certs/keys, addressing).
+    ViewMenu,
+    /// Actions menu for the vault-root tree node.
+    VaultRootMenu,
+    /// Actions menu for one group row.
+    GroupMenu(Id),
 }
 
 /// Target field for the Password Generator modal dialog.
@@ -260,6 +268,13 @@ pub enum DestructiveAction {
         slot_id: Id,
         /// Expected optimistic concurrency version.
         expected_row_version: u64,
+        /// Display label.
+        label: String,
+    },
+    /// Move remote vault `vault_id` to trash.
+    DeleteVault {
+        /// Vault UUID.
+        vault_id: Id,
         /// Display label.
         label: String,
     },
@@ -1592,6 +1607,8 @@ pub struct DesktopApp {
     pub vault_name_edit: TextEdit,
     pub vault_desc_edit: TextEdit,
     pub vault_kind_index: usize,
+    /// Remote vault being renamed in the Vaults pane (`None` = create).
+    pub editing_vault_id: Option<Id>,
 
     // Groups & Icons management inputs
     pub group_name_edit: TextEdit,
@@ -1806,6 +1823,7 @@ impl DesktopApp {
             vault_name_edit: TextEdit::new(""),
             vault_desc_edit: TextEdit::new(""),
             vault_kind_index: 0,
+            editing_vault_id: None,
             group_name_edit: TextEdit::new(""),
             group_rename_edit: TextEdit::new(""),
             group_selected_icon: "folder".to_owned(),
@@ -1959,6 +1977,8 @@ impl DesktopApp {
         }
         self.editor.view_mode = mode;
         self.secret_view_mode = mode;
+        self.backend
+            .set_list_flat_kv(mode == SecretViewMode::FlatKv);
     }
 
     /// Synchronize cached decoded [`Pixels`] handles from `backend.icons()`, keyed by `sha256`
@@ -2336,6 +2356,8 @@ impl DesktopApp {
     pub(crate) fn switch_mode(&mut self, mode: BackendMode) {
         self.wipe_session_and_caches(None);
         self.backend.set_mode(mode);
+        self.backend
+            .set_list_flat_kv(self.secret_view_mode == SecretViewMode::FlatKv);
         self.domain_view = DomainView::Secrets;
         self.pane = match mode {
             BackendMode::Local => {

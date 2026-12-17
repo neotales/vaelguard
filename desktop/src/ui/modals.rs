@@ -1763,6 +1763,11 @@ fn build_confirm_destructive_dialog(
             format!("Revoke unlock slot '{label}'? It will no longer unlock this database."),
             "Confirm Revoke Slot",
         ),
+        DestructiveAction::DeleteVault { label, .. } => (
+            "Confirm Delete Vault",
+            format!("Delete vault '{label}'? Its entries move to trash."),
+            "Confirm Delete Vault",
+        ),
     };
 
     let body = col().w_full().gap(8.0).child(
@@ -1938,6 +1943,21 @@ impl DesktopApp {
                 expected_row_version,
                 ..
             } => self.revoke_unlock_slot(slot_id, expected_row_version),
+            DestructiveAction::DeleteVault { vault_id, .. } => {
+                match rt.block_on(self.backend.delete_vault(vault_id)) {
+                    Ok(()) => {
+                        if self.editing_vault_id == Some(vault_id) {
+                            self.editing_vault_id = None;
+                            self.vault_slug_edit.replace_text("");
+                            self.vault_name_edit.replace_text("");
+                            self.vault_desc_edit.replace_text("");
+                        }
+                        self.sync_domain_state();
+                        self.set_info("Vault deleted.");
+                    }
+                    Err(e) => self.set_error(e),
+                }
+            }
         }
     }
 

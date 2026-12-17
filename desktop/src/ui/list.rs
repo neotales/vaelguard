@@ -2,7 +2,7 @@
 //! list panes for the Certs and Keys domains.
 
 use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::{ButtonVariant, Kit, Select, SelectAppearance, glyphs};
+use rune_kit::{ButtonVariant, Kit, Menu, MenuItem, Placement, Select, SelectAppearance, glyphs};
 use vaelguard_core::api::{CertSummaryDto, KeySummaryDto};
 
 use super::controls::{Button, TextInput, inset_well, selection_row};
@@ -10,7 +10,7 @@ use super::{key_usage_label, kind_icon_slug, kind_label, render_entry_icon};
 use crate::backend::{
     BackendMode, EntryFilterChip, EntrySort, ExpiryState, HealthFilter, classify_expiry,
 };
-use crate::state::{DesktopApp, DomainView, ImportModalKind, OpenDropdown};
+use crate::state::{DesktopApp, DomainView, ImportModalKind, OpenDropdown, SecretViewMode};
 
 fn expiry_suffix(expires_at: Option<&str>) -> &'static str {
     match classify_expiry(expires_at) {
@@ -48,20 +48,149 @@ fn el_divider(k: &Kit) -> El {
 
 pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     match s.domain_view {
-        DomainView::Certs => build_cert_list(s, k),
-        DomainView::Keys => build_key_list(s, k),
+        DomainView::Certs => build_cert_list(s, k, overlays),
+        DomainView::Keys => build_key_list(s, k, overlays),
         DomainView::Secrets => build_secret_list(s, k, overlays),
     }
+}
+
+fn view_menu(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let certs_on = s.cert_key_ui_enabled;
+    let trigger = Button::new("View")
+        .variant(ButtonVariant::Outline)
+        .on_press(|s: &mut DesktopApp| {
+            s.open_dropdown = if s.open_dropdown == OpenDropdown::ViewMenu {
+                OpenDropdown::None
+            } else {
+                OpenDropdown::ViewMenu
+            };
+        })
+        .build(k)
+        .key("view-menu-btn");
+    Menu::new("view-menu")
+        .label("View")
+        .trigger(trigger)
+        .open(s.open_dropdown == OpenDropdown::ViewMenu)
+        .min_width(200.0)
+        .placement(Placement::BottomStart)
+        .on_close(|s: &mut DesktopApp| {
+            if s.open_dropdown == OpenDropdown::ViewMenu {
+                s.open_dropdown = OpenDropdown::None;
+            }
+        })
+        .item(
+            MenuItem::new("Secrets")
+                .key("domain-secrets")
+                .checked(s.domain_view == DomainView::Secrets)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.set_domain_view(DomainView::Secrets);
+                }),
+        )
+        .item(
+            MenuItem::new("Certs")
+                .key("domain-certs")
+                .checked(s.domain_view == DomainView::Certs)
+                .disabled(!certs_on)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.set_domain_view(DomainView::Certs);
+                }),
+        )
+        .item(
+            MenuItem::new("Keys")
+                .key("domain-keys")
+                .checked(s.domain_view == DomainView::Keys)
+                .disabled(!certs_on)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.set_domain_view(DomainView::Keys);
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Show Certs and Keys")
+                .key("cert-key-ui-toggle")
+                .checked(certs_on)
+                .on_select(|s: &mut DesktopApp| {
+                    let next = !s.cert_key_ui_enabled;
+                    s.set_cert_key_ui_enabled(next);
+                    s.open_dropdown = OpenDropdown::None;
+                }),
+        )
+        .separator()
+        .item(
+            MenuItem::new("Tree")
+                .key("view-mode-tree")
+                .checked(s.secret_view_mode == SecretViewMode::Tree)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.set_secret_view_mode(SecretViewMode::Tree);
+                }),
+        )
+        .item(
+            MenuItem::new("Flat K/V")
+                .key("secret-view-mode-switcher")
+                .checked(s.secret_view_mode == SecretViewMode::FlatKv)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.set_secret_view_mode(SecretViewMode::FlatKv);
+                }),
+        )
+        .build(k, overlays)
+}
+
+fn directory_breadcrumb(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let vault = s
+        .backend
+        .selected_vault()
+        .map(|v| v.name.clone())
+        .unwrap_or_else(|| "Local vault".to_owned());
+    let query = s.backend.search_query().trim();
+    let label = if !query.is_empty() {
+        if s.backend.search_all_vaults() {
+            "Search results across all vaults".to_owned()
+        } else {
+            format!("Search results across {vault}")
+        }
+    } else if s.secret_view_mode == SecretViewMode::FlatKv {
+        vault
+    } else if let Some(gid) = s.backend.selected_group_id() {
+        let prefix = s.backend.group_display_path(gid);
+        if prefix.is_empty() {
+            vault
+        } else {
+            format!("{vault} / {prefix}")
+        }
+    } else {
+        vault
+    };
+    text(label.clone())
+        .key("list-breadcrumb")
+        .role("navigation")
+        .label(label)
+        .font(k.ty.ui_medium)
+        .color(c.text_base)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
+}
+
+struct ListHeaderAction {
+    new_label: &'static str,
+    new_key: &'static str,
+    import_key: &'static str,
+    on_new: fn(&mut DesktopApp),
 }
 
 fn list_header(
     s: &DesktopApp,
     k: &Kit,
+    overlays: &mut Vec<El>,
     title: &str,
-    new_label: &str,
-    new_key: &str,
-    import_key: &str,
-    on_new: fn(&mut DesktopApp),
+    action: ListHeaderAction,
 ) -> El {
     let c = &k.c;
     col()
@@ -74,11 +203,13 @@ fn list_header(
                 .w_full()
                 .center_y()
                 .gap(6.0)
+                .child(view_menu(s, k, overlays))
                 .child(
                     text(title.to_owned())
                         .font(k.ty.ui_medium)
                         .color(c.text_base)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .truncate(),
                 )
                 .child(
                     Button::new("Import…")
@@ -88,20 +219,20 @@ fn list_header(
                             s.open_import_modal(ImportModalKind::CertificateOrPfx);
                         })
                         .build(k)
-                        .key(import_key.to_owned()),
+                        .key(action.import_key),
                 )
                 .child(
-                    Button::new(new_label.to_owned())
+                    Button::new(action.new_label)
                         .variant(ButtonVariant::Contrast)
                         .disabled(s.backend.selected_vault_id().is_none())
-                        .on_press(on_new)
+                        .on_press(action.on_new)
                         .build(k)
-                        .key(new_key.to_owned()),
+                        .key(action.new_key),
                 ),
         )
 }
 
-fn build_cert_list(s: &DesktopApp, k: &Kit) -> El {
+fn build_cert_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let mut entries = col()
         .key("certs-list")
@@ -131,16 +262,19 @@ fn build_cert_list(s: &DesktopApp, k: &Kit) -> El {
     let header = list_header(
         s,
         k,
+        overlays,
         "Certificates",
-        "New",
-        "new-cert-btn",
-        "list-import-cert-btn",
-        |s: &mut DesktopApp| {
-            s.selected_cert_id = None;
-            s.cert_key_name_edit.replace_text("");
-            s.cert_key_desc_edit.replace_text("");
-            s.cert_leaf_pem_edit.replace_text("");
-            s.switch_pane(crate::state::RightPaneView::Detail);
+        ListHeaderAction {
+            new_label: "New",
+            new_key: "new-cert-btn",
+            import_key: "list-import-cert-btn",
+            on_new: |s: &mut DesktopApp| {
+                s.selected_cert_id = None;
+                s.cert_key_name_edit.replace_text("");
+                s.cert_key_desc_edit.replace_text("");
+                s.cert_leaf_pem_edit.replace_text("");
+                s.switch_pane(crate::state::RightPaneView::Detail);
+            },
         },
     );
     let footer = col().w_full().child(header).child(
@@ -216,7 +350,7 @@ fn cert_row(
         )
 }
 
-fn build_key_list(s: &DesktopApp, k: &Kit) -> El {
+fn build_key_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let mut entries = col().key("keys-list").role("list").label("Keys").w_full();
     for key in &s.keys {
@@ -241,15 +375,18 @@ fn build_key_list(s: &DesktopApp, k: &Kit) -> El {
     let header = list_header(
         s,
         k,
+        overlays,
         "Keys",
-        "New",
-        "new-key-btn",
-        "list-import-key-btn",
-        |s: &mut DesktopApp| {
-            s.selected_key_id = None;
-            s.cert_key_name_edit.replace_text("");
-            s.cert_key_desc_edit.replace_text("");
-            s.open_keygen_modal(false);
+        ListHeaderAction {
+            new_label: "New",
+            new_key: "new-key-btn",
+            import_key: "list-import-key-btn",
+            on_new: |s: &mut DesktopApp| {
+                s.selected_key_id = None;
+                s.cert_key_name_edit.replace_text("");
+                s.cert_key_desc_edit.replace_text("");
+                s.open_keygen_modal(false);
+            },
         },
     );
     let footer = col().w_full().child(header).child(
@@ -625,12 +762,8 @@ fn build_secret_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(
-                    text("Entries")
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .grow(1.0),
-                )
+                .child(directory_breadcrumb(s, k))
+                .child(view_menu(s, k, overlays))
                 .child(
                     Button::new("Import…")
                         .variant(ButtonVariant::Outline)

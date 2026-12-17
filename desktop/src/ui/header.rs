@@ -13,6 +13,113 @@ use crate::state::{ActiveModal, DesktopApp, ImportModalKind, OpenDropdown, Right
 use crate::theme::ThemePreset;
 use crate::ui::heading_style;
 
+const MANAGE_VAULTS: &str = "Manage Vaults…";
+
+fn vault_choice_label(name: &str, slug: &str, ambiguous: bool) -> String {
+    if ambiguous {
+        format!("{name} ({slug})")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let c = &k.c;
+    if s.backend.mode() != BackendMode::Remote {
+        let vault_label = s
+            .backend
+            .selected_vault()
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "Local vault".to_owned());
+        let db_path = s
+            .backend
+            .local_db_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        return row()
+            .key("active-vault-badge")
+            .role("status")
+            .label(vault_label.clone())
+            .help(if db_path.is_empty() {
+                "Local vault".to_owned()
+            } else {
+                db_path
+            })
+            .center_y()
+            .px(6.0)
+            .max_w(180.0)
+            .shrink()
+            .child(
+                text(vault_label)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            );
+    }
+
+    let vaults = s.backend.vaults();
+    let names: Vec<&str> = vaults.iter().map(|v| v.name.as_str()).collect();
+    let mut choices: Vec<(String, Option<vaelguard_core::Id>)> = vaults
+        .iter()
+        .map(|v| {
+            let ambiguous = names.iter().filter(|n| **n == v.name).count() > 1;
+            (vault_choice_label(&v.name, &v.slug, ambiguous), Some(v.id))
+        })
+        .collect();
+    choices.push((MANAGE_VAULTS.to_owned(), None));
+    let labels: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let current = s.backend.selected_vault().and_then(|active| {
+        choices
+            .iter()
+            .find(|(_, id)| *id == Some(active.id))
+            .map(|(label, _)| label.clone())
+    });
+    let choose = choices;
+    let selector = Select::new("vault-selector", &refs)
+        .label("Active vault")
+        .placeholder("No vault")
+        .current(current.as_deref())
+        .appearance(SelectAppearance::Field)
+        .width(168.0)
+        .disabled(!s.backend.is_remote_connected() && s.backend.vaults().is_empty())
+        .open(s.open_dropdown == OpenDropdown::VaultSelect)
+        .on_toggle(|s: &mut DesktopApp| {
+            s.open_dropdown = if s.open_dropdown == OpenDropdown::VaultSelect {
+                OpenDropdown::None
+            } else {
+                OpenDropdown::VaultSelect
+            };
+        })
+        .on_close(|s: &mut DesktopApp| {
+            if s.open_dropdown == OpenDropdown::VaultSelect {
+                s.open_dropdown = OpenDropdown::None;
+            }
+        })
+        .on_choose(move |s: &mut DesktopApp, value: &str, _| {
+            s.open_dropdown = OpenDropdown::None;
+            if let Some((_, id)) = choose.iter().find(|(label, _)| label == value) {
+                match *id {
+                    Some(id) => s.select_vault(id),
+                    None => s.switch_pane(RightPaneView::NewVault),
+                }
+            }
+        })
+        .build(&inset_well(k), overlays);
+
+    row().center_y().gap(6.0).shrink().child(selector).child(
+        Button::new("Manage")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Large)
+            .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::NewVault))
+            .build(k)
+            .key("manage-vaults-btn"),
+    )
+}
+
 pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let mode_idx = match s.backend.mode() {
@@ -155,6 +262,15 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         )
         .separator()
         .item(
+            MenuItem::new("Local Unlock & Slots")
+                .key("local-slots-btn")
+                .disabled(s.backend.mode() != BackendMode::Local)
+                .on_select(|s: &mut DesktopApp| {
+                    s.open_dropdown = OpenDropdown::None;
+                    s.switch_pane(RightPaneView::LocalUnlock);
+                }),
+        )
+        .item(
             MenuItem::new("Remote Server & Admin")
                 .key("remote-admin-btn")
                 .on_select(|s: &mut DesktopApp| {
@@ -260,28 +376,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         );
     }
 
-    if let Some(vault) = s.backend.selected_vault() {
-        let vault_label = vault.name.clone();
-        bar = bar.child(
-            row()
-                .key("active-vault-badge")
-                .role("status")
-                .label(vault_label.clone())
-                .center_y()
-                .px(6.0)
-                .max_w(180.0)
-                .shrink()
-                .child(
-                    text(vault_label)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0)
-                        .a11y_hidden(),
-                ),
-        );
-    }
+    bar = bar.child(vault_control(s, k, overlays));
     if let Some(ref busy) = s.bg_busy_label {
         bar = bar.child(
             Badge::new(busy.as_str())

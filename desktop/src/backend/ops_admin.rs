@@ -1450,7 +1450,7 @@ impl DesktopBackend {
             }
         }
         if self.group_scope.group_id() == Some(group_id) {
-            self.group_scope = super::GroupScope::All;
+            self.group_scope = super::GroupScope::RootOnly;
         }
         self.refresh_secrets().await
     }
