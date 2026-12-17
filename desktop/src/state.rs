@@ -1568,6 +1568,9 @@ pub struct DesktopApp {
     pub(crate) bg_task_rx: Option<tokio::sync::oneshot::Receiver<BgTaskCompletion>>,
     /// Bumped on lock, disconnect, mode switch, vault switch, and active-vault delete.
     context_gen: u64,
+    /// Vault whose app-level caches were last aligned. `None` after a context reset,
+    /// so the next sync can tell an implicit successor switch from a first selection.
+    last_synced_vault_id: Option<Id>,
     /// Deferred navigation confirmation when leaving a dirty editor draft.
     pub pending_editor_nav: Option<PendingEditorNav>,
     /// Encrypted fields explicitly toggled visible during the current Reveal.
@@ -1805,6 +1808,7 @@ impl DesktopApp {
             bg_busy_label: None,
             bg_task_rx: None,
             context_gen: 0,
+            last_synced_vault_id: None,
             pending_editor_nav: None,
             revealed_hidden_fields: HashSet::new(),
             custom_icon_pixels: HashMap::new(),
@@ -1919,9 +1923,21 @@ impl DesktopApp {
         app
     }
 
+    /// If `refresh_active` published a different vault than the one whose
+    /// caches were last aligned, run the shared vault-context reset.
+    pub(crate) fn note_active_vault(&mut self) {
+        let now = self.backend.selected_vault_id();
+        if self.last_synced_vault_id.is_some() && self.last_synced_vault_id != now {
+            self.reset_interaction_context(None);
+            self.sync_custom_icon_pixels();
+        }
+        self.last_synced_vault_id = self.backend.selected_vault_id();
+    }
+
     /// Mirror backend domain state (capabilities/templates/certs/keys/ssh-agent)
     /// into app-level fields after any refresh.
     pub(crate) fn sync_domain_state(&mut self) {
+        self.note_active_vault();
         self.capabilities = self.backend.capabilities().cloned();
         self.cert_key_ui_enabled = self.backend.cert_key_ui_enabled();
         self.templates = self.backend.templates().to_vec();
@@ -2107,15 +2123,22 @@ impl DesktopApp {
             && completion.target_vault_id == self.backend.selected_vault_id()
     }
 
-    /// Wipe secrets first, then drop vault-scoped drafts and overlays.
+    /// Wipe secrets first, then drop vault-scoped drafts, icon caches, and overlays.
     ///
-    /// Called on lock, disconnect, mode switch, vault switch, and confirmed
-    /// active-vault delete. Increments [`Self::context_generation`] so a
-    /// background completion from the previous context cannot land.
+    /// Called on lock, disconnect, mode switch, explicit vault switch, vault
+    /// create, confirmed active-vault delete, and an implicit successor switch.
+    /// Increments [`Self::context_generation`] so a background completion from
+    /// the previous context cannot land.
     pub(crate) fn reset_interaction_context(&mut self, tx: Option<&mut Tx>) {
         self.context_gen = self.context_gen.wrapping_add(1);
+        self.last_synced_vault_id = None;
         self.bg_task_rx = None;
         self.bg_busy_label = None;
+        self.custom_icon_pixels.clear();
+        self.custom_icon_pixels_by_sha.clear();
+        self.custom_icon_shas.clear();
+        self.selected_policy_ids.clear();
+        self.clear_mirrored_domain();
         self.backend.wipe_transient_secrets();
         self.clear_secret_inputs();
         let view_mode = self.secret_view_mode;
@@ -2342,15 +2365,9 @@ impl DesktopApp {
             PendingEditorNav::SelectVault(vid) => self.select_vault(vid),
             PendingEditorNav::SelectSecret { secret_id } => self.select_secret(secret_id),
             PendingEditorNav::SwitchDbProfile(alias) => {
-                let rt = Arc::clone(&self.tokio_rt);
-                match rt.block_on(self.backend.switch_vgdb_profile(&alias)) {
-                    Ok(path) => {
-                        self.local_db_path_edit
-                            .replace_text(path.display().to_string());
-                        self.sync_domain_state();
-                    }
-                    Err(e) => self.set_error(e),
-                }
+                self.editor
+                    .reset_clean(&secret_type, group_id, view_mode, template.as_ref());
+                self.switch_db_profile(&alias);
             }
         }
     }
@@ -2510,11 +2527,6 @@ impl DesktopApp {
             return;
         }
         self.reset_interaction_context(None);
-        self.clear_mirrored_domain();
-        self.custom_icon_pixels.clear();
-        self.custom_icon_pixels_by_sha.clear();
-        self.custom_icon_shas.clear();
-        self.selected_policy_ids.clear();
         self.domain_view = DomainView::Secrets;
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.select_vault(vault_id)) {

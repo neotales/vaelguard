@@ -1947,12 +1947,6 @@ impl DesktopApp {
                 let active = self.backend.selected_vault_id() == Some(vault_id);
                 if active {
                     self.reset_interaction_context(None);
-                    self.certs.clear();
-                    self.keys.clear();
-                    self.templates.clear();
-                    self.selected_cert_id = None;
-                    self.selected_key_id = None;
-                    self.ssh_agent_status = None;
                 }
                 match rt.block_on(self.backend.delete_vault(vault_id)) {
                     Ok(()) => {
@@ -1960,6 +1954,7 @@ impl DesktopApp {
                             self.cancel_vault_edit();
                         }
                         self.sync_domain_state();
+                        self.sync_custom_icon_pixels();
                         self.set_info("Vault deleted.");
                     }
                     Err(e) => self.set_error(e),

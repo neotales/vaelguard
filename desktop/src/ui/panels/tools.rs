@@ -2436,10 +2436,16 @@ impl DesktopApp {
         let Some(vault_id) = self.editing_vault_id else {
             return;
         };
+        let before = self.backend.selected_vault_id();
         let rt = Arc::clone(&self.tokio_rt);
         if let Err(e) = rt.block_on(self.backend.refresh_active()) {
             self.vault_edit_conflict = true;
             self.set_error(e);
+            return;
+        }
+        self.sync_domain_state();
+        if before.is_some() && self.backend.selected_vault_id() != before {
+            self.set_info("Active vault changed; edit cancelled.");
             return;
         }
         let Some(vault) = self
@@ -2523,12 +2529,16 @@ impl DesktopApp {
             2 => VaultKind::Service,
             _ => VaultKind::Personal,
         };
+        let previous = self.backend.selected_vault_id();
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
                 .create_vault(&slug, &name, desc.as_deref(), kind),
         ) {
             Ok(v) => {
+                if previous != Some(v.id) {
+                    self.reset_interaction_context(None);
+                }
                 self.cancel_vault_edit();
                 self.sync_domain_state();
                 self.sync_custom_icon_pixels();

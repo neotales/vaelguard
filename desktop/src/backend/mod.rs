@@ -2074,6 +2074,7 @@ impl DesktopBackend {
         self.keys.clear();
         self.ssh_secret_identities.clear();
         self.member_shares.clear();
+        self.audit.clear();
     }
 
     /// Whether the entry list ignores directory scope (Flat K/V).
@@ -2242,12 +2243,6 @@ impl DesktopBackend {
                     // Singleton: exactly one vault via local.vault().
                     let vault = local.vault().await?;
                     self.vaults = vec![VaultSummary::from(vault)];
-                    self.audit = local
-                        .list_audit(0, 50)
-                        .await?
-                        .into_iter()
-                        .map(AuditSummary::from_local)
-                        .collect::<Result<Vec<_>, _>>()?;
                 }
                 // Local capabilities are synthesized without a round-trip.
                 let caps = CapabilitiesDto {
@@ -2280,11 +2275,6 @@ impl DesktopBackend {
                     .map(VaultSummary::from)
                     .collect();
                 self.remote_vaults = self.vaults.clone();
-                self.audit = remote
-                    .list_audit(self.selected_vault_id, 0, 50)
-                    .await
-                    .map(|r| r.audit.into_iter().map(AuditSummary::from_remote).collect())
-                    .unwrap_or_default();
                 if let Some(caps) = remote_caps {
                     self.apply_capabilities(&caps);
                 }
@@ -2305,6 +2295,32 @@ impl DesktopBackend {
                 .and_then(|slug| self.vaults.iter().find(|v| v.slug == slug))
                 .or_else(|| self.vaults.first())
                 .map(|v| v.id);
+        }
+
+        // Audit is vault-scoped. Fetch it only after the successor id is published
+        // so a disappeared vault cannot leak its log into the next context.
+        match self.mode {
+            BackendMode::Local => {
+                if !(self.use_daemon && self.daemon_unlocked && self.local.is_none())
+                    && let Some(local) = self.local.as_ref()
+                {
+                    self.audit = local
+                        .list_audit(0, 50)
+                        .await?
+                        .into_iter()
+                        .map(AuditSummary::from_local)
+                        .collect::<Result<Vec<_>, _>>()?;
+                }
+            }
+            BackendMode::Remote => {
+                if let Some(remote) = self.remote.as_ref() {
+                    self.audit = remote
+                        .list_audit(self.selected_vault_id, 0, 50)
+                        .await
+                        .map(|r| r.audit.into_iter().map(AuditSummary::from_remote).collect())
+                        .unwrap_or_default();
+                }
+            }
         }
 
         self.refresh_secrets().await
@@ -2405,6 +2421,10 @@ impl DesktopBackend {
                     .map(|v| v.row_version);
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 remote.delete_vault(vault_id, expected).await?;
+                // Drop the confirmed delete from both caches before the fallible
+                // refresh, so a failed refresh cannot resurrect the trashed vault.
+                self.vaults.retain(|v| v.id != vault_id);
+                self.remote_vaults.retain(|v| v.id != vault_id);
                 if self.selected_vault_id == Some(vault_id) {
                     // Clear the deleted vault completely before a successor is chosen,
                     // even if no vault remains or the refresh below fails.

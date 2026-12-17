@@ -7534,6 +7534,42 @@ fn terra_astra_vault_selector_manager_search_scope_and_group_menu() {
             .is_some_and(|v| v > captured)
     );
 
+    rt.update(|s, _| {
+        s.vault_name_edit.replace_text("UI Vault Renamed");
+        s.vault_desc_edit.replace_text("renamed from the manager");
+    });
+    assert!(rt.accessibility_action("save-vault-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.vault_edit_conflict);
+    assert!(rt.state.editing_vault_id.is_none());
+    let saved = rt
+        .state
+        .backend
+        .vaults()
+        .iter()
+        .find(|v| v.slug == "ui-vault")
+        .expect("renamed vault remains listed");
+    assert_eq!(saved.name, "UI Vault Renamed");
+    assert_eq!(
+        saved.description.as_deref(),
+        Some("renamed from the manager")
+    );
+    assert_eq!(
+        rt.state.backend.selected_vault().unwrap().name,
+        "UI Vault Renamed"
+    );
+    let saved_tree = rt.accessibility_json();
+    let selector = find_a11y_node(&saved_tree, "vault-selector-trigger").unwrap();
+    let selector_value = selector["value"].as_str().unwrap_or("");
+    assert!(
+        selector_value.contains("UI Vault Renamed"),
+        "header selector should show the saved name, got {selector_value}"
+    );
+    assert_eq!(
+        find_a11y_node(&saved_tree, "group-root").unwrap()["name"],
+        "UI Vault Renamed"
+    );
+
     assert!(rt.accessibility_action("vault-delete-shared-beta", Ak::Click, None));
     rt.frame(0.0);
     assert!(matches!(
@@ -7627,6 +7663,52 @@ fn terra_astra_vault_selector_manager_search_scope_and_group_menu() {
         "Shared Name"
     );
 
+    assert!(rt.state.backend.search_query().trim().is_empty());
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(rt.accessibility_action("search-scope", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.search_all_vaults());
+    assert!(rt.state.backend.search_query().trim().is_empty());
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::RootOnly);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .all(|s| s.vault_id == alpha.id && s.group_id.is_none())
+    );
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "alpha-root")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.key == "team/alpha-nested"
+                || s.key == "beta-root"
+                || s.key == "literal-root")
+    );
+    let scoped = rt.accessibility_json();
+    let entries = find_a11y_node(&scoped, "entries-list").unwrap().to_string();
+    assert!(
+        entries.contains("alpha-root"),
+        "active-vault root item must stay visible"
+    );
+    assert!(
+        !entries.contains("beta-root")
+            && !entries.contains("team/alpha-nested")
+            && !entries.contains("literal-root"),
+        "RootOnly with an empty query must not display other vaults or subgroups: {entries}"
+    );
+    assert!(rt.accessibility_action("search-scope", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.search_all_vaults());
+
     let tree = rt.accessibility_json();
     let row = find_a11y_node(&tree, &format!("group-row-{group_id}")).unwrap();
     let item = find_a11y_node(row, &format!("group-{group_id}")).unwrap();
@@ -7634,8 +7716,29 @@ fn terra_astra_vault_selector_manager_search_scope_and_group_menu() {
     assert_eq!(item["name"], group_name);
     assert!(find_a11y_node(row, &format!("group-menu-{group_id}")).is_some());
     assert!(find_a11y_node(item, &format!("group-menu-{group_id}")).is_none());
+    let nested = find_a11y_node(&tree, "group-children-root").unwrap();
+    assert_eq!(nested["role"], "group");
+    assert!(find_a11y_node(nested, &format!("group-{group_id}")).is_some());
+    assert!(find_a11y_node(nested, &format!("group-menu-{group_id}")).is_some());
+    assert!(find_a11y_node(nested, &format!("group-row-{group_id}")).is_some());
     let menu_btn = find_a11y_node(&tree, &format!("group-menu-{group_id}")).unwrap();
     assert_eq!(menu_btn["name"], format!("Actions for {group_name}"));
+
+    assert!(rt.accessibility_action(&format!("group-{group_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.group_scope(), GroupScope::Group(group_id));
+    assert!(rt.accessibility_action(&format!("group-{group_id}"), Ak::Focus, None));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.backend.group_scope(),
+        GroupScope::RootOnly,
+        "ArrowUp from a nested tree item selects the parent vault root"
+    );
 
     assert!(rt.accessibility_action(&format!("group-menu-{group_id}"), Ak::Click, None));
     rt.frame(0.0);

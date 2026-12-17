@@ -3,7 +3,7 @@
 //! and list toolbar.
 
 use super::controls::{Button, selection_row};
-use rune::{El, ScrollSpec, col, row, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, glyphs};
 use vaelguard_core::api::GroupDto;
 use vaelguard_core::{Id, MAX_FOLDER_DEPTH};
@@ -109,72 +109,133 @@ fn group_actions_menu(
         .build(k, overlays)
 }
 
-fn append_group_tree_rows(
+fn folder_tree_keys(groups: &[GroupDto]) -> Vec<String> {
+    let mut keys = vec!["group-root".to_owned()];
+    fn walk(groups: &[GroupDto], parent_id: Option<Id>, keys: &mut Vec<String>) {
+        for g in sorted_children(groups, parent_id) {
+            keys.push(format!("group-{}", g.id));
+            walk(groups, Some(g.id), keys);
+        }
+    }
+    walk(groups, None, &mut keys);
+    keys
+}
+
+/// ArrowUp/ArrowDown move focus and selection among tree items. Action buttons
+/// stay out of that sequence. Rune delivers the key to this handler while a
+/// descendant tree item is focused (`El::on_key`).
+fn on_folder_tree_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.open_dropdown != OpenDropdown::None {
+        return false;
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.shift {
+        return false;
+    }
+    let dir = match ev.key {
+        Key::Down => 1isize,
+        Key::Up => -1isize,
+        _ => return false,
+    };
+    let Some(focused) = tx.focused() else {
+        return false;
+    };
+    let keys = folder_tree_keys(s.backend.groups());
+    let Some(idx) = keys.iter().position(|key| key == focused) else {
+        return false;
+    };
+    let next = idx as isize + dir;
+    if next < 0 || next >= keys.len() as isize {
+        return true;
+    }
+    let key = keys[next as usize].clone();
+    tx.focus(key.clone(), true);
+    if key == "group-root" {
+        s.select_group_scope(GroupScope::RootOnly);
+    } else if let Some(raw) = key.strip_prefix("group-")
+        && let Ok(id) = raw.parse()
+    {
+        s.select_group_scope(GroupScope::Group(id));
+    }
+    true
+}
+
+fn group_tree_node(
     s: &DesktopApp,
     k: &Kit,
     overlays: &mut Vec<El>,
     groups: &[GroupDto],
-    parent_id: Option<Id>,
+    g: &GroupDto,
     depth: usize,
-    out: &mut Vec<El>,
-) {
+) -> El {
     let c = &k.c;
+    let gid = g.id;
     let indent = (depth as f32) * 14.0;
-    for g in sorted_children(groups, parent_id) {
-        let gid = g.id;
-        let active = s.backend.group_scope() == GroupScope::Group(gid);
-        let ink = if active { c.text_base } else { c.text_muted };
-        let icon_ref = s
-            .backend
-            .group_icon_id(gid)
-            .or(g.icon_id.as_deref().filter(|ic| !ic.is_empty()));
-
-        let item = selection_row(
-            row()
-                .key(format!("group-{gid}"))
-                .role("treeitem")
-                .label(g.name.as_str())
-                .checked(active)
-                .focusable(true)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .h(32.0)
-                .pl(8.0 + indent)
-                .pr(4.0)
-                .gap(6.0)
-                .center_y(),
-            k,
-            active,
-        )
-        .on_press(move |s: &mut DesktopApp| {
-            s.select_group_scope(GroupScope::Group(gid));
-        })
-        .child(render_entry_icon(s, icon_ref, "folder", 13.0, ink).a11y_hidden())
-        .child(
-            text(g.name.as_str())
-                .font(k.ty.small_medium)
-                .color(ink)
-                .grow(1.0)
-                .truncate()
-                .a11y_hidden(),
-        );
-        // Container is not a button. The treeitem and the actions trigger are siblings.
-        out.push(
-            row()
-                .key(format!("group-row-{gid}"))
+    let active = s.backend.group_scope() == GroupScope::Group(gid);
+    let ink = if active { c.text_base } else { c.text_muted };
+    let icon_ref = s
+        .backend
+        .group_icon_id(gid)
+        .or(g.icon_id.as_deref().filter(|ic| !ic.is_empty()));
+    let item = selection_row(
+        row()
+            .key(format!("group-{gid}"))
+            .role("treeitem")
+            .label(g.name.as_str())
+            .checked(active)
+            .focus_selected(active)
+            .focusable(true)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(32.0)
+            .pl(8.0 + indent)
+            .pr(4.0)
+            .gap(6.0)
+            .center_y(),
+        k,
+        active,
+    )
+    .on_press(move |s: &mut DesktopApp| {
+        s.select_group_scope(GroupScope::Group(gid));
+    })
+    .child(render_entry_icon(s, icon_ref, "folder", 13.0, ink).a11y_hidden())
+    .child(
+        text(g.name.as_str())
+            .font(k.ty.small_medium)
+            .color(ink)
+            .grow(1.0)
+            .truncate()
+            .a11y_hidden(),
+    );
+    // The treeitem and the actions trigger are siblings, never nested.
+    let header = row()
+        .key(format!("group-row-{gid}"))
+        .w_full()
+        .h(32.0)
+        .gap(2.0)
+        .center_y()
+        .child(item)
+        .child(group_actions_menu(s, k, overlays, gid, g, icon_ref));
+    let mut node = col()
+        .key(format!("group-node-{gid}"))
+        .w_full()
+        .child(header);
+    if depth < MAX_FOLDER_DEPTH {
+        let children = sorted_children(groups, Some(gid));
+        if !children.is_empty() {
+            let mut nested = col()
+                .key(format!("group-children-{gid}"))
+                .role("group")
+                .label(format!("{} subgroups", g.name))
                 .w_full()
-                .h(32.0)
-                .gap(2.0)
-                .center_y()
-                .child(item)
-                .child(group_actions_menu(s, k, overlays, gid, g, icon_ref)),
-        );
-
-        if depth < MAX_FOLDER_DEPTH {
-            append_group_tree_rows(s, k, overlays, groups, Some(gid), depth + 1, out);
+                .gap(2.0);
+            for child in children {
+                nested = nested.child(group_tree_node(s, k, overlays, groups, child, depth + 1));
+            }
+            node = node.child(nested);
         }
     }
+    node
 }
 
 fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
@@ -237,6 +298,7 @@ fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .label(name.clone())
             .help(format!("{root_count} at vault root"))
             .checked(active)
+            .focus_selected(active)
             .focusable(true)
             .grow(1.0)
             .shrink()
@@ -264,21 +326,34 @@ fn vault_root_row(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .color(c.text_faint)
             .a11y_hidden(),
     );
-    row()
+    let header = row()
         .key("group-root-row")
         .w_full()
         .h(32.0)
         .gap(2.0)
         .center_y()
         .child(item)
-        .child(menu)
+        .child(menu);
+    let mut node = col().key("group-node-root").w_full().child(header);
+    let groups = s.backend.groups();
+    let children = sorted_children(groups, None);
+    if !children.is_empty() {
+        let mut nested = col()
+            .key("group-children-root")
+            .role("group")
+            .label("Folders")
+            .w_full()
+            .gap(2.0);
+        for child in children {
+            nested = nested.child(group_tree_node(s, k, overlays, groups, child, 1));
+        }
+        node = node.child(nested);
+    }
+    node
 }
 
 pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
-    let mut group_rows = vec![vault_root_row(s, k, overlays)];
-    append_group_tree_rows(s, k, overlays, s.backend.groups(), None, 1, &mut group_rows);
-
     col()
         .key("sidebar")
         .role("navigation")
@@ -298,6 +373,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> 
                 .label("Vault")
                 .w_full()
                 .gap(2.0)
-                .children(group_rows),
+                .on_key(on_folder_tree_key)
+                .child(vault_root_row(s, k, overlays)),
         )
 }
