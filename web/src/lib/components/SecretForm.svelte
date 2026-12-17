@@ -59,6 +59,7 @@
 		vaultEncryptionMode?: EncryptionMode | null;
 		onclose: () => void;
 		onsaved: (secret: SecretSummaryDto, isNew: boolean) => void;
+		onbusy?: (busy: boolean) => void;
 		onlocked: () => void;
 		onunauthorized: () => void;
 	};
@@ -77,6 +78,7 @@
 		vaultEncryptionMode = null,
 		onclose,
 		onsaved,
+		onbusy,
 		onlocked,
 		onunauthorized
 	}: Props = $props();
@@ -204,6 +206,12 @@
 	let clearNotes = $state(false);
 
 	let busy = $state(false);
+	let active = true;
+
+	function setBusy(next: boolean) {
+		busy = next;
+		if (active) onbusy?.(next);
+	}
 	let errorMsg = $state<string | null>(null);
 
 	// Custom field adder state
@@ -326,6 +334,8 @@
 	}
 
 	onDestroy(() => {
+		active = false;
+		onbusy?.(false);
 		wipeBuffers(allSealedBuffers());
 	});
 
@@ -333,21 +343,24 @@
 		const next = templateByIndex(value);
 		if (!next || next === template) return;
 		const oldByKey = new Map(fieldRows.map((row) => [row.fieldKey, row]));
-		const reused = new SvelteSet<number>();
+		const transferred = new SvelteSet<SecretBuffer>();
 		const rows = buildRows(next, editDetail).map((row) => {
 			const old = oldByKey.get(row.fieldKey);
 			if (!old) return row;
-			reused.add(old.id);
 			row.plainValue = old.plainValue;
 			if (row.sealedBuffer && old.sealedBuffer) {
 				row.sealedBuffer.wipe();
 				row.sealedBuffer = old.sealedBuffer;
+				transferred.add(old.sealedBuffer);
 				old.sealedBuffer = null;
 			}
 			return row;
 		});
 		for (const old of fieldRows) {
-			if (!reused.has(old.id)) old.sealedBuffer?.wipe();
+			if (old.sealedBuffer && !transferred.has(old.sealedBuffer)) {
+				old.sealedBuffer.wipe();
+				old.sealedBuffer = null;
+			}
 		}
 		template = next;
 		fieldRows = rows;
@@ -497,7 +510,7 @@
 			return;
 		}
 
-		busy = true;
+		setBusy(true);
 		try {
 			let saved: SecretSummaryDto;
 			if (editDetail) {
@@ -506,7 +519,7 @@
 					fields = buildUpdateFields();
 				} catch (fieldError) {
 					errorMsg = fieldError instanceof Error ? fieldError.message : 'Check the fields.';
-					busy = false;
+					setBusy(false);
 					return;
 				}
 				const payload: UpdateSecretInput = {
@@ -532,6 +545,7 @@
 				if (clearNotes) payload.notes = null;
 				else if (notesBuffer.length > 0) payload.notes = notesBuffer;
 				saved = await updateSecret(vaultId, editDetail.secret.id, payload);
+				if (!active) return;
 				wipeAll();
 				onsaved(saved, false);
 			} else {
@@ -540,7 +554,7 @@
 					fields = buildCreateFields();
 				} catch (fieldError) {
 					errorMsg = fieldError instanceof Error ? fieldError.message : 'Check the fields.';
-					busy = false;
+					setBusy(false);
 					return;
 				}
 				const payload: CreateSecretInput = {
@@ -561,10 +575,12 @@
 				payload.value = valueBuffer;
 				if (notesBuffer.length > 0) payload.notes = notesBuffer;
 				saved = await createSecret(vaultId, payload);
+				if (!active) return;
 				wipeAll();
 				onsaved(saved, true);
 			}
 		} catch (error) {
+			if (!active) return;
 			if (isUnauthorizedError(error)) {
 				wipeAll();
 				onunauthorized();
@@ -577,7 +593,7 @@
 			}
 			errorMsg = describeVaultError(error);
 		} finally {
-			busy = false;
+			if (active) setBusy(false);
 		}
 	}
 </script>

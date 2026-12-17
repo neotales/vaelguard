@@ -107,6 +107,8 @@
 	let noticeMsg = $state<string | null>(null);
 	let loading = $state(false);
 	let loadSeq = 0;
+	let revealGen = 0;
+	let formGen = 0;
 
 	// Certs state
 	let certs = $state<CertSummaryDto[]>([]);
@@ -232,6 +234,9 @@
 	);
 
 	function resetSelection() {
+		revealGen++;
+		formGen++;
+		busy = false;
 		wipeBuffersLocal();
 		selectedCert = null;
 		detailOpen = false;
@@ -296,10 +301,14 @@
 
 	onDestroy(() => {
 		loadSeq++;
+		revealGen++;
+		formGen++;
 		wipeAllBuffers();
 	});
 
 	function closeDetail() {
+		revealGen++;
+		busy = false;
 		wipeBuffersLocal();
 		certChain = [];
 		confirmDeleteCert = false;
@@ -310,13 +319,18 @@
 	}
 
 	function closeForm() {
-		if (busy) return;
+		formGen++;
+		revealGen++;
 		wipeBuffersLocal();
 		formOpen = false;
 		editingId = null;
+		busy = false;
 	}
 
 	function selectCert(cert: CertSummaryDto) {
+		revealGen++;
+		formGen++;
+		busy = false;
 		wipeBuffersLocal();
 		certChain = [];
 		confirmDeleteCert = false;
@@ -331,6 +345,9 @@
 	}
 
 	function selectKey(key: KeySummaryDto) {
+		revealGen++;
+		formGen++;
+		busy = false;
 		wipeBuffersLocal();
 		confirmRevokeKey = false;
 		confirmDeleteKey = false;
@@ -446,6 +463,7 @@
 			errorMsg = 'Name is required.';
 			return;
 		}
+		const gen = formGen;
 		busy = true;
 		try {
 			const chain = certForm.chainText
@@ -471,6 +489,7 @@
 					expires_at: certForm.expiresAt.trim() === '' ? undefined : certForm.expiresAt.trim(),
 					disabled: certForm.disabled
 				});
+				if (gen !== formGen) return;
 				selectedCert = detail.cert;
 				onannounce(`Saved certificate ${detail.cert.name}.`);
 			} else {
@@ -490,6 +509,7 @@
 					expires_at: certForm.expiresAt.trim() === '' ? undefined : certForm.expiresAt.trim(),
 					disabled: certForm.disabled
 				});
+				if (gen !== formGen) return;
 				selectedCert = detail.cert;
 				onannounce(`Created certificate ${detail.cert.name}.`);
 			}
@@ -500,9 +520,10 @@
 			detailOpen = true;
 			await loadList();
 		} catch (error) {
+			if (gen !== formGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === formGen) busy = false;
 		}
 	}
 
@@ -524,6 +545,7 @@
 			errorMsg = 'Private key material is required for a private key.';
 			return;
 		}
+		const gen = formGen;
 		busy = true;
 		try {
 			const base = {
@@ -548,9 +570,11 @@
 					description: keyForm.description.trim() === '' ? undefined : keyForm.description.trim(),
 					expected_row_version: selectedKey.row_version
 				});
+				if (gen !== formGen) return;
 				onannounce(`Saved key ${saved.name}.`);
 			} else {
 				saved = await createKey(vaultId, base);
+				if (gen !== formGen) return;
 				onannounce(`Created key ${saved.name}.`);
 			}
 			selectedKey = saved;
@@ -560,40 +584,37 @@
 			editingId = null;
 			detailOpen = true;
 			await loadList();
+			if (gen !== formGen) return;
 			selectedKey = keys.find((row) => row.id === saved.id) ?? saved;
 		} catch (error) {
+			if (gen !== formGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === formGen) busy = false;
 		}
 	}
 
 	async function revealCertMaterial() {
 		if (busy || !selectedCert) return;
+		const gen = ++revealGen;
+		const certId = selectedCert.id;
 		busy = true;
 		errorMsg = null;
 		try {
-			const detail = await getCert(vaultId, selectedCert.id);
+			const detail = await getCert(vaultId, certId);
+			if (gen !== revealGen || selectedCert?.id !== certId) return;
 			selectedCert = detail.cert;
 			wipeBuffers([certLeafBuffer]);
 			certLeafBuffer = detail.leaf === undefined ? null : SecretBuffer.fromBase64(detail.leaf);
-			certChain = detail.chain.map((entry) => {
-				try {
-					const decoded = SecretBuffer.fromBase64(entry);
-					const text = decoded.toUtf8();
-					decoded.wipe();
-					return text;
-				} catch {
-					return entry;
-				}
-			});
+			certChain = detail.chain.map(decodeBase64Text);
 			if (certLeafBuffer === null) {
 				noticeMsg = 'This certificate has no public leaf material to show.';
 			}
 		} catch (error) {
+			if (gen !== revealGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === revealGen) busy = false;
 		}
 	}
 
@@ -605,10 +626,16 @@
 
 	async function revealPrivateKey() {
 		if (busy || !selectedKey || selectedKey.revoked_at) return;
+		const gen = ++revealGen;
+		const keyId = selectedKey.id;
 		busy = true;
 		errorMsg = null;
 		try {
-			const revealed = await revealKey(vaultId, selectedKey.id);
+			const revealed = await revealKey(vaultId, keyId);
+			if (gen !== revealGen || selectedKey?.id !== keyId) {
+				revealed.private_key?.wipe();
+				return;
+			}
 			wipeBuffers([privateBuffer]);
 			privateBuffer = revealed.private_key;
 			if (privateBuffer !== null) wipeTimer.start();
@@ -616,9 +643,10 @@
 				noticeMsg = 'This key has no private material to show.';
 			}
 		} catch (error) {
+			if (gen !== revealGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === revealGen) busy = false;
 		}
 	}
 
@@ -860,6 +888,9 @@
 					<Sheet.Title>{selectedCert.name}</Sheet.Title>
 				</Sheet.Header>
 				<div class="flex flex-col gap-4">
+					{#if errorMsg}
+						<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+					{/if}
 					<div class="flex flex-wrap items-center gap-2 pr-7">
 						<h4 class="text-base font-semibold">{selectedCert.name}</h4>
 						{#if selectedCert.disabled}
@@ -1007,6 +1038,9 @@
 					<Sheet.Title>{selectedKey.name}</Sheet.Title>
 				</Sheet.Header>
 				<div class="flex flex-col gap-4">
+					{#if errorMsg}
+						<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+					{/if}
 					<div class="flex flex-wrap items-center gap-2 pr-7">
 						<h4 class="text-base font-semibold">{selectedKey.name}</h4>
 						{#if selectedKey.revoked_at}
@@ -1182,6 +1216,9 @@
 								: 'New key'}
 					</Sheet.Title>
 				</Sheet.Header>
+				{#if errorMsg}
+					<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+				{/if}
 				{#if domain === 'cert'}
 					<form class="flex flex-col gap-4" onsubmit={submitCert}>
 						<div class="grid gap-3 sm:grid-cols-2">

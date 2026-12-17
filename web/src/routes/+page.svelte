@@ -104,6 +104,7 @@
 	// after the fragment is cleared from the URL; nothing redeems on its own.
 	let shareToken = $state<SecretBuffer | null>(null);
 	let shareRedeemSeq = 0;
+	let vaultListGen = 0;
 	let revealedShare = $state<RevealedMemberShare | null>(null);
 	let shareBusy = $state(false);
 	let shareError = $state<string | null>(null);
@@ -218,6 +219,27 @@
 		shareBusy = false;
 	}
 
+	/** Drop vault material immediately. Does not wait for a status round-trip. */
+	function markLockedLocal() {
+		if (systemStatus) {
+			systemStatus = { ...systemStatus, locked: true };
+		} else {
+			systemStatus = { locked: true, kek_id: null, db_mode: 'shared' };
+		}
+		wipeShare();
+		wipeWorkflowSecrets();
+		vaults = [];
+		selectedVaultId = null;
+		loadingVaults = false;
+		vaultListGen++;
+	}
+
+	/** Immediate authoritative lock wipe, then confirm status with the server. */
+	function handleLocked() {
+		markLockedLocal();
+		void refreshSystemStatus();
+	}
+
 	function claimShareFragment() {
 		const token = parseShareFragment(window.location.hash);
 		if (token === null) return;
@@ -245,14 +267,19 @@
 			shareToken = null;
 			announce('Shared item opened.');
 		} catch (error) {
+			if (seq !== shareRedeemSeq || phase !== 'in') return;
 			if (isUnauthorizedError(error)) {
 				wipeShare();
 				handleUnauthorized();
 				return;
 			}
+			if (isLockedError(error)) {
+				handleLocked();
+				return;
+			}
 			shareError = describeVaultError(error);
 		} finally {
-			shareBusy = false;
+			if (seq === shareRedeemSeq && phase === 'in') shareBusy = false;
 		}
 	}
 
@@ -275,6 +302,7 @@
 	}
 
 	function handleUnauthorized() {
+		vaultListGen++;
 		resetSignedInState();
 		phase = 'out';
 		authFailure = 'Your session expired. Sign in again to continue.';
@@ -294,38 +322,46 @@
 	}
 
 	async function loadVaultList() {
-		if (!systemStatus || systemStatus.locked) {
-			vaults = [];
-			selectedVaultId = null;
+		const gen = vaultListGen;
+		if (phase !== 'in' || !systemStatus || systemStatus.locked) {
+			if (gen === vaultListGen && phase === 'in') {
+				vaults = [];
+				selectedVaultId = null;
+			}
 			return;
 		}
 		loadingVaults = true;
 		workspaceError = null;
 		try {
 			const list = await listVaults();
+			if (gen !== vaultListGen || phase !== 'in' || systemStatus?.locked) return;
 			vaults = list;
 			if (selectedVaultId === null || !list.some((v) => v.id === selectedVaultId)) {
 				selectedVaultId = list[0]?.id ?? null;
 			}
 		} catch (error) {
+			if (gen !== vaultListGen || phase !== 'in') return;
 			if (isUnauthorizedError(error)) {
 				handleUnauthorized();
 				return;
 			}
 			if (isLockedError(error)) {
-				await refreshSystemStatus();
+				handleLocked();
 				return;
 			}
 			workspaceError = describeVaultError(error);
 		} finally {
-			loadingVaults = false;
+			if (gen === vaultListGen && phase === 'in') loadingVaults = false;
 		}
 	}
 
 	async function refreshSystemStatus() {
+		const gen = vaultListGen;
 		try {
-			systemStatus = await getSystemStatus();
-			if (systemStatus.locked) {
+			const status = await getSystemStatus();
+			if (gen !== vaultListGen || phase !== 'in') return;
+			systemStatus = status;
+			if (status.locked) {
 				wipeShare();
 				wipeWorkflowSecrets();
 				vaults = [];
@@ -334,6 +370,7 @@
 				await loadVaultList();
 			}
 		} catch (error) {
+			if (gen !== vaultListGen || phase !== 'in') return;
 			if (isUnauthorizedError(error)) {
 				handleUnauthorized();
 				return;
@@ -343,6 +380,7 @@
 	}
 
 	async function bootstrapSignedInSession(signedInEmail?: string) {
+		const gen = vaultListGen;
 		workspaceError = null;
 		if (signedInEmail) {
 			userEmail = signedInEmail;
@@ -353,6 +391,7 @@
 				getSystemStatus(),
 				getCapabilities().catch(() => null)
 			]);
+			if (gen !== vaultListGen || phase !== 'in') return;
 			me = profile;
 			if (profile.email) userEmail = profile.email;
 			systemStatus = status;
@@ -361,10 +400,14 @@
 			if (!status.locked) {
 				await loadVaultList();
 			} else {
+				wipeShare();
+				wipeWorkflowSecrets();
 				vaults = [];
 				selectedVaultId = null;
+				vaultListGen++;
 			}
 		} catch (error) {
+			if (gen !== vaultListGen || phase !== 'in') return;
 			if (isUnauthorizedError(error)) {
 				handleUnauthorized();
 				return;
@@ -389,24 +432,24 @@
 
 	async function handleLock() {
 		if (locking) return;
-		wipeShare();
-		wipeWorkflowSecrets();
 		locking = true;
 		workspaceError = null;
+		markLockedLocal();
 		try {
-			systemStatus = await lockSystem();
-			wipeShare();
-			wipeWorkflowSecrets();
-			vaults = [];
-			selectedVaultId = null;
+			const status = await lockSystem();
+			if (phase !== 'in') return;
+			systemStatus = status;
+			markLockedLocal();
 			announce('Vault locked.');
 			void checkHealth();
 		} catch (error) {
+			if (phase !== 'in') return;
 			if (isUnauthorizedError(error)) {
 				handleUnauthorized();
 				return;
 			}
 			workspaceError = describeVaultError(error);
+			void refreshSystemStatus();
 		} finally {
 			locking = false;
 		}
@@ -414,6 +457,7 @@
 
 	async function handleSignOut() {
 		if (signingOut) return;
+		vaultListGen++;
 		wipeShare();
 		wipeWorkflowSecrets();
 		signingOut = true;
@@ -734,12 +778,13 @@
 							{mePrincipalId}
 							oncertkeytoggle={setCertKeyEnabled}
 							onselectvault={(id: string | null) => {
+								wipeShare();
 								searchEntry = null;
 								selectedVaultId = id;
 							}}
 							onvaultschanged={() => void loadVaultList()}
 							onannounce={announce}
-							onlocked={() => void refreshSystemStatus()}
+							onlocked={handleLocked}
 							onunauthorized={handleUnauthorized}
 						/>
 					{:else if activeTab === 'api-keys'}
@@ -748,6 +793,7 @@
 						<GlobalSearchPanel
 							onvault={(hit: SearchHitDto) => {
 								if (hit.vault_id) {
+									if (hit.vault_id !== selectedVaultId) wipeShare();
 									selectedVaultId = hit.vault_id;
 									searchEntry = hit;
 									activeTab = 'vaults';
@@ -769,7 +815,7 @@
 					{:else if activeTab === 'templates'}
 						<CustomTemplatesPanel
 							onannounce={announce}
-							onlocked={() => void refreshSystemStatus()}
+							onlocked={handleLocked}
 							onunauthorized={handleUnauthorized}
 						/>
 					{:else if activeTab === 'policies'}
@@ -794,7 +840,7 @@
 							locked={isLocked}
 							{flavor}
 							onannounce={announce}
-							onlocked={() => void refreshSystemStatus()}
+							onlocked={handleLocked}
 							onunauthorized={handleUnauthorized}
 						/>
 					{:else if activeTab === 'audit'}
@@ -802,7 +848,7 @@
 							isAdmin={me?.is_admin ?? false}
 							{vaults}
 							locked={isLocked}
-							onlocked={() => void refreshSystemStatus()}
+							onlocked={handleLocked}
 							onunauthorized={handleUnauthorized}
 						/>
 					{/if}

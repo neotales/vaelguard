@@ -4,7 +4,7 @@
 	 * reveals in SecretBuffers with auto-wipe, attachments, version history,
 	 * trash/restore, and member share creation.
 	 */
-	import { onDestroy } from 'svelte';
+	import { onDestroy, untrack } from 'svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -87,6 +87,12 @@
 	let attachments = $state<AttachmentMetaDto[]>([]);
 	let loadingDetail = $state(true);
 	let loadSeq = 0;
+	let opGen = 0;
+
+	function invalidateOps() {
+		opGen++;
+		busy = false;
+	}
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
 	let noticeMsg = $state<string | null>(null);
@@ -221,29 +227,38 @@
 		void currentId;
 		void currentRowVersion;
 		void currentVault;
-		hideAndWipe();
-		wipeAttachmentInput();
-		noticeMsg = null;
-		errorMsg = null;
-		confirmTrash = false;
-		confirmPurge = false;
-		restoreVersionNum = null;
-		shareOpen = false;
-		confirmDeleteAttachmentId = null;
-		void loadDetail();
-		return () => {
+		untrack(() => {
+			invalidateOps();
 			hideAndWipe();
+			wipeAttachmentInput();
+			noticeMsg = null;
+			errorMsg = null;
+			confirmTrash = false;
+			confirmPurge = false;
+			restoreVersionNum = null;
+			shareOpen = false;
+			confirmDeleteAttachmentId = null;
+			void loadDetail();
+		});
+		return () => {
+			untrack(() => {
+				invalidateOps();
+				hideAndWipe();
+				wipeAttachmentInput();
+			});
 		};
 	});
 
 	onDestroy(() => {
 		loadSeq++;
+		invalidateOps();
 		hideAndWipe();
 		wipeAttachmentInput();
 	});
 
 	async function handleReveal() {
 		if (busy) return;
+		const gen = ++opGen;
 		hideAndWipe();
 		errorMsg = null;
 		noticeMsg = null;
@@ -252,6 +267,10 @@
 			const result = await revealSecret(vaultId, secretSummary.id, {
 				row_version: secretSummary.row_version
 			});
+			if (gen !== opGen) {
+				wipeRevealedSecret(result);
+				return;
+			}
 			// Per-field values are fetched on demand; drop the bulk field copies.
 			for (const field of result.fields) field.value?.wipe();
 			result.fields = [];
@@ -259,9 +278,10 @@
 			notesVisible = false;
 			wipeTimer.start();
 		} catch (error) {
+			if (gen !== opGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === opGen) busy = false;
 		}
 	}
 
@@ -280,6 +300,7 @@
 			fieldReveals = next;
 			return;
 		}
+		const gen = ++opGen;
 		busy = true;
 		errorMsg = null;
 		try {
@@ -287,6 +308,10 @@
 				consume: field.type_hint === 'totp' || field.type_hint === 'hotp',
 				valueKind: 'text'
 			});
+			if (gen !== opGen) {
+				wipeRevealedSecretField(entry);
+				return;
+			}
 			fieldReveals = { ...fieldReveals, [field.name]: entry };
 			wipeTimer.start();
 			if (field.type_hint === 'hotp') {
@@ -294,9 +319,10 @@
 				await loadDetail();
 			}
 		} catch (error) {
+			if (gen !== opGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (gen === opGen) busy = false;
 		}
 	}
 
@@ -321,13 +347,16 @@
 			errorMsg = 'Enter the recovery code to mark used.';
 			return;
 		}
+		const gen = ++opGen;
 		busy = true;
 		errorMsg = null;
+		let consumed: RevealedSecretField | null = null;
 		try {
-			await revealSecretField(vaultId, secretSummary.id, field.name, {
+			consumed = await revealSecretField(vaultId, secretSummary.id, field.name, {
 				consume: true,
 				code: buffer
 			});
+			if (gen !== opGen) return;
 			buffer.wipe();
 			const nextInputs = { ...recoveryInputs };
 			delete nextInputs[field.name];
@@ -343,9 +372,11 @@
 			onmutated('Recovery code marked used.');
 			await loadDetail();
 		} catch (error) {
+			if (gen !== opGen) return;
 			fail(error);
 		} finally {
-			busy = false;
+			if (consumed) wipeRevealedSecretField(consumed);
+			if (gen === opGen) busy = false;
 		}
 	}
 
@@ -433,14 +464,19 @@
 			const stem = file.name.replace(/\.[^.]*$/, '');
 			attachName = slugifyAttachment(stem);
 		}
+		const gen = ++opGen;
+		let bytes: Uint8Array | null = null;
 		try {
-			const bytes = new Uint8Array(await file.arrayBuffer());
+			bytes = new Uint8Array(await file.arrayBuffer());
+			if (gen !== opGen) return;
 			attachBuffer = SecretBuffer.fromBytes(bytes);
-			bytes.fill(0);
 		} catch {
+			if (gen !== opGen) return;
 			attachFile = null;
 			input.value = '';
 			errorMsg = 'The selected file could not be read.';
+		} finally {
+			bytes?.fill(0);
 		}
 	}
 

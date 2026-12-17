@@ -122,10 +122,42 @@
 		void load();
 	});
 
-	function openCreate() {
+	function blankFieldRows(): FieldRow[] {
+		return [
+			{
+				id: 1,
+				field_key: 'value',
+				target: 'value',
+				label: 'Value',
+				type_hint: 'password',
+				storage: 'sealed',
+				required: true,
+				featured: true
+			}
+		];
+	}
+
+	/** Drop the whole draft so a discarded or published sheet cannot be reused. */
+	function resetDraft() {
+		displayName = '';
+		leafLabel = 'Title';
+		valueLabel = 'Value';
+		fieldRows = blankFieldRows();
+		aliasRows = [];
+		nextRowId = 2;
 		errorMsg = null;
+	}
+
+	function openCreate() {
+		resetDraft();
 		noticeMsg = null;
 		showCreate = true;
+	}
+
+	function closeCreate() {
+		if (busy) return;
+		resetDraft();
+		showCreate = false;
 	}
 
 	function addFieldRow() {
@@ -222,7 +254,7 @@
 					.map((row) => ({ alias: row.alias.trim(), field_key: row.field_key.trim() }))
 			});
 			onannounce(`Published template ${created.display_name}.`);
-			displayName = '';
+			resetDraft();
 			showCreate = false;
 			await load();
 		} catch (error) {
@@ -382,7 +414,7 @@
 		<Sheet.Root
 			open={true}
 			onOpenChange={(open: boolean) => {
-				if (!open && !busy) showCreate = false;
+				if (!open) closeCreate();
 			}}
 		>
 			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
@@ -630,12 +662,7 @@
 						<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
 					{/if}
 					<Sheet.Footer>
-						<Button
-							type="button"
-							variant="outline"
-							disabled={busy}
-							onclick={() => (showCreate = false)}
-						>
+						<Button type="button" variant="outline" disabled={busy} onclick={closeCreate}>
 							Cancel
 						</Button>
 						<Button type="submit" disabled={busy}>

@@ -19,7 +19,7 @@
 		SlidersHorizontal,
 		Trash2
 	} from '@lucide/svelte';
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
@@ -33,14 +33,13 @@
 	import * as Sheet from '#lib/components/ui/sheet/index.js';
 	import { Switch } from '#lib/components/ui/switch/index.js';
 	import * as Table from '#lib/components/ui/table/index.js';
-	import * as Tabs from '#lib/components/ui/tabs/index.js';
 	import {
 		buildGroupTree,
 		flatKeyForSecret,
-		flattenVisibleGroups,
 		humanize,
 		projectFlatSecrets,
-		toggleGroup
+		toggleGroup,
+		type GroupTreeNode
 	} from '#lib/hierarchy';
 	import {
 		createGroup,
@@ -120,6 +119,10 @@
 	let includeDeleted = $state(untrack(() => initialTrashed));
 	let appliedInitial = false;
 	let viewOptionsOpen = $state(false);
+	let treeSearchAllFolders = $state(false);
+	let formBusy = $state(false);
+	let loadGen = 0;
+	let treeFocusId = $state<string | null>(null);
 
 	let selectedGroupId = $state<string | null>(null);
 	let expandedGroups = $state<Set<string>>(new Set());
@@ -152,7 +155,6 @@
 		});
 	});
 	const groupTree = $derived(buildGroupTree(groups, filteredSecrets));
-	const visibleGroupRows = $derived(flattenVisibleGroups(groupTree, expandedGroups));
 	const rootCount = $derived(filteredSecrets.filter((secret) => secret.group_id === null).length);
 	const templateName = (secret: SecretSummaryDto): string =>
 		templates.find(
@@ -162,8 +164,8 @@
 		)?.display_name ?? humanize(secret.secret_type);
 
 	const treeSecrets = $derived(
-		(filterText.trim() !== ''
-			? [...filteredSecrets]
+		(treeSearchAllFolders
+			? filteredSecrets
 			: filteredSecrets.filter((secret) => secret.group_id === selectedGroupId)
 		).sort((a, b) => a.sort_order - b.sort_order || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 	);
@@ -217,11 +219,18 @@
 		return false;
 	}
 
-	async function loadTemplates() {
+	function loadIsStale(gen: number, vaultId: string): boolean {
+		return gen !== loadGen || selectedVaultId !== vaultId || locked;
+	}
+
+	async function loadTemplates(gen: number, vaultId: string) {
 		try {
-			templates = await listTemplates();
+			const loaded = await listTemplates();
+			if (loadIsStale(gen, vaultId)) return;
+			templates = loaded;
 			templatesError = null;
 		} catch (error) {
+			if (loadIsStale(gen, vaultId)) return;
 			if (!fail(error)) {
 				templatesError = 'Templates could not be loaded.';
 			}
@@ -229,21 +238,27 @@
 	}
 
 	async function loadItems() {
+		const gen = ++loadGen;
 		const vault = selectedVault;
 		if (!vault || locked) {
-			groups = [];
-			secretsAll = [];
+			if (gen === loadGen) {
+				groups = [];
+				secretsAll = [];
+				loadingItems = false;
+			}
 			return;
 		}
+		const vaultId = vault.id;
 		loadingItems = true;
 		itemsError = null;
 		try {
 			const [loadedGroups, loadedSecrets] = await Promise.all([
-				listGroups(vault.id),
-				listSecrets(vault.id, {
+				listGroups(vaultId),
+				listSecrets(vaultId, {
 					include_deleted: includeDeleted || undefined
 				})
 			]);
+			if (loadIsStale(gen, vaultId)) return;
 			groups = loadedGroups;
 			secretsAll = loadedSecrets;
 			if (!appliedInitial && initialSecretId) {
@@ -273,12 +288,13 @@
 				selectedSecretId = null;
 			}
 			if (templates.length === 0) {
-				await loadTemplates();
+				await loadTemplates(gen, vaultId);
 			}
 		} catch (error) {
+			if (loadIsStale(gen, vaultId)) return;
 			fail(error);
 		} finally {
-			loadingItems = false;
+			if (!loadIsStale(gen, vaultId)) loadingItems = false;
 		}
 	}
 
@@ -298,12 +314,134 @@
 		groupError = null;
 		domain = 'secrets';
 		appliedInitial = false;
-		void loadItems();
+		treeSearchAllFolders = false;
+		formBusy = false;
+		treeFocusId = null;
+		untrack(() => {
+			void loadItems();
+		});
 	});
 
 	$effect(() => {
 		if (!certKeyEnabled && domain !== 'secrets') domain = 'secrets';
 	});
+
+	type TreeNavItem = {
+		id: string | null;
+		parentId: string | null;
+		hasChildren: boolean;
+		expanded: boolean;
+	};
+
+	function rendersChildItems(node: GroupTreeNode): boolean {
+		return node.children.some((child) => child.group_id !== null || rendersChildItems(child));
+	}
+
+	function treeItemDomId(id: string | null): string {
+		return `folder-treeitem-${selectedVault?.id ?? 'vault'}-${id ?? 'root'}`;
+	}
+
+	function collectTreeNav(nodes: GroupTreeNode[], parentId: string | null, into: TreeNavItem[]) {
+		for (const node of nodes) {
+			if (!node.group_id || !groupById(node.group_id)) {
+				collectTreeNav(node.children, parentId, into);
+				continue;
+			}
+			const hasChildren = rendersChildItems(node);
+			const expanded = expandedGroups.has(node.group_id);
+			into.push({ id: node.group_id, parentId, hasChildren, expanded });
+			if (expanded && hasChildren) collectTreeNav(node.children, node.group_id, into);
+		}
+	}
+
+	function visibleTreeItems(): TreeNavItem[] {
+		const items: TreeNavItem[] = [
+			{ id: null, parentId: null, hasChildren: true, expanded: rootExpanded }
+		];
+		if (rootExpanded) collectTreeNav(groupTree, null, items);
+		return items;
+	}
+
+	async function focusTreeItem(id: string | null) {
+		treeFocusId = id;
+		await tick();
+		document.getElementById(treeItemDomId(id))?.focus();
+	}
+
+	function selectFolder(id: string | null) {
+		selectedGroupId = id;
+		treeFocusId = id;
+	}
+
+	function ensureTreeFocusVisible() {
+		if (!visibleTreeItems().some((item) => item.id === treeFocusId)) treeFocusId = null;
+	}
+
+	function onTreeKeydown(event: KeyboardEvent, id: string | null) {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('[data-folder-actions]')) return;
+		const items = visibleTreeItems();
+		const index = items.findIndex((item) => item.id === id);
+		if (index < 0) return;
+		const current = items[index];
+		if (!current) return;
+
+		const move = (next: string | null) => {
+			event.preventDefault();
+			void focusTreeItem(next);
+		};
+
+		switch (event.key) {
+			case 'ArrowDown': {
+				const next = items[index + 1];
+				if (next) move(next.id);
+				else event.preventDefault();
+				break;
+			}
+			case 'ArrowUp': {
+				const prev = items[index - 1];
+				if (prev) move(prev.id);
+				else event.preventDefault();
+				break;
+			}
+			case 'ArrowRight': {
+				event.preventDefault();
+				if (!current.hasChildren) return;
+				if (!current.expanded) {
+					if (current.id === null) rootExpanded = true;
+					else expandedGroups = new Set([...expandedGroups, current.id]);
+					return;
+				}
+				const child = items[index + 1];
+				if (child && child.parentId === current.id) void focusTreeItem(child.id);
+				break;
+			}
+			case 'ArrowLeft': {
+				event.preventDefault();
+				if (current.hasChildren && current.expanded) {
+					if (current.id === null) rootExpanded = false;
+					else expandedGroups = toggleGroup(expandedGroups, current.id);
+					ensureTreeFocusVisible();
+					return;
+				}
+				if (current.id !== null) void focusTreeItem(current.parentId);
+				break;
+			}
+			case 'Home':
+				move(items[0]?.id ?? null);
+				break;
+			case 'End':
+				move(items[items.length - 1]?.id ?? null);
+				break;
+			case 'Enter':
+			case ' ':
+				event.preventDefault();
+				selectFolder(current.id);
+				break;
+			default:
+				break;
+		}
+	}
 
 	function groupById(id: string | null): GroupDto | null {
 		return id ? (groups.find((group) => group.id === id) ?? null) : null;
@@ -332,8 +470,20 @@
 	}
 
 	async function reloadGroups() {
-		if (!selectedVault) return;
-		groups = await listGroups(selectedVault.id);
+		const vault = selectedVault;
+		if (!vault || locked) return;
+		const gen = ++loadGen;
+		const vaultId = vault.id;
+		try {
+			const loaded = await listGroups(vaultId);
+			if (loadIsStale(gen, vaultId)) return;
+			groups = loaded;
+		} catch (error) {
+			if (loadIsStale(gen, vaultId)) return;
+			fail(error);
+		} finally {
+			if (gen === loadGen) loadingItems = false;
+		}
 	}
 
 	function openCreateGroup(parentId: string | null) {
@@ -501,6 +651,7 @@
 	}
 
 	function closeForm() {
+		if (formBusy) return;
 		formMode = 'closed';
 		editDetail = null;
 	}
@@ -599,6 +750,125 @@
 	{/if}
 {/snippet}
 
+{#snippet segment(label: string, pressed: boolean, onclick: () => void)}
+	<button
+		type="button"
+		aria-pressed={pressed}
+		class="inline-flex min-h-6 items-center justify-center rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+		class:border-border={pressed}
+		class:bg-card={pressed}
+		class:text-foreground={pressed}
+		class:shadow-sm={pressed}
+		class:border-transparent={!pressed}
+		{onclick}
+	>
+		{label}
+	</button>
+{/snippet}
+
+{#snippet folderActions(group: GroupDto)}
+	<div data-folder-actions>
+		<DropdownMenu.Root>
+			<DropdownMenu.Trigger
+				class="size-6 shrink-0 text-muted-foreground"
+				aria-label={`Actions for ${group.name}`}
+				onclick={(event: MouseEvent) => event.stopPropagation()}
+				onkeydown={(event: KeyboardEvent) => event.stopPropagation()}
+			>
+				<Ellipsis class="size-3.5" aria-hidden="true" />
+			</DropdownMenu.Trigger>
+			<DropdownMenu.Content align="end">
+				<DropdownMenu.Item onSelect={() => openCreateGroup(group.id)}>
+					<FolderPlus aria-hidden="true" /> New subgroup
+				</DropdownMenu.Item>
+				<DropdownMenu.Item onSelect={() => openEditGroup(group)}>
+					<Pencil aria-hidden="true" /> Edit group
+				</DropdownMenu.Item>
+				<DropdownMenu.Item
+					disabled={groupBusy || !canMoveGroup(group, -1)}
+					onSelect={() => void moveGroup(group, -1)}
+				>
+					<ArrowUp aria-hidden="true" /> Move up
+				</DropdownMenu.Item>
+				<DropdownMenu.Item
+					disabled={groupBusy || !canMoveGroup(group, 1)}
+					onSelect={() => void moveGroup(group, 1)}
+				>
+					<ArrowDown aria-hidden="true" /> Move down
+				</DropdownMenu.Item>
+				<DropdownMenu.Separator />
+				<DropdownMenu.Item
+					class="text-destructive data-[highlighted]:bg-destructive/10"
+					onSelect={() => openDeleteGroup(group)}
+				>
+					<Trash2 aria-hidden="true" /> Delete group
+				</DropdownMenu.Item>
+			</DropdownMenu.Content>
+		</DropdownMenu.Root>
+	</div>
+{/snippet}
+
+{#snippet folderNodes(nodes: GroupTreeNode[], level: number)}
+	{#each nodes as node (node.group_id ?? node.full_prefix)}
+		{#if node.group_id}
+			{@const group = groupById(node.group_id)}
+			{#if group}
+				{@const expanded = expandedGroups.has(group.id)}
+				{@const hasChildren = rendersChildItems(node)}
+				<div
+					id={treeItemDomId(group.id)}
+					role="treeitem"
+					aria-level={level}
+					aria-selected={selectedGroupId === group.id}
+					aria-expanded={hasChildren ? expanded : undefined}
+					tabindex={treeFocusId === group.id ? 0 : -1}
+					class="flex min-w-0 items-center gap-1 rounded-md py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+					class:bg-muted={selectedGroupId === group.id}
+					class:font-semibold={selectedGroupId === group.id}
+					style={`padding-left: ${(level - 1) * 14 + 4}px`}
+					onclick={() => selectFolder(group.id)}
+					onkeydown={(event) => onTreeKeydown(event, group.id)}
+				>
+					{#if hasChildren}
+						<button
+							type="button"
+							tabindex={-1}
+							aria-label={expanded ? `Collapse ${group.name}` : `Expand ${group.name}`}
+							class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+							onclick={(event) => {
+								event.stopPropagation();
+								expandedGroups = toggleGroup(expandedGroups, group.id);
+								ensureTreeFocusVisible();
+							}}
+						>
+							{#if expanded}
+								<ChevronDown class="size-3.5" aria-hidden="true" />
+							{:else}
+								<ChevronRight class="size-3.5" aria-hidden="true" />
+							{/if}
+						</button>
+					{:else}
+						<span class="size-5 shrink-0" aria-hidden="true"></span>
+					{/if}
+					<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+					<span class="min-w-0 flex-1 truncate">{group.name}</span>
+					<span class="shrink-0 text-xs font-normal text-muted-foreground">{node.count}</span>
+					{@render folderActions(group)}
+				</div>
+				{#if expanded && hasChildren}
+					<div role="group">
+						{@render folderNodes(node.children, level + 1)}
+					</div>
+				{/if}
+			{:else}
+				{@render folderNodes(node.children, level)}
+			{/if}
+		{:else}
+			{@render folderNodes(node.children, level)}
+		{/if}
+	{/each}
+{/snippet}
+
 <section class="flex min-w-0 flex-col gap-3" aria-label="Vault workspace">
 	{#if managingVaults}
 		<VaultManagementView
@@ -648,28 +918,26 @@
 
 			{#if selectedVault}
 				<div class="flex flex-wrap items-center gap-2">
-					<Tabs.Root
-						value={domain}
-						onValueChange={(value: string) => switchDomain(value as Domain)}
+					<div
+						role="group"
+						aria-label="Domain"
+						class="inline-flex h-8 w-fit items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-muted p-0.5 text-muted-foreground"
 					>
-						<Tabs.List aria-label="Domain">
-							<Tabs.Trigger value="secrets">Secrets</Tabs.Trigger>
-							{#if certKeyEnabled}
-								<Tabs.Trigger value="certs">Certs</Tabs.Trigger>
-								<Tabs.Trigger value="keys">Keys</Tabs.Trigger>
-							{/if}
-						</Tabs.List>
-					</Tabs.Root>
+						{@render segment('Secrets', domain === 'secrets', () => switchDomain('secrets'))}
+						{#if certKeyEnabled}
+							{@render segment('Certs', domain === 'certs', () => switchDomain('certs'))}
+							{@render segment('Keys', domain === 'keys', () => switchDomain('keys'))}
+						{/if}
+					</div>
 					{#if domain === 'secrets'}
-						<Tabs.Root
-							value={viewMode}
-							onValueChange={(value: string) => (viewMode = value as ViewMode)}
+						<div
+							role="group"
+							aria-label="View mode"
+							class="inline-flex h-8 w-fit items-center justify-center rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-muted p-0.5 text-muted-foreground"
 						>
-							<Tabs.List aria-label="View mode">
-								<Tabs.Trigger value="tree">Tree</Tabs.Trigger>
-								<Tabs.Trigger value="flat">Flat K/V</Tabs.Trigger>
-							</Tabs.List>
-						</Tabs.Root>
+							{@render segment('Tree', viewMode === 'tree', () => (viewMode = 'tree'))}
+							{@render segment('Flat K/V', viewMode === 'flat', () => (viewMode = 'flat'))}
+						</div>
 					{/if}
 				</div>
 
@@ -682,6 +950,27 @@
 							placeholder="Filter"
 							class="h-8 w-40 sm:w-52"
 						/>
+						{#if viewMode === 'tree'}
+							<div class="flex items-center gap-1.5">
+								<Switch
+									id="tree-all-folders"
+									checked={treeSearchAllFolders}
+									aria-label="All folders"
+									onCheckedChange={(checked: boolean) => (treeSearchAllFolders = checked)}
+								/>
+								<Label
+									for="tree-all-folders"
+									class={treeSearchAllFolders
+										? 'text-xs font-medium whitespace-nowrap text-foreground'
+										: 'text-xs font-normal whitespace-nowrap'}
+								>
+									All folders
+								</Label>
+							</div>
+							{#if treeSearchAllFolders}
+								<Badge variant="secondary">All folders</Badge>
+							{/if}
+						{/if}
 						<Popover.Root
 							open={viewOptionsOpen}
 							onOpenChange={(open: boolean) => (viewOptionsOpen = open)}
@@ -790,7 +1079,6 @@
 				<div class="grid min-w-0 gap-3 md:grid-cols-[260px_minmax(0,1fr)]">
 					<aside
 						class="flex min-w-0 flex-col gap-2 self-start rounded-lg border [border-width:var(--vael-border-width,1px)] border-border bg-card p-2"
-						aria-label="Folders"
 					>
 						<div class="flex items-center justify-between gap-2 border-b border-border pb-2">
 							<h3 class="text-sm font-semibold">Folders</h3>
@@ -804,19 +1092,36 @@
 								<Plus class="size-3.5" aria-hidden="true" />
 							</Button>
 						</div>
-						<div class="flex max-h-[60vh] min-w-0 flex-col gap-0.5 overflow-y-auto py-1">
+						<div
+							class="flex max-h-[60vh] min-w-0 flex-col gap-0.5 overflow-y-auto py-1"
+							role="tree"
+							aria-label="Folders"
+						>
 							<div
-								class="flex items-center gap-1 rounded-md px-1 py-0.5"
+								id={treeItemDomId(null)}
+								role="treeitem"
+								aria-level={1}
+								aria-selected={selectedGroupId === null}
+								aria-expanded={rootExpanded}
+								tabindex={treeFocusId === null ? 0 : -1}
+								class="flex items-center gap-1 rounded-md px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 								class:bg-muted={selectedGroupId === null}
+								class:font-semibold={selectedGroupId === null}
+								onclick={() => selectFolder(null)}
+								onkeydown={(event) => onTreeKeydown(event, null)}
 							>
 								<button
 									type="button"
+									tabindex={-1}
 									aria-label={rootExpanded
 										? `Collapse ${selectedVault.name}`
 										: `Expand ${selectedVault.name}`}
-									aria-expanded={rootExpanded}
 									class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									onclick={() => (rootExpanded = !rootExpanded)}
+									onclick={(event) => {
+										event.stopPropagation();
+										rootExpanded = !rootExpanded;
+										ensureTreeFocusVisible();
+									}}
 								>
 									{#if rootExpanded}
 										<ChevronDown class="size-3.5" aria-hidden="true" />
@@ -824,102 +1129,18 @@
 										<ChevronRight class="size-3.5" aria-hidden="true" />
 									{/if}
 								</button>
-								<button
-									type="button"
-									aria-current={selectedGroupId === null ? 'true' : undefined}
-									class="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-									class:font-semibold={selectedGroupId === null}
-									onclick={() => (selectedGroupId = null)}
-								>
-									{#if rootExpanded}
-										<FolderOpen class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-									{:else}
-										<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-									{/if}
-									<span class="truncate">{selectedVault.name}</span>
-									<span class="ml-auto shrink-0 text-xs font-normal text-muted-foreground">
-										{rootCount}
-									</span>
-								</button>
+								{#if rootExpanded}
+									<FolderOpen class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+								{:else}
+									<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+								{/if}
+								<span class="min-w-0 flex-1 truncate">{selectedVault.name}</span>
+								<span class="shrink-0 text-xs font-normal text-muted-foreground">{rootCount}</span>
 							</div>
 							{#if rootExpanded}
-								{#each visibleGroupRows as row (row.node.group_id ?? row.node.full_prefix)}
-									{@const group = groupById(row.node.group_id)}
-									{#if group}
-										{@const expanded = expandedGroups.has(group.id)}
-										<div
-											class="flex items-center gap-1 rounded-md py-0.5"
-											class:bg-muted={selectedGroupId === group.id}
-											style={`padding-left: ${(row.depth + 1) * 14 + 4}px`}
-										>
-											{#if row.node.children.length > 0}
-												<button
-													type="button"
-													aria-label={`${expanded ? 'Collapse' : 'Expand'} ${group.name}`}
-													aria-expanded={expanded}
-													class="inline-flex size-5 shrink-0 items-center justify-center rounded hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-													onclick={() => (expandedGroups = toggleGroup(expandedGroups, group.id))}
-												>
-													{#if expanded}
-														<ChevronDown class="size-3.5" aria-hidden="true" />
-													{:else}
-														<ChevronRight class="size-3.5" aria-hidden="true" />
-													{/if}
-												</button>
-											{:else}
-												<span class="size-5 shrink-0" aria-hidden="true"></span>
-											{/if}
-											<button
-												type="button"
-												aria-current={selectedGroupId === group.id ? 'true' : undefined}
-												class="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left text-sm hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-												class:font-semibold={selectedGroupId === group.id}
-												onclick={() => (selectedGroupId = group.id)}
-											>
-												<Folder class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-												<span class="truncate">{row.node.name}</span>
-												<span class="ml-auto shrink-0 text-xs font-normal text-muted-foreground">
-													{row.node.count}
-												</span>
-											</button>
-											<DropdownMenu.Root>
-												<DropdownMenu.Trigger
-													class="size-6 shrink-0 text-muted-foreground"
-													aria-label={`Actions for ${group.name}`}
-												>
-													<Ellipsis class="size-3.5" aria-hidden="true" />
-												</DropdownMenu.Trigger>
-												<DropdownMenu.Content align="end">
-													<DropdownMenu.Item onSelect={() => openCreateGroup(group.id)}>
-														<FolderPlus aria-hidden="true" /> New subgroup
-													</DropdownMenu.Item>
-													<DropdownMenu.Item onSelect={() => openEditGroup(group)}>
-														<Pencil aria-hidden="true" /> Edit group
-													</DropdownMenu.Item>
-													<DropdownMenu.Item
-														disabled={groupBusy || !canMoveGroup(group, -1)}
-														onSelect={() => void moveGroup(group, -1)}
-													>
-														<ArrowUp aria-hidden="true" /> Move up
-													</DropdownMenu.Item>
-													<DropdownMenu.Item
-														disabled={groupBusy || !canMoveGroup(group, 1)}
-														onSelect={() => void moveGroup(group, 1)}
-													>
-														<ArrowDown aria-hidden="true" /> Move down
-													</DropdownMenu.Item>
-													<DropdownMenu.Separator />
-													<DropdownMenu.Item
-														class="text-destructive data-[highlighted]:bg-destructive/10"
-														onSelect={() => openDeleteGroup(group)}
-													>
-														<Trash2 aria-hidden="true" /> Delete group
-													</DropdownMenu.Item>
-												</DropdownMenu.Content>
-											</DropdownMenu.Root>
-										</div>
-									{/if}
-								{/each}
+								<div role="group">
+									{@render folderNodes(groupTree, 2)}
+								</div>
 							{/if}
 						</div>
 					</aside>
@@ -930,7 +1151,11 @@
 							<p class="text-sm text-muted-foreground">Loading items…</p>
 						{:else if treeSecrets.length === 0}
 							<p class="text-sm text-muted-foreground">
-								{filterText.trim() !== '' ? 'No matching items.' : 'No items in this folder.'}
+								{filterText.trim() === ''
+									? 'No items in this folder.'
+									: treeSearchAllFolders
+										? 'No matching items.'
+										: 'No matching items in this folder.'}
 							</p>
 						{:else}
 							<div
@@ -1220,10 +1445,19 @@
 		<Sheet.Root
 			open={true}
 			onOpenChange={(open: boolean) => {
-				if (!open) closeForm();
+				if (!open && !formBusy) closeForm();
 			}}
 		>
-			<Sheet.Content side="right" class="sm:max-w-xl lg:max-w-2xl">
+			<Sheet.Content
+				side="right"
+				class="sm:max-w-xl lg:max-w-2xl"
+				onEscapeKeydown={(event: KeyboardEvent) => {
+					if (formBusy) event.preventDefault();
+				}}
+				onInteractOutside={(event: PointerEvent) => {
+					if (formBusy) event.preventDefault();
+				}}
+			>
 				<Sheet.Header class="sr-only">
 					<Sheet.Title>
 						{formMode === 'edit' ? `Edit ${editDetail?.secret.leaf_key ?? 'item'}` : 'New item'}
@@ -1245,6 +1479,7 @@
 						onclose={closeForm}
 						onsaved={(saved: SecretSummaryDto, isNew: boolean) =>
 							void handleSecretSaved(saved, isNew)}
+						onbusy={(next: boolean) => (formBusy = next)}
 						{onlocked}
 						{onunauthorized}
 					/>
