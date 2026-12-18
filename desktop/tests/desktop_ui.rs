@@ -991,7 +991,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         let _ = write!(&mut kek_hex, "{b:02x}");
     }
     let unlocked_status = restored_backend
-        .unlock_remote_hex(SecretText::new(kek_hex), Some("test-kek".to_owned()))
+        .unlock_remote_hex(SecretText::new(kek_hex), None)
         .await
         .unwrap();
     assert!(!unlocked_status.locked);
