@@ -2,7 +2,7 @@
 //! `*_attachment`) and version restore.
 
 use neotales_dbapi::query::prelude::{Insert, Select};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, FieldTypeHint, Id, StoreError, Timestamp, VaultAuditInput,
     VaultSecret, VaultSecretVersion, VaultSecretVersionField, VaultSecretVersionMeta,
 };
@@ -69,7 +69,7 @@ pub(crate) fn secret_params(
             secret
                 .url_origin
                 .as_ref()
-                .map(vaelguard_core::UrlOrigin::as_str),
+                .map(vaelkeep_core::UrlOrigin::as_str),
         ),
         opt_text(secret.username.as_deref()),
         i64_p(secret.sort_order),
@@ -362,7 +362,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         secret_id: Id,
         row_version: u64,
         expected_row_version: u64,
-        updated_by_kind: vaelguard_core::ActorKind,
+        updated_by_kind: vaelkeep_core::ActorKind,
         updated_by_id: Option<Id>,
         now: Timestamp,
         audit: Option<VaultAuditInput>,
@@ -392,7 +392,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let is_stateful = |hint: FieldTypeHint| {
             matches!(hint, FieldTypeHint::Hotp | FieldTypeHint::RecoveryCodes)
         };
-        let mut final_fields: Vec<vaelguard_core::VaultSecretField> = hist_fields
+        let mut final_fields: Vec<vaelkeep_core::VaultSecretField> = hist_fields
             .iter()
             .filter(|f| !is_stateful(f.type_hint))
             .map(super::fields_tags::version_field_to_live)
@@ -474,7 +474,7 @@ pub(crate) async fn load_version_tags_tx(
     vault_id: Id,
     secret_id: Id,
     row_version: u64,
-) -> Result<Vec<vaelguard_core::VaultSecretTag>, StoreError> {
+) -> Result<Vec<vaelkeep_core::VaultSecretTag>, StoreError> {
     let rows = tx
         .fetch_all_query_async(
             &Select::from_table("vault_secret_version_tag")
@@ -490,7 +490,7 @@ pub(crate) async fn load_version_tags_tx(
         .map_err(map_db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(vaelguard_core::VaultSecretTag {
+        out.push(vaelkeep_core::VaultSecretTag {
             vault_id,
             secret_id,
             tag_key: crate::params::read_varbinary(row, "tag_key")?,

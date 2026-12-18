@@ -7,9 +7,9 @@ use crate::params::{
 use neotales_dbapi::query::prelude::{Query, Select, col};
 use neotales_dbapi::{Dialect, Parameter, Pool, QueryOptions};
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, VaultSlug, validate_uuid_v7};
+use vaelkeep_core::{Id, StoreError, StoreFormat, Timestamp, VaultSlug, validate_uuid_v7};
 
-/// A sealed KDBX snapshot. Every credential column is a VG01 ciphertext.
+/// A sealed KDBX snapshot. Every credential column is a VK01 ciphertext.
 #[derive(Clone)]
 pub struct KdbxBlob {
     /// Row UUID.
@@ -69,10 +69,10 @@ fn validate(b: &KdbxBlob) -> Result<(), StoreError> {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
         || [&b.blob_cipher, &b.passphrase_cipher]
             .iter()
-            .any(|v| !(73..=8 * 1024 * 1024).contains(&v.len()) || !v.starts_with(b"VG01"))
+            .any(|v| !(73..=8 * 1024 * 1024).contains(&v.len()) || !v.starts_with(b"VK01"))
         || b.keyfile_cipher
             .as_ref()
-            .is_some_and(|v| !(73..=8 * 1024 * 1024).contains(&v.len()) || !v.starts_with(b"VG01"))
+            .is_some_and(|v| !(73..=8 * 1024 * 1024).contains(&v.len()) || !v.starts_with(b"VK01"))
     {
         return Err(StoreError::Invalid);
     }
@@ -125,8 +125,8 @@ impl RemoteBlobStore {
     /// still live. This couples native export authorization to the item snapshot.
     pub async fn current_native_ciphertext(
         &self,
-        secret: &vaelguard_core::VaultSecret,
-        version: &vaelguard_core::VaultSecretVersion,
+        secret: &vaelkeep_core::VaultSecret,
+        version: &vaelkeep_core::VaultSecretVersion,
         now: Timestamp,
     ) -> Result<Vec<u8>, StoreError> {
         super::ensure_remote_server(self.store_format)?;

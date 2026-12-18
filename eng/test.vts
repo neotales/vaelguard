@@ -15,62 +15,62 @@ import {
 import type { StepResult } from './lib.ts';
 
 const WORKSPACE_CRATES: readonly string[] = [
-	'vaelguard-access',
-	'vaelguard-core',
-	'vaelguard-migrations',
-	'vaelguard-seal',
-	'vaelguard-store',
-	'vaelguard-client',
-	'vaelguard-daemon',
-	'vaelguard-server',
-	'vaelguard',
-	'vaelguard-import-kdbx',
-	'vaelguard-pki',
-	'vaelguard-remote',
-	'vaelguard-jit'
+	'vaelkeep-access',
+	'vaelkeep-core',
+	'vaelkeep-migrations',
+	'vaelkeep-seal',
+	'vaelkeep-store',
+	'vaelkeep-client',
+	'vaelkeep-daemon',
+	'vaelkeep-server',
+	'vaelkeep',
+	'vaelkeep-import-kdbx',
+	'vaelkeep-pki',
+	'vaelkeep-remote',
+	'vaelkeep-jit'
 ];
 
 const RUSTDOC_CRATES: readonly string[] = [
-	'vaelguard-access',
-	'vaelguard-core',
-	'vaelguard-migrations',
-	'vaelguard-seal',
-	'vaelguard-store',
-	'vaelguard-client',
-	'vaelguard-daemon',
-	'vaelguard-server',
-	'vaelguard',
-	'vaelguard-import-kdbx',
-	'vaelguard-pki',
-	'vaelguard-remote',
-	'vaelguard-jit'
+	'vaelkeep-access',
+	'vaelkeep-core',
+	'vaelkeep-migrations',
+	'vaelkeep-seal',
+	'vaelkeep-store',
+	'vaelkeep-client',
+	'vaelkeep-daemon',
+	'vaelkeep-server',
+	'vaelkeep',
+	'vaelkeep-import-kdbx',
+	'vaelkeep-pki',
+	'vaelkeep-remote',
+	'vaelkeep-jit'
 ];
 
 function printHelp(): void {
 	console.log(`Usage: vjs verify  (or: vjs tasks test)
-       VAELGUARD_TEST_ARGS="--offline --skip-desktop" vjs eng/test.vts
+       VAELKEEP_TEST_ARGS="--offline --skip-desktop" vjs eng/test.vts
 
 Options:
-  --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
+  --offline       Pass --offline to Cargo (also enabled by VAELKEEP_OFFLINE=1)
   --with-docker   Run full cargo test --workspace --locked (includes Docker-backed tests)
   --skip-desktop  Skip Rune desktop clippy and tests
   -h, --help      Show this help message
 
 Environment:
-  VAELGUARD_TEST_ARGS       Additional arguments (space-separated)
-  VAELGUARD_HELP            Show this help (truthy: 1, true, yes, on)
-  VAELGUARD_OFFLINE         Enable Cargo offline mode
-  VAELGUARD_WITH_DOCKER     Enable --with-docker
-  VAELGUARD_SKIP_DESKTOP    Enable --skip-desktop
+  VAELKEEP_TEST_ARGS       Additional arguments (space-separated)
+  VAELKEEP_HELP            Show this help (truthy: 1, true, yes, on)
+  VAELKEEP_OFFLINE         Enable Cargo offline mode
+  VAELKEEP_WITH_DOCKER     Enable --with-docker
+  VAELKEEP_SKIP_DESKTOP    Enable --skip-desktop
 `);
 }
 
-export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_TEST_ARGS')): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELKEEP_TEST_ARGS')): Promise<void> {
 	argv = [
 		...argv,
-		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_WITH_DOCKER) ? ['--with-docker'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_SKIP_DESKTOP) ? ['--skip-desktop'] : [])
+		...(isTruthyEnv(process.env.VAELKEEP_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_WITH_DOCKER) ? ['--with-docker'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_SKIP_DESKTOP) ? ['--skip-desktop'] : [])
 	];
 	const parsed = parseFlags(argv);
 	if (parsed.flags.has('--help') || parsed.flags.has('-h')) {
@@ -115,7 +115,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 	results.push(
 		await runStep('Web UI static build', 'pnpm', ['build'], {
 			cwd: webDir,
-			env: { VAELGUARD_UI: 'static' }
+			env: { VAELKEEP_UI: 'static' }
 		})
 	);
 
@@ -182,7 +182,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		await runStep('Tests (server embed-ui)', 'cargo', [
 			'test',
 			'-p',
-			'vaelguard-server',
+			'vaelkeep-server',
 			'--features',
 			'embed-ui',
 			'--locked',

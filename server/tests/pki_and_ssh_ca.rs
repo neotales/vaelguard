@@ -14,10 +14,10 @@ use neotales_x509::{
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, StoreError};
-use vaelguard_pki::{CaAlgorithm, create_ssh_ca, parse_and_verify_crl};
-use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
-use vaelguard_store::ext::pki::{PkiCa, PkiCrl, PkiRole, Record, SshRole};
+use vaelkeep_core::{Id, KeyBytes, StoreError};
+use vaelkeep_pki::{CaAlgorithm, create_ssh_ca, parse_and_verify_crl};
+use vaelkeep_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
+use vaelkeep_store::ext::pki::{PkiCa, PkiCrl, PkiRole, Record, SshRole};
 use vaelx_audit::{AuditQuery, AuditQueryStore};
 use vaelx_audit_core::AuditRecord;
 
@@ -136,7 +136,7 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
     .unwrap();
     assert!(matches!(
         app_with_handles(settings()).await,
-        Err(vaelguard_server::StartupError::Query)
+        Err(vaelkeep_server::StartupError::Query)
     ));
 
     // A populated table with a missing chain_hash must also fail closed.
@@ -148,7 +148,7 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
     .unwrap();
     assert!(matches!(
         app_with_handles(settings()).await,
-        Err(vaelguard_server::StartupError::Query)
+        Err(vaelkeep_server::StartupError::Query)
     ));
     pool.execute_async(
         &format!(
@@ -183,7 +183,7 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
     .unwrap();
     assert!(matches!(
         app_with_handles(settings()).await,
-        Err(vaelguard_server::StartupError::Query)
+        Err(vaelkeep_server::StartupError::Query)
     ));
     pool.execute_async(
         "DELETE FROM vaelx_audit_events WHERE id IN ('00000000-0000-7000-8000-000000000001', '00000000-0000-7000-8000-000000000002')",
@@ -202,7 +202,7 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
     .unwrap();
     assert!(matches!(
         app_with_handles(settings()).await,
-        Err(vaelguard_server::StartupError::Query)
+        Err(vaelkeep_server::StartupError::Query)
     ));
     pool.execute_async(
         &format!(
@@ -223,7 +223,7 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
     .unwrap();
     assert!(matches!(
         app_with_handles(settings()).await,
-        Err(vaelguard_server::StartupError::Query)
+        Err(vaelkeep_server::StartupError::Query)
     ));
 }
 
@@ -363,7 +363,7 @@ async fn legacy_alpha2_epochs_upgrade_and_resume_across_restarts() {
                 user_agent: first.user_agent.clone(),
                 node: first.node.clone(),
                 otel: OtelContext {
-                    service_name: Some("vaelguard".to_owned()),
+                    service_name: Some("vaelkeep".to_owned()),
                     ..OtelContext::default()
                 },
                 metadata: first.metadata.clone(),
@@ -388,7 +388,7 @@ async fn legacy_alpha2_epochs_upgrade_and_resume_across_restarts() {
 
 #[tokio::test]
 async fn legacy_alpha2_audit_tamper_and_fork_cases_fail_closed() {
-    use vaelguard_server::build_audit_pipeline;
+    use vaelkeep_server::build_audit_pipeline;
     use vaelx_audit::GENESIS_CHAIN_HASH;
     use vaelx_audit_core::AuditError;
 
@@ -629,7 +629,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
 
     // A genuinely signed short-lived initial CRL exercises refresh without
     // sleeping or editing append-only history.
-    let key = vaelguard_pki::open_ca_key(
+    let key = vaelkeep_pki::open_ca_key(
         &row.ca_key_cipher,
         &KeyBytes::new([23; 32]),
         tenant,
@@ -642,7 +642,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
     let mut quiet = row.clone();
     quiet.id = Id::now_v7();
     quiet.name = "quiet".into();
-    quiet.ca_key_cipher = vaelguard_pki::seal_ca_key(
+    quiet.ca_key_cipher = vaelkeep_pki::seal_ca_key(
         &key,
         &KeyBytes::new([23; 32]),
         tenant,
@@ -651,7 +651,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
         false,
     )
     .unwrap();
-    let der = vaelguard_pki::build_crl(&quiet.cert_der, key.as_bytes(), 1, now, next, &[]).unwrap();
+    let der = vaelkeep_pki::build_crl(&quiet.cert_der, key.as_bytes(), 1, now, next, &[]).unwrap();
     let first = PkiCrl {
         id: Id::now_v7(),
         scope_id: tenant,
@@ -741,7 +741,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
         json!({"name":"jit","cert_type":"user","ttl_secs":120,"max_ttl_secs":300,"allowed_principals":["fixture"]}),StatusCode::CREATED).await;
     let role_id = id(&role["id"]);
     let subject = create_ssh_ca(CaAlgorithm::Ed25519, false).unwrap();
-    let req = vaelguard_pki::SshSignRequest {
+    let req = vaelkeep_pki::SshSignRequest {
         public_key: subject.public_key_line.into_bytes(),
         principals: vec!["fixture".into()],
         ttl_secs: 60,
@@ -1027,14 +1027,14 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
 /// Set only to a disposable test database: this test resets its public schema.
 #[tokio::test]
 async fn postgres_atomic_rotation_lifecycle_and_each_table_cas_rollback() {
-    let Ok(url) = std::env::var("VAELGUARD_ROTATION_POSTGRES_URL") else {
+    let Ok(url) = std::env::var("VAELKEEP_ROTATION_POSTGRES_URL") else {
         return;
     };
     {
         use neotales_dbapi::Pool as _;
-        let pool = vaelguard_store::postgres::connect_postgres_url(
+        let pool = vaelkeep_store::postgres::connect_postgres_url(
             &url,
-            &vaelguard_store::postgres::OpenOptions::default(),
+            &vaelkeep_store::postgres::OpenOptions::default(),
         )
         .unwrap();
         let mut session = pool.acquire_async().await.unwrap();
@@ -1131,7 +1131,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
     let subject_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     params.is_ca = rcgen::IsCa::ExplicitNoCa;
     let csr = params.serialize_request(&subject_key).unwrap();
-    vaelguard_pki::validate_csr(csr.der()).unwrap();
+    vaelkeep_pki::validate_csr(csr.der()).unwrap();
     let mut csr_body = issue_body.clone();
     csr_body["csr_pem"] = csr.pem().unwrap().into();
     let signed = admin
@@ -1178,7 +1178,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         .get(tenant_id, id(&intermediate["id"]))
         .await
         .unwrap();
-    assert!(row.ca_key_cipher.starts_with(b"VG01"));
+    assert!(row.ca_key_cipher.starts_with(b"VK01"));
     assert!(format!("{row:?}").contains("[redacted]"));
     assert!(ext.pki().get::<PkiCa>(Id::now_v7(), row.id).await.is_err());
     // The store rolls a revocation back if signing/publication fails.
@@ -1395,7 +1395,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         .await;
     // Every generated statement renders natively across all seven dialects.
     let pki_role: PkiRole = ext.pki().get(tenant_id, id(&role["id"])).await.unwrap();
-    for dialect in vaelguard_server::migrations::PORTABLE_DIALECTS {
+    for dialect in vaelkeep_server::migrations::PORTABLE_DIALECTS {
         row.insert().unwrap().render(dialect).unwrap();
         pki_role.insert().unwrap().render(dialect).unwrap();
     }
@@ -1549,30 +1549,29 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         "/api/v1/vaults/{native_id}/secrets/{}/reveal",
         secret["secret"]["id"].as_str().unwrap()
     );
-    let mut bundle = vaelguard_remote::KdbxBundle::new("Rotation fixture");
-    let mut entry = vaelguard_remote::KdbxEntry::new("entry");
+    let mut bundle = vaelkeep_remote::KdbxBundle::new("Rotation fixture");
+    let mut entry = vaelkeep_remote::KdbxEntry::new("entry");
     entry.id = *Id::now_v7().as_bytes();
-    entry.password = Some(vaelguard_remote::SecretBytes::from_slice(b"kdbx-fixture"));
+    entry.password = Some(vaelkeep_remote::SecretBytes::from_slice(b"kdbx-fixture"));
     // Exercise normal PostgreSQL get/save above the driver's default 1 MiB
     // fetch bound, not just the separately bounded rotation scan.
     for index in 0..8 {
         // Keep each binary's base64 XML node below the parser's text-node cap.
         let mut attachment = vec![0u8; 256 * 1024];
         getrandom::fill(&mut attachment).unwrap();
-        entry.attachments.push(vaelguard_remote::KdbxAttachment {
+        entry.attachments.push(vaelkeep_remote::KdbxAttachment {
             name: format!("rotation-attachment-{index}"),
-            bytes: vaelguard_remote::SecretBytes::from_slice(&attachment),
+            bytes: vaelkeep_remote::SecretBytes::from_slice(&attachment),
         });
     }
     bundle.upsert("entry", entry).unwrap();
-    let credentials = vaelguard_remote::KdbxCredentialsInput::new(
+    let credentials = vaelkeep_remote::KdbxCredentialsInput::new(
         Some(zeroize::Zeroizing::new(b"fixture-password".to_vec())),
         Some(zeroize::Zeroizing::new(vec![9; 32])),
     );
-    let bytes = vaelguard_remote::export_bytes(&bundle, &credentials).unwrap();
+    let bytes = vaelkeep_remote::export_bytes(&bundle, &credentials).unwrap();
     assert!(bytes.len() > 1024 * 1024);
-    vaelguard_remote::import_bytes(&bytes, &credentials, &vaelguard_remote::server_limits())
-        .unwrap();
+    vaelkeep_remote::import_bytes(&bytes, &credentials, &vaelkeep_remote::server_limits()).unwrap();
     admin.req(Method::POST, "/api/v1/backends/database/kdbx",
         json!({"bytes":STANDARD.encode(bytes),"password":"fixture-password","keyfile":STANDARD.encode([9;32])}),
         StatusCode::CREATED).await;
@@ -1599,7 +1598,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         )
         .await;
     ext.pki()
-        .revoke::<vaelguard_store::ext::pki::SshCa>(tenant_id, id(&retired_ssh["id"]), 0, now)
+        .revoke::<vaelkeep_store::ext::pki::SshCa>(tenant_id, id(&retired_ssh["id"]), 0, now)
         .await
         .unwrap();
 
@@ -1609,13 +1608,13 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
     // Exercise a stale prepared revision in each table, independently of the
     // server lease. Even the final-table failure must undo prior CAS updates.
     let coordinator =
-        vaelguard_store::PoolVaultStore::new(vaelguard_store::PoolVaultSessionProvider::new(
+        vaelkeep_store::PoolVaultStore::new(vaelkeep_store::PoolVaultSessionProvider::new(
             std::sync::Arc::clone(&ext.pool),
-            vaelguard_store::SqlDialect::from_dbapi(ext.dialect).unwrap(),
-            vaelguard_store::StoreFormat::RemoteServer,
+            vaelkeep_store::SqlDialect::from_dbapi(ext.dialect).unwrap(),
+            vaelkeep_store::StoreFormat::RemoteServer,
         ));
     for conflict_table in 0..4 {
-        use vaelguard_store::ext::kek::{CaKeyRewrap, KekRewrap};
+        use vaelkeep_store::ext::kek::{CaKeyRewrap, KekRewrap};
         let slots = built
             .vault_state
             .vault_store
@@ -1643,7 +1642,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
                 .collect(),
             ssh: ext
                 .pki()
-                .list::<vaelguard_store::ext::pki::SshCa>(tenant_id, None)
+                .list::<vaelkeep_store::ext::pki::SshCa>(tenant_id, None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -1661,21 +1660,21 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
             2 => plan.ssh[0].row_version += 1,
             _ => plan.kdbx[0].row_version += 1,
         }
-        let audit = vaelguard_core::VaultAuditInput {
+        let audit = vaelkeep_core::VaultAuditInput {
             id: Id::now_v7(),
             scope_id: Some(tenant_id),
             vault_id: None,
-            actor_kind: vaelguard_core::ActorKind::System,
+            actor_kind: vaelkeep_core::ActorKind::System,
             actor_id: None,
             token_id: None,
             action: "system.rotate_kek".into(),
             subject_kind: None,
             subject_id: None,
-            outcome: vaelguard_core::AuditOutcome::Ok,
+            outcome: vaelkeep_core::AuditOutcome::Ok,
             ip: None,
             user_agent: None,
             detail_code: None,
-            created_at: vaelguard_core::floor_micros(now).unwrap(),
+            created_at: vaelkeep_core::floor_micros(now).unwrap(),
         };
         assert_eq!(
             coordinator
@@ -1683,12 +1682,12 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
                     tenant_id,
                     "kek-v1",
                     &plan,
-                    vaelguard_core::floor_micros(now).unwrap(),
+                    vaelkeep_core::floor_micros(now).unwrap(),
                     audit
                 )
                 .await
                 .unwrap_err(),
-            vaelguard_store::ext::kek::KekRewrapError::Store(StoreError::PreconditionFailed)
+            vaelkeep_store::ext::kek::KekRewrapError::Store(StoreError::PreconditionFailed)
         );
         assert_eq!(
             rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,
@@ -1809,7 +1808,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         if ca.id == id(&retired["id"]) {
             assert_eq!(ca.status, "revoked");
         }
-        vaelguard_pki::open_ca_key(
+        vaelkeep_pki::open_ca_key(
             &ca.ca_key_cipher,
             &KeyBytes::new([24; 32]),
             tenant_id,
@@ -1818,7 +1817,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         )
         .unwrap();
         assert!(
-            vaelguard_pki::open_ca_key(
+            vaelkeep_pki::open_ca_key(
                 &ca.ca_key_cipher,
                 &KeyBytes::new([23; 32]),
                 tenant_id,
@@ -1830,7 +1829,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
     }
     for ca in ext
         .pki()
-        .list::<vaelguard_store::ext::pki::SshCa>(tenant_id, None)
+        .list::<vaelkeep_store::ext::pki::SshCa>(tenant_id, None)
         .await
         .unwrap()
     {
@@ -1846,7 +1845,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         if ca.id == id(&retired_ssh["id"]) {
             assert_eq!(ca.status, "revoked");
         }
-        vaelguard_pki::open_ca_key(
+        vaelkeep_pki::open_ca_key(
             &ca.ca_key_cipher,
             &KeyBytes::new([24; 32]),
             tenant_id,

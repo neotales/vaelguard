@@ -23,11 +23,11 @@ use neotales_dbapi::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use vaelguard_core::api::VaultHealthDto;
-use vaelguard_core::{KeyBytes, format_rfc3339_micros};
-use vaelguard_store::SqlDialect;
-use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
-use vaelguard_store::sqlite::OpenError as VaultOpenError;
+use vaelkeep_core::api::VaultHealthDto;
+use vaelkeep_core::{KeyBytes, format_rfc3339_micros};
+use vaelkeep_store::SqlDialect;
+use vaelkeep_store::postgres::OpenError as PostgresVaultOpenError;
+use vaelkeep_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
     FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };

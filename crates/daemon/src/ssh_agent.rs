@@ -109,7 +109,7 @@ pub enum SshAgentResponse {
     IdentitiesAnswer(Vec<SshAgentIdentityEntry>),
     /// `SSH_AGENT_SIGN_RESPONSE`: `byte 14 || string signature_blob`, where
     /// `signature_blob` is `string alg_name || string raw_sig`
-    /// ([`vaelguard_seal::SshSignatureOutput::signature`]).
+    /// ([`vaelkeep_seal::SshSignatureOutput::signature`]).
     SignResponse {
         /// Inner signature blob (`string alg_name || string raw_sig`).
         sig_blob: Vec<u8>,
@@ -187,7 +187,7 @@ impl<'a> Cursor<'a> {
 ///
 /// Strictly rejects trailing bytes on `RequestIdentities` and `SignRequest`,
 /// empty/over-long `key_blob` (max [`MAX_SSH_AGENT_KEY_BLOB_BYTES`]), and
-/// empty/over-long `data` (max `vaelguard_seal::MAX_SSH_SIGN_DATA_BYTES`).
+/// empty/over-long `data` (max `vaelkeep_seal::MAX_SSH_SIGN_DATA_BYTES`).
 /// Every other opcode — including add/remove identity (`17`/`18`/`19`),
 /// lock/unlock (`22`/`23`), smartcard (`20`/`21`), the
 /// `session-bind@openssh.com` forwarding extension (`27`), and unknown
@@ -220,7 +220,7 @@ pub fn decode_ssh_agent_request(payload: &[u8]) -> Result<SshAgentRequest, Daemo
             if key_blob.is_empty() {
                 return Err(DaemonError::Protocol("empty key_blob in SIGN_REQUEST"));
             }
-            let data = cur.read_string(vaelguard_seal::MAX_SSH_SIGN_DATA_BYTES)?;
+            let data = cur.read_string(vaelkeep_seal::MAX_SSH_SIGN_DATA_BYTES)?;
             if data.is_empty() {
                 return Err(DaemonError::Protocol("empty data in SIGN_REQUEST"));
             }

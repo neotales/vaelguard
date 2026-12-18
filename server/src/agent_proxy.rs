@@ -2,10 +2,10 @@
 //! (`POST /api/v1/agent/proxy`).
 //!
 //! Security invariants:
-//! - Authenticates using a scoped `vgc_*` agent token (NOT a human session or admin API key).
-//! - Atomically verifies & consumes the `vgc_*` token via
-//!   [`vaelguard_core::VaultStore::verify_and_consume_agent_token_batch`] under
-//!   [`vaelguard_core::AgentCapability::UseSecret`] (which NEVER implies `ReadSecret`!).
+//! - Authenticates using a scoped `vkc_*` agent token (NOT a human session or admin API key).
+//! - Atomically verifies & consumes the `vkc_*` token via
+//!   [`vaelkeep_core::VaultStore::verify_and_consume_agent_token_batch`] under
+//!   [`vaelkeep_core::AgentCapability::UseSecret`] (which NEVER implies `ReadSecret`!).
 //! - Fails closed when `agent_proxy.enabled == false` or `agent_proxy.allowed_hosts` is empty.
 //! - Rejects non-HTTPS targets (outside test-only loopback opt-in), embedded userinfo,
 //!   hop-by-hop / CRLF-injected headers, and DNS resolutions to private, loopback, link-local,
@@ -29,13 +29,13 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use url::Url;
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, CanonicalSelector,
     EncryptionMode, FieldKey, FieldStorage, Id, KeyBytes, PrincipalKind, SecretTemplateManifest,
-    SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput, VaultSecret, VgSelector, Vgpm2Codec,
-    Vgpm2Payload, WrappedDekBody, builtin_templates, floor_micros, resolve_selector, vgpm2_tag,
+    SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput, VaultSecret, VkSelector, Vkpm2Codec,
+    Vkpm2Payload, WrappedDekBody, builtin_templates, floor_micros, resolve_selector, vkpm2_tag,
 };
-use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelkeep_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VkEnvelope};
 use zeroize::Zeroizing;
 
 use crate::vault_state::VaultServerState;
@@ -47,7 +47,7 @@ pub const MAX_AGENT_PROXY_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_PROXY_INJECTIONS: usize = 8;
 
 /// Replacement marker substituted whenever an upstream echoes back an injected secret value.
-pub const REDACTED_MARKER: &str = "[REDACTED_BY_VAELGUARD_PROXY]";
+pub const REDACTED_MARKER: &str = "[REDACTED_BY_VAELKEEP_PROXY]";
 
 /// One secret-to-header injection directive inside [`AgentProxyRequest`].
 #[derive(Debug, Clone, Deserialize)]
@@ -308,7 +308,7 @@ fn extract_agent_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
         (None, Some(b)) => b.trim(),
         _ => return None,
     };
-    if !raw.starts_with("vgc_")
+    if !raw.starts_with("vkc_")
         || raw.len() < 24
         || raw.len() > 256
         || raw
@@ -321,7 +321,7 @@ fn extract_agent_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
 }
 
 pub(crate) fn extract_secret_field_value(
-    payload: &Vgpm2Payload,
+    payload: &Vkpm2Payload,
     field: Option<&str>,
 ) -> Result<Zeroizing<String>, &'static str> {
     let bytes_to_str = |b: &[u8]| -> Result<Zeroizing<String>, &'static str> {
@@ -329,16 +329,16 @@ pub(crate) fn extract_secret_field_value(
         Ok(Zeroizing::new(s.to_owned()))
     };
     match payload {
-        Vgpm2Payload::Value(bytes) => match field {
+        Vkpm2Payload::Value(bytes) => match field {
             None | Some("value") => bytes_to_str(bytes.expose()),
             Some(_) => Err("field_not_found"),
         },
-        Vgpm2Payload::Notes(text) => match field {
+        Vkpm2Payload::Notes(text) => match field {
             None | Some("notes" | "body") => bytes_to_str(text.as_bytes()),
             Some(_) => Err("field_not_found"),
         },
-        Vgpm2Payload::Field(text) => bytes_to_str(text.as_bytes()),
-        Vgpm2Payload::Certificate(_) | Vgpm2Payload::Key(_) => Err("unsupported_secret_payload"),
+        Vkpm2Payload::Field(text) => bytes_to_str(text.as_bytes()),
+        Vkpm2Payload::Certificate(_) | Vkpm2Payload::Key(_) => Err("unsupported_secret_payload"),
     }
 }
 
@@ -377,7 +377,7 @@ async fn dek_for(
     let slot = slots
         .into_iter()
         .find(|s| {
-            s.layer == vaelguard_core::KeyEpochLayer::Inner
+            s.layer == vaelkeep_core::KeyEpochLayer::Inner
                 && s.key_id == key_id
                 && s.principal_kind == PrincipalKind::ServerKek
                 && s.revoked_at.is_none()
@@ -396,7 +396,7 @@ async fn dek_for(
         slot.recipient_key_id,
     )
     .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let (_, pt) = VgEnvelope::open(
+    let (_, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(server_kek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),
@@ -417,7 +417,7 @@ fn open_text(
     cipher: &[u8],
     expected_tag: u8,
 ) -> Result<Zeroizing<String>, Response> {
-    let (_, pt) = VgEnvelope::open(
+    let (_, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(dek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),
@@ -425,7 +425,7 @@ fn open_text(
         cipher,
     )
     .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let payload = Vgpm2Codec::decode_expected(pt.expose(), expected_tag)
+    let payload = Vkpm2Codec::decode_expected(pt.expose(), expected_tag)
         .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     extract_secret_field_value(&payload, None)
         .map_err(|_| fail_json(StatusCode::BAD_REQUEST, "field_not_found"))
@@ -521,14 +521,14 @@ pub async fn post_agent_http_proxy(
             .to_string()
     });
     let canonical_cmd = format!(
-        "/vaelguard/http-proxy/{}/{}",
+        "/vaelkeep/http-proxy/{}/{}",
         target.method.as_str().to_ascii_lowercase(),
         target.host
     );
 
     // 2b. Resolve every injection's selector against the secret's pinned template
     // BEFORE consuming the agent token (aliases canonicalize first).
-    // 3. Atomically verify and consume the vgc_* token for EVERY injected secret (`UseSecret`).
+    // 3. Atomically verify and consume the vkc_* token for EVERY injected secret (`UseSecret`).
     let vault = match state
         .vault_store
         .get_vault(state.scope_id, req.vault_id)
@@ -584,7 +584,7 @@ pub async fn post_agent_http_proxy(
         let custom_keys: Vec<FieldKey> = fields.iter().map(|f| f.field_key.clone()).collect();
         let selector = match inj.field.as_deref() {
             None => None,
-            Some(raw) => match VgSelector::parse(raw) {
+            Some(raw) => match VkSelector::parse(raw) {
                 Ok(s) => Some(s),
                 Err(_) => return fail_json(StatusCode::BAD_REQUEST, "field_not_found"),
             },
@@ -682,7 +682,7 @@ pub async fn post_agent_http_proxy(
                 ) else {
                     return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 };
-                match open_text(&dek, &aad, &secret.value_cipher, vgpm2_tag::VALUE) {
+                match open_text(&dek, &aad, &secret.value_cipher, vkpm2_tag::VALUE) {
                     Ok(v) => v,
                     Err(resp) => return resp,
                 }
@@ -713,7 +713,7 @@ pub async fn post_agent_http_proxy(
                 ) else {
                     return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                 };
-                match open_text(&dek, &aad, cipher, vgpm2_tag::NOTES) {
+                match open_text(&dek, &aad, cipher, vkpm2_tag::NOTES) {
                     Ok(v) => v,
                     Err(resp) => return resp,
                 }
@@ -774,7 +774,7 @@ pub async fn post_agent_http_proxy(
                     ) else {
                         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                     };
-                    match open_text(&dek, &aad, cipher, vgpm2_tag::FIELD) {
+                    match open_text(&dek, &aad, cipher, vkpm2_tag::FIELD) {
                         Ok(v) => v,
                         Err(resp) => return resp,
                     }

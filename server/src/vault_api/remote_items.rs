@@ -17,11 +17,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use vaelguard_access::{
+use vaelkeep_access::{
     AccessCapability, AccessKind, AccessRequest, Effect, EmptyPolicy, PolicyDocument,
 };
-use vaelguard_core::{AuditOutcome, api::WireSecretText};
-use vaelguard_remote::{
+use vaelkeep_core::{AuditOutcome, api::WireSecretText};
+use vaelkeep_remote::{
     KdbxCredentialsInput, KdbxRemoteStore, MAX_OBJECT_BYTES, RemoteError, RemoteKind, RemoteStore,
     validate_path,
 };
@@ -191,11 +191,11 @@ pub(super) async fn list_gate(
         .map_err(map_store_error)?;
     let evaluated_policies = policies
         .iter()
-        .map(vaelguard_access::AccessPolicyRecord::evaluation_policy)
+        .map(vaelkeep_access::AccessPolicyRecord::evaluation_policy)
         .collect::<Vec<_>>();
     let evaluated_bindings = bindings
         .iter()
-        .map(vaelguard_access::AccessPolicyBindingRecord::evaluation_binding)
+        .map(vaelkeep_access::AccessPolicyBindingRecord::evaluation_binding)
         .collect::<Vec<_>>();
     let principal = super::authz::principal_context(caller);
     for p in &policies {
@@ -214,7 +214,7 @@ pub(super) async fn list_gate(
                     continue;
                 }
                 let candidate = request(name, kind, Some(&path), AccessCapability::Read);
-                if vaelguard_access::evaluate(
+                if vaelkeep_access::evaluate(
                     &evaluated_policies,
                     &evaluated_bindings,
                     &principal,
@@ -527,10 +527,10 @@ async fn upload(
         let (bytes, credentials) = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             tokio::task::spawn_blocking(move || {
-                vaelguard_remote::import_bytes(
+                vaelkeep_remote::import_bytes(
                     &bytes,
                     &credentials,
-                    &vaelguard_remote::server_limits(),
+                    &vaelkeep_remote::server_limits(),
                 )
                 .map_err(|_| RemoteError::Invalid)?;
                 Ok::<_, RemoteError>((bytes, credentials))

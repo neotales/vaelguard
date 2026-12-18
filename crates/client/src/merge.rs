@@ -1,4 +1,4 @@
-//! Non-destructive `.vgdb` and `VGA2` archive merge engine (Mark 2 singleton vaults).
+//! Non-destructive `.vkdb` and `VKA2` archive merge engine (Mark 2 singleton vaults).
 //!
 //! Enforces:
 //! - Monotonic standalone-key revocation (`revoked_at` wins under EVERY strategy)
@@ -12,32 +12,32 @@
 //! - Clean `"vault.merge"` audit entry in the destination DB (never copies
 //!   foreign `vault_audit` rows)
 //!
-//! [`SecretKey`]: vaelguard_core::SecretKey
+//! [`SecretKey`]: vaelkeep_core::SecretKey
 
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CreateCertDto, CreateGroupDto, CreateSecretDto, SecretFieldDto,
     SecretFieldUpdateDto, SecretTagDto, UpdateCertDto, UpdateSecretDto, WireSecretBytes,
     WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldTypeHint, Id, KeyBody, KeyBodyFormat, KeyVisibility, MAX_SECRET_KEY_BYTES, PatchField,
     SecretBytes, SecretKey, SecretText, StoreError, Timestamp, VaultCertMeta, VaultGroup, VaultKey,
-    VaultKeyMeta, VaultSecret, VaultStore, Vgpm2Codec, Vgpm2Payload, floor_micros,
+    VaultKeyMeta, VaultSecret, VaultStore, Vkpm2Codec, Vkpm2Payload, floor_micros,
     format_rfc3339_micros, is_builtin_icon, validate_and_normalize_icon,
 };
 
 use crate::archive::{
-    Vga2Archive, Vga2CertRecord, Vga2FieldRecord, Vga2KeyRecord, Vga2SecretRecord, Vga2Tag,
-    build_vga2_archive_from_vault,
+    Vka2Archive, Vka2CertRecord, Vka2FieldRecord, Vka2KeyRecord, Vka2SecretRecord, Vka2Tag,
+    build_vka2_archive_from_vault,
 };
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
 use crate::sync::SyncConflict;
 
-/// Conflict resolution strategy for [`merge_vgdb`] and [`merge_vga2_archive`].
+/// Conflict resolution strategy for [`merge_vkdb`] and [`merge_vka2_archive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MergeStrategy {
     /// Keep destination at its key and save the diverging incoming entry at `<key>-conflict-<ts>`.
@@ -51,7 +51,7 @@ pub enum MergeStrategy {
     PreferIncoming,
 }
 
-/// Summary report returned by [`merge_vgdb`] and [`merge_vga2_archive`].
+/// Summary report returned by [`merge_vkdb`] and [`merge_vka2_archive`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MergeReport {
     /// Number of newly created secrets in the destination vault.
@@ -135,12 +135,12 @@ pub fn build_conflict_path<S: std::hash::BuildHasher>(
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, decryption, or DB failure.
-pub async fn merge_vgdb(
+pub async fn merge_vkdb(
     dst: &LocalVaultClient,
     src: &LocalVaultClient,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
-    merge_vgdb_with_options(dst, src, strategy, false).await
+    merge_vkdb_with_options(dst, src, strategy, false).await
 }
 
 /// Merge the singleton vault of `src` into `dst` with optional strict `require_fips` enforcement.
@@ -148,7 +148,7 @@ pub async fn merge_vgdb(
 /// # Errors
 /// Returns [`ClientError::FipsDisallowed`] when `dst` is FIPS and `src` is non-FIPS (or
 /// `require_fips` is `true` and either DB is non-FIPS), or [`ClientError`] on lock/DB errors.
-pub async fn merge_vgdb_with_options(
+pub async fn merge_vkdb_with_options(
     dst: &LocalVaultClient,
     src: &LocalVaultClient,
     strategy: MergeStrategy,
@@ -166,31 +166,31 @@ pub async fn merge_vgdb_with_options(
             "cannot merge non-FIPS vault into a FIPS vault",
         ));
     }
-    let archive = build_vga2_archive_from_vault(src).await?;
-    merge_vga2_archive_inner(dst, &archive, strategy).await
+    let archive = build_vka2_archive_from_vault(src).await?;
+    merge_vka2_archive_inner(dst, &archive, strategy).await
 }
 
-/// Merge a decoded [`Vga2Archive`] into the singleton vault of `dst`.
+/// Merge a decoded [`Vka2Archive`] into the singleton vault of `dst`.
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, FIPS-mode refusal, invalid data, or DB failure.
-pub async fn merge_vga2_archive(
+pub async fn merge_vka2_archive(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
     if dst.is_fips_mode() {
         return Err(ClientError::FipsDisallowed(
-            "VGA2 archive merge is disallowed in FIPS mode",
+            "VKA2 archive merge is disallowed in FIPS mode",
         ));
     }
-    merge_vga2_archive_inner(dst, archive, strategy).await
+    merge_vka2_archive_inner(dst, archive, strategy).await
 }
 
 #[allow(clippy::too_many_lines)]
-async fn merge_vga2_archive_inner(
+async fn merge_vka2_archive_inner(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
     let _ = dst.require_mk()?;
@@ -399,19 +399,19 @@ fn parse_key(raw: &str) -> Result<SecretKey, ClientError> {
 
 async fn merge_icons(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     report: &mut MergeReport,
 ) -> Result<HashMap<String, String>, ClientError> {
     let mut existing = dst.list_icons().await?;
     let mut map = HashMap::new();
     for ic in &archive.icons {
         match ic.kind {
-            vaelguard_core::VaultIconKind::BuiltIn => {
+            vaelkeep_core::VaultIconKind::BuiltIn => {
                 if is_builtin_icon(&ic.id) {
                     map.insert(ic.id.clone(), ic.id.clone());
                 }
             }
-            vaelguard_core::VaultIconKind::CustomPng => {
+            vaelkeep_core::VaultIconKind::CustomPng => {
                 let Some(raw) = &ic.png_bytes else {
                     continue;
                 };
@@ -444,14 +444,14 @@ fn map_icon_ref<'a>(
 
 async fn merge_templates(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     report: &mut MergeReport,
 ) -> Result<(), ClientError> {
     for rec in &archive.templates {
         let dto = &rec.dto;
         match dst.get_template(&dto.secret_type, dto.revision).await {
             Ok(existing) => {
-                let existing_dto = vaelguard_core::api::TemplateDto::from_manifest(&existing);
+                let existing_dto = vaelkeep_core::api::TemplateDto::from_manifest(&existing);
                 if existing_dto == *dto {
                     continue;
                 }
@@ -472,7 +472,7 @@ async fn merge_templates(
 
 async fn merge_groups(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     icon_map: &HashMap<String, String>,
     report: &mut MergeReport,
 ) -> Result<HashMap<Id, Id>, ClientError> {
@@ -480,7 +480,7 @@ async fn merge_groups(
     for g in dst.list_groups().await? {
         by_prefix.insert(g.full_prefix.as_str().to_owned(), g.id);
     }
-    let mut records: Vec<&crate::archive::Vga2GroupRecord> = archive.groups.iter().collect();
+    let mut records: Vec<&crate::archive::Vka2GroupRecord> = archive.groups.iter().collect();
     records.sort_by_key(|g| g.full_prefix.matches('/').count());
 
     let mut map: HashMap<Id, Id> = HashMap::new();
@@ -575,7 +575,7 @@ fn clone_field_dto(f: &SecretFieldDto) -> SecretFieldDto {
     }
 }
 
-fn record_field_to_dto(f: &Vga2FieldRecord) -> SecretFieldDto {
+fn record_field_to_dto(f: &Vka2FieldRecord) -> SecretFieldDto {
     SecretFieldDto {
         field_id: Some(f.field_id),
         name: f.name.clone(),
@@ -593,10 +593,10 @@ fn record_field_to_dto(f: &Vga2FieldRecord) -> SecretFieldDto {
 
 async fn create_secret_from_record(
     dst: &LocalVaultClient,
-    src: &Vga2SecretRecord,
+    src: &Vka2SecretRecord,
     key: &str,
     icon_id: Option<&str>,
-    fields: &[Vga2FieldRecord],
+    fields: &[Vka2FieldRecord],
 ) -> Result<VaultSecret, ClientError> {
     let dto = CreateSecretDto {
         id: None,
@@ -620,7 +620,7 @@ async fn create_secret_from_record(
         ))),
         notes: src.notes.as_ref().map(|n| WireSecretText::new(n.clone())),
         fields: fields.iter().map(record_field_to_dto).collect(),
-        tags: src.tags.iter().map(Vga2Tag::to_dto).collect(),
+        tags: src.tags.iter().map(Vka2Tag::to_dto).collect(),
         ..CreateSecretDto::default()
     };
     dst.create_secret(dto).await
@@ -671,9 +671,9 @@ async fn create_secret_from_local(
 async fn update_secret_from_record(
     dst: &LocalVaultClient,
     current: &VaultSecret,
-    src: &Vga2SecretRecord,
+    src: &Vka2SecretRecord,
     icon_id: Option<&str>,
-    fields: &[Vga2FieldRecord],
+    fields: &[Vka2FieldRecord],
 ) -> Result<VaultSecret, ClientError> {
     let dto = UpdateSecretDto {
         expected_row_version: current.row_version,
@@ -705,7 +705,7 @@ async fn update_secret_from_record(
                 .map(|f| SecretFieldUpdateDto::Set(Box::new(record_field_to_dto(f))))
                 .collect(),
         ),
-        tags: Some(src.tags.iter().map(Vga2Tag::to_dto).collect()),
+        tags: Some(src.tags.iter().map(Vka2Tag::to_dto).collect()),
         ..UpdateSecretDto::default()
     };
     dst.update_secret(current.id, dto).await
@@ -735,7 +735,7 @@ async fn dst_field_dtos(
             name: row.field_key.as_str().to_owned(),
             label: row.label.clone(),
             type_hint: row.type_hint,
-            encrypted: row.storage == vaelguard_core::FieldStorage::Sealed,
+            encrypted: row.storage == vaelkeep_core::FieldStorage::Sealed,
             sort_order: row.sort_order,
             value: Some(WireSecretText::new(text)),
             sealed_value: None,
@@ -778,7 +778,7 @@ fn fingerprint_parts(
     mut tags: Vec<(String, String)>,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"vaelguard-merge-secret-v2\0");
+    h.update(b"vaelkeep-merge-secret-v2\0");
     hash_update(&mut h, secret_type.as_bytes());
     h.update(template_revision.to_le_bytes());
     hash_opt_str(&mut h, url);
@@ -789,7 +789,7 @@ fn fingerprint_parts(
     match expires_at {
         Some(ts) => {
             h.update([1u8]);
-            let micros = vaelguard_core::timestamp_to_unix_micros(ts).unwrap_or(0);
+            let micros = vaelkeep_core::timestamp_to_unix_micros(ts).unwrap_or(0);
             h.update(micros.to_le_bytes());
         }
         None => h.update([0u8]),
@@ -857,9 +857,9 @@ async fn dst_secret_fingerprint(
 }
 
 fn src_secret_fingerprint(
-    src: &Vga2SecretRecord,
+    src: &Vka2SecretRecord,
     icon_id: Option<&str>,
-    fields: &[Vga2FieldRecord],
+    fields: &[Vka2FieldRecord],
 ) -> [u8; 32] {
     let field_parts = fields
         .iter()
@@ -923,7 +923,7 @@ fn with_hotp_counter(text: &str, counter: u64) -> String {
     format!("{head}{}", parts.join("&"))
 }
 
-fn hotp_max_from_record(fields: &[Vga2FieldRecord]) -> Option<u64> {
+fn hotp_max_from_record(fields: &[Vka2FieldRecord]) -> Option<u64> {
     fields
         .iter()
         .filter(|f| f.type_hint == FieldTypeHint::Hotp)
@@ -943,7 +943,7 @@ fn hotp_max_from_dtos(fields: &[SecretFieldDto]) -> Option<u64> {
         .max()
 }
 
-fn apply_hotp_to_record_fields(fields: &mut [Vga2FieldRecord], max_counter: Option<u64>) {
+fn apply_hotp_to_record_fields(fields: &mut [Vka2FieldRecord], max_counter: Option<u64>) {
     let Some(max) = max_counter else {
         return;
     };
@@ -1000,21 +1000,21 @@ async fn advance_dst_hotp(
     Ok(())
 }
 
-// -- Keys (direct store writes preserve exact VGPM2 bodies) ----------------------------
+// -- Keys (direct store writes preserve exact VKPM2 bodies) ----------------------------
 
-fn decode_key_body(rec: &Vga2KeyRecord) -> Result<Option<KeyBody>, ClientError> {
+fn decode_key_body(rec: &Vka2KeyRecord) -> Result<Option<KeyBody>, ClientError> {
     match &rec.body_bytes {
         None => Ok(None),
         Some(raw) => {
-            match Vgpm2Codec::decode_expected(raw.expose(), vaelguard_core::vgpm2_tag::KEY) {
-                Ok(Vgpm2Payload::Key(body)) => Ok(Some(body)),
+            match Vkpm2Codec::decode_expected(raw.expose(), vaelkeep_core::vkpm2_tag::KEY) {
+                Ok(Vkpm2Payload::Key(body)) => Ok(Some(body)),
                 _ => Err(ClientError::Decode),
             }
         }
     }
 }
 
-fn placeholder_key_body(rec: &Vga2KeyRecord) -> KeyBody {
+fn placeholder_key_body(rec: &Vka2KeyRecord) -> KeyBody {
     KeyBody {
         key_usage: rec.key_usage,
         visibility: rec.visibility,
@@ -1025,7 +1025,7 @@ fn placeholder_key_body(rec: &Vga2KeyRecord) -> KeyBody {
 
 async fn create_key_direct(
     dst: &LocalVaultClient,
-    rec: &Vga2KeyRecord,
+    rec: &Vka2KeyRecord,
     name: &str,
 ) -> Result<VaultKeyMeta, ClientError> {
     let body = decode_key_body(rec)?;
@@ -1083,7 +1083,7 @@ async fn create_key_direct(
 async fn update_key_direct(
     dst: &LocalVaultClient,
     current: &VaultKey,
-    rec: &Vga2KeyRecord,
+    rec: &Vka2KeyRecord,
 ) -> Result<VaultKeyMeta, ClientError> {
     let mut updated = current.clone();
     updated.description = rec.description.clone();
@@ -1122,7 +1122,7 @@ async fn update_key_direct(
     dst.get_key_meta(current.id).await
 }
 
-fn key_meta_equal(a: &VaultKeyMeta, rec: &Vga2KeyRecord) -> bool {
+fn key_meta_equal(a: &VaultKeyMeta, rec: &Vka2KeyRecord) -> bool {
     a.name == rec.name
         && a.description == rec.description
         && a.key_usage == rec.key_usage
@@ -1153,7 +1153,7 @@ fn conflict_domain_name(name: &str, ts_secs: i64) -> String {
 
 async fn merge_keys(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     strategy: MergeStrategy,
     ts_secs: i64,
     report: &mut MergeReport,
@@ -1199,8 +1199,8 @@ async fn merge_keys(
         let body_equal = if rec.visibility == KeyVisibility::Private {
             match (decode_key_body(rec), dst.reveal_key(current_meta.id).await) {
                 (Ok(Some(src_body)), Ok(dst_body)) => {
-                    let src_enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(src_body))?;
-                    let dst_enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(dst_body))?;
+                    let src_enc = Vkpm2Codec::encode(&Vkpm2Payload::Key(src_body))?;
+                    let dst_enc = Vkpm2Codec::encode(&Vkpm2Payload::Key(dst_body))?;
                     Sha256::digest(src_enc.expose()) == Sha256::digest(dst_enc.expose())
                 }
                 _ => rec.body_bytes.is_none(),
@@ -1223,7 +1223,7 @@ async fn merge_keys(
             // Preserve the destination key under a conflict name first.
             let conflict_name = conflict_domain_name(&rec.name, ts_secs);
             if !by_name.contains_key(&conflict_name) {
-                let snap_rec = Vga2KeyRecord {
+                let snap_rec = Vka2KeyRecord {
                     id: current_meta.id,
                     name: current_meta.name.clone(),
                     description: current_meta.description.clone(),
@@ -1241,7 +1241,7 @@ async fn merge_keys(
                     updated_at: current_meta.updated_at,
                     row_version: current_meta.row_version,
                     body_bytes: match dst.reveal_key(current_meta.id).await {
-                        Ok(body) => Some(Vgpm2Codec::encode(&Vgpm2Payload::Key(body))?),
+                        Ok(body) => Some(Vkpm2Codec::encode(&Vkpm2Payload::Key(body))?),
                         Err(_) => None,
                     },
                 };
@@ -1266,7 +1266,7 @@ async fn merge_keys(
 // -- Certs -------------------------------------------------------------------------------
 
 fn cert_create_dto(
-    rec: &Vga2CertRecord,
+    rec: &Vka2CertRecord,
     name: &str,
     key_id: Option<Id>,
 ) -> Result<CreateCertDto, ClientError> {
@@ -1296,7 +1296,7 @@ fn cert_create_dto(
     })
 }
 
-fn cert_meta_equal(a: &VaultCertMeta, rec: &Vga2CertRecord) -> bool {
+fn cert_meta_equal(a: &VaultCertMeta, rec: &Vka2CertRecord) -> bool {
     a.name == rec.name
         && a.description == rec.description
         && a.encoding == rec.encoding
@@ -1312,7 +1312,7 @@ fn cert_meta_equal(a: &VaultCertMeta, rec: &Vga2CertRecord) -> bool {
 
 async fn merge_certs(
     dst: &LocalVaultClient,
-    archive: &Vga2Archive,
+    archive: &Vka2Archive,
     strategy: MergeStrategy,
     ts_secs: i64,
     key_map: &HashMap<Id, Id>,
@@ -1349,7 +1349,7 @@ async fn merge_certs(
             // Preserve the destination cert under a conflict name first.
             let conflict_name = conflict_domain_name(&rec.name, ts_secs);
             if !by_name.contains_key(&conflict_name) {
-                let snap = Vga2CertRecord {
+                let snap = Vka2CertRecord {
                     id: current_meta.id,
                     name: current_meta.name.clone(),
                     description: current_meta.description.clone(),

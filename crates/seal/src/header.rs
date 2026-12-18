@@ -1,21 +1,21 @@
-//! `VG01` binary header parsing, pre-KDF `DoS` bounds, `KeyKind` gating, and canonical TLV `header_ext`.
+//! `VK01` binary header parsing, pre-KDF `DoS` bounds, `KeyKind` gating, and canonical TLV `header_ext`.
 
 use subtle::ConstantTimeEq;
-use vaelguard_core::{Id, PrincipalKind, validate_uuid_v7};
+use vaelkeep_core::{Id, PrincipalKind, validate_uuid_v7};
 
 use crate::error::SealError;
 
-/// `VG01` 4-byte ASCII magic header.
-pub const VG01_MAGIC: [u8; 4] = *b"VG01";
-/// Supported `VG01` format version (`1`).
-pub const VG01_FORMAT_VER: u16 = 1;
+/// `VK01` 4-byte ASCII magic header.
+pub const VK01_MAGIC: [u8; 4] = *b"VK01";
+/// Supported `VK01` format version (`1`).
+pub const VK01_FORMAT_VER: u16 = 1;
 /// Fixed header size in bytes (`12`).
 pub const FIXED_HEADER_LEN: usize = 12;
 /// AEAD authentication tag length (`16` bytes).
 pub const AEAD_TAG_LEN: usize = 16;
-/// Absolute minimum valid `VG01` envelope length (`12 + 22 + 12 + 16 = 62` bytes).
+/// Absolute minimum valid `VK01` envelope length (`12 + 22 + 12 + 16 = 62` bytes).
 pub const MIN_ENVELOPE_BYTES: usize = 62;
-/// Default maximum `VG01` envelope length (`128 KiB`).
+/// Default maximum `VK01` envelope length (`128 KiB`).
 pub const MAX_ENVELOPE_BYTES: usize = 131_072;
 /// Maximum `kdf_params` length in bytes.
 pub const MAX_KDF_PARAMS_BYTES: usize = 256;
@@ -27,7 +27,7 @@ pub const MAX_DECODED_INNER_BYTES: usize = 66_560;
 pub const MAX_DECODED_OUTER_BYTES: usize = 68_608;
 /// Maximum decoded attachment plaintext length (`16 MiB`).
 pub const MAX_ATTACHMENT_PLAINTEXT_BYTES: usize = 16_777_216;
-/// Maximum `VG01` attachment envelope length (`16 MiB + 2184` bytes overhead headroom).
+/// Maximum `VK01` attachment envelope length (`16 MiB + 2184` bytes overhead headroom).
 pub const MAX_ATTACHMENT_ENVELOPE_BYTES: usize = 16_779_400;
 
 /// Critical TLV bit (`0x8000`).
@@ -245,7 +245,7 @@ impl KdfParams {
     }
 }
 
-/// Authenticated canonical TLV extensions inside `VG01` `header_ext`.
+/// Authenticated canonical TLV extensions inside `VK01` `header_ext`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderExt {
     /// Non-critical `0x0001`: non-secret ASCII hint (`1..=64`, `0x20..=0x7E`).
@@ -717,7 +717,7 @@ impl OpenLimits {
         self
     }
 
-    /// Maximum total `VG01` envelope byte length.
+    /// Maximum total `VK01` envelope byte length.
     #[must_use]
     pub const fn max_total_len(&self) -> usize {
         self.max_total_len
@@ -796,7 +796,7 @@ impl Default for OpenLimits {
     }
 }
 
-/// Authenticated parsed `VG01` envelope header.
+/// Authenticated parsed `VK01` envelope header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
     /// AEAD algorithm from header byte 6.
@@ -835,8 +835,8 @@ impl ParsedHeader {
             .and_then(|n| n.checked_add(self.nonce.len()))
             .ok_or(SealError::Oversized)?;
         let mut out = Vec::with_capacity(cap);
-        out.extend_from_slice(&VG01_MAGIC);
-        out.extend_from_slice(&VG01_FORMAT_VER.to_le_bytes());
+        out.extend_from_slice(&VK01_MAGIC);
+        out.extend_from_slice(&VK01_FORMAT_VER.to_le_bytes());
         out.push(self.cipher_id as u8);
         out.push(self.kdf_id as u8);
         out.extend_from_slice(&kdf_len.to_le_bytes());
@@ -848,7 +848,7 @@ impl ParsedHeader {
     }
 }
 
-/// Parse and validate a `VG01` envelope header on a borrowed byte slice BEFORE any buffer
+/// Parse and validate a `VK01` envelope header on a borrowed byte slice BEFORE any buffer
 /// allocation or KDF execution (`spec/envelope-format.md` §3).
 ///
 /// # Errors
@@ -865,11 +865,11 @@ pub fn parse_header(
     if bytes.len() > limits.max_total_len {
         return Err(SealError::Oversized);
     }
-    if bytes[0..4] != VG01_MAGIC {
+    if bytes[0..4] != VK01_MAGIC {
         return Err(SealError::Corrupt);
     }
     let format_ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if format_ver != VG01_FORMAT_VER {
+    if format_ver != VK01_FORMAT_VER {
         return Err(SealError::UnsupportedFormat);
     }
     let cipher_id = CipherId::from_byte(bytes[6])?;

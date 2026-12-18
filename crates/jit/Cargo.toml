@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-jit"
+name = "vaelkeep-jit"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,9 +23,9 @@ serde_json.workspace = true
 sha2 = "0.11"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 url.workspace = true
-vaelguard-access.workspace = true
-vaelguard-core = { path = "../core" }
-vaelguard-pki.workspace = true
+vaelkeep-access.workspace = true
+vaelkeep-core = { path = "../core" }
+vaelkeep-pki.workspace = true
 zeroize.workspace = true
 webpki-roots = "1"
 

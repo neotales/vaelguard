@@ -10,13 +10,13 @@ use neotales_dbapi::{DbType, Parameter, Value};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use vaelguard_core::api::RowVersionRequestDto;
-use vaelguard_core::{
+use vaelkeep_core::api::RowVersionRequestDto;
+use vaelkeep_core::{
     ActorKind, AuditOutcome, EvalGrantRequest, GrantEffect, GrantPrincipalKind, Id, KeyBytes,
     MemberRole, PrincipalKind, SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput,
     VaultCapability, VaultStore, WrappedDekBody, floor_micros, format_rfc3339_micros,
 };
-use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelkeep_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VkEnvelope};
 use vaelx_auth_core::AuthError;
 use zeroize::Zeroizing;
 
@@ -331,7 +331,7 @@ pub(super) async fn has_effective_capability(
         super::authz::native_decision(state, caller, vault, secret_id, required).await?
         && !decision.defer_legacy
     {
-        return Ok(decision.effect == vaelguard_access::Effect::Allow);
+        return Ok(decision.effect == vaelkeep_access::Effect::Allow);
     }
     Ok(is_vault_owner(vault, caller) || allowed.contains(&required))
 }
@@ -455,7 +455,7 @@ pub(super) async fn authorize_vault(
         super::authz::native_decision(state, caller, vault, secret_id, required).await?
         && !decision.defer_legacy
     {
-        if decision.effect == vaelguard_access::Effect::Allow {
+        if decision.effect == vaelkeep_access::Effect::Allow {
             return Ok(());
         }
         record_denied_audit(
@@ -528,7 +528,7 @@ pub(super) async fn get_cached_key(
         slot.recipient_key_id,
     )
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let (_hdr, pt) = VgEnvelope::open(
+    let (_hdr, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(server_kek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),

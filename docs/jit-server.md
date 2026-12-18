@@ -18,7 +18,7 @@ Paths above are relative to `/api/v1`. Coarse scopes are `vault:read`,
 List endpoints accept `after` (UUID) and `limit` (1–500, default 100).
 
 Create a target with `{name, config, credential_env?, approval_required?}`.
-`config` is the exact validated `vaelguard-jit::TargetConfig` JSON shape:
+`config` is the exact validated `vaelkeep-jit::TargetConfig` JSON shape:
 `{max_ttl_secs, provider: {kind, config: {...}}}`. The target is immutable apart
 from soft revocation. Approval defaults to required. Configuration and request
 reasons are **non-secret** metadata, readable by authorized readers: do not put

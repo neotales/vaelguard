@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
 	buildGroupTree,
-	buildVgUri,
+	buildVkUri,
 	derivePath,
 	dedupeTags,
-	encodeVgSegment,
+	encodeVkSegment,
 	flattenVisibleGroups,
 	flatKeyForSecret,
 	groupPathSuggestions,
@@ -208,24 +208,24 @@ void test('deleted secrets do not create synthetic groups or contribute counts',
 	);
 });
 
-void test('vg URI preview uses canonical percent-encoding with literal separators', () => {
-	assert.equal(buildVgUri('prod', 'stripe-key'), 'vg://prod/stripe-key');
-	assert.equal(buildVgUri('prod', 'prod/api/stripe-key'), 'vg://prod/prod/api/stripe-key');
+void test('vk URI preview uses canonical percent-encoding with literal separators', () => {
+	assert.equal(buildVkUri('prod', 'stripe-key'), 'vk://prod/stripe-key');
+	assert.equal(buildVkUri('prod', 'prod/api/stripe-key'), 'vk://prod/prod/api/stripe-key');
 	assert.equal(
-		buildVgUri('prod', 'prod/api/stripe-key', 'password'),
-		'vg://prod/prod/api/stripe-key#password'
+		buildVkUri('prod', 'prod/api/stripe-key', 'password'),
+		'vk://prod/prod/api/stripe-key#password'
 	);
 	assert.equal(
-		buildVgUri('prod', 'a b/c:d/e+f/g~h_i.j-k'),
-		'vg://prod/a%20b/c%3Ad/e%2Bf/g~h_i.j-k'
+		buildVkUri('prod', 'a b/c:d/e+f/g~h_i.j-k'),
+		'vk://prod/a%20b/c%3Ad/e%2Bf/g~h_i.j-k'
 	);
-	assert.equal(buildVgUri('prod', 'café/鍵'), 'vg://prod/caf%C3%A9/%E9%8D%B5');
-	assert.equal(encodeVgSegment('a/b'), 'a%2Fb');
-	assert.throws(() => buildVgUri('Prod', 'key'));
-	assert.throws(() => buildVgUri('-prod', 'key'));
-	assert.throws(() => buildVgUri('prod', ''));
-	assert.throws(() => buildVgUri('prod', 'a//b'));
-	assert.throws(() => buildVgUri('prod', 'a/../b'));
+	assert.equal(buildVkUri('prod', 'café/鍵'), 'vk://prod/caf%C3%A9/%E9%8D%B5');
+	assert.equal(encodeVkSegment('a/b'), 'a%2Fb');
+	assert.throws(() => buildVkUri('Prod', 'key'));
+	assert.throws(() => buildVkUri('-prod', 'key'));
+	assert.throws(() => buildVkUri('prod', ''));
+	assert.throws(() => buildVkUri('prod', 'a//b'));
+	assert.throws(() => buildVkUri('prod', 'a/../b'));
 });
 
 void test('strict key=value tag parsing rejects bare and malformed tags', () => {
@@ -253,7 +253,7 @@ void test('strict key=value tag parsing rejects bare and malformed tags', () => 
 });
 
 void test('share fragment parsing accepts only the #share= form', () => {
-	const token = 'vgs_abcdefghijklmnopqrstuvwxyzABCDE1234567';
+	const token = 'vks_abcdefghijklmnopqrstuvwxyzABCDE1234567';
 	assert.equal(parseShareFragment(`#share=${token}`), token);
 	assert.equal(parseShareFragment(`share=${token}`), token);
 	assert.equal(parseShareFragment(''), null);

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use neotales_dbapi::query::prelude::{Delete, Select, Update, col};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, Id, KeyStatus, ROOT_UUID, ScopeStatus, StoreError, Timestamp,
     Vault, VaultAuditInput, VaultIcon, VaultKeyEpoch, VaultKeySlot, VaultLocalUnlockSlot,
     VaultScope, VaultSlug, VaultSyncCursor, validate_uuid_v7,

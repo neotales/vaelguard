@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_seal::{parse_hex40_count_line, parse_hibp_range_response};
+use vaelkeep_seal::{parse_hex40_count_line, parse_hibp_range_response};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(Some((hex, _count))) = parse_hex40_count_line(data) {

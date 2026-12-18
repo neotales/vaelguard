@@ -2,7 +2,7 @@
 //! (`vault_member_share`, server-sealed targets only).
 //!
 //! Grants are managed behind `ManageVault` authorization. Member-share
-//! issuance mints a high-entropy `vgs_<urlsafe>` bearer token once (only its
+//! issuance mints a high-entropy `vks_<urlsafe>` bearer token once (only its
 //! SHA-256 digest is persisted) and redemption peeks (read-only), verifies
 //! live recipient/issuer policy before consuming so a denial burns zero
 //! views, then runs the serialized consume transaction and re-verifies the
@@ -23,22 +23,22 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use neotales_dbapi::{Dialect, IsolationLevel, QueryOptions, RowLimit, TxOptions};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use vaelguard_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
-use vaelguard_core::api::{
+use vaelkeep_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
+use vaelkeep_core::api::{
     Base64Bytes, CreateGrantDto, GrantDto, ListGrantsResponseDto, MemberShareCreateDto,
     MemberShareRedeemDto, MemberShareRedeemResponseDto, SecretFieldDto, SyncSeqResponseDto,
     WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, CanonicalSelector, EncryptionMode, FieldKey, FieldStorage,
     GrantScopeKind, Id, InstanceFlavor, KeyBytes, KeyVisibility, MAX_MEMBER_SHARE_TTL_SECS,
     MAX_MEMBER_SHARE_VIEWS, MemberState, ROOT_UUID, RedeemMemberShareRequest, ShareDomain,
     SlotLayer, StoreError, Timestamp, Vault, VaultCapability, VaultGrant, VaultMember,
-    VaultMemberShare, VaultStore, VgSelector, Vgpm2Codec, Vgpm2Payload, parse_rfc3339_micros,
-    resolve_selector, vgpm2_tag,
+    VaultMemberShare, VaultStore, VkSelector, Vkpm2Codec, Vkpm2Payload, parse_rfc3339_micros,
+    resolve_selector, vkpm2_tag,
 };
-use vaelguard_seal::ContextAad;
-use vaelguard_store::params::{id, map_db_error, read_id, read_opt_ts, read_ts, read_u64};
+use vaelkeep_seal::ContextAad;
+use vaelkeep_store::params::{id, map_db_error, read_id, read_opt_ts, read_ts, read_u64};
 use zeroize::Zeroizing;
 
 use crate::vault_auth::CallerContext;
@@ -424,9 +424,9 @@ async fn secret_explicitly_denied(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    secret: &vaelguard_core::VaultSecret,
-    secret_key: Option<vaelguard_core::SecretKey>,
-    tags: &[vaelguard_core::VaultSecretTag],
+    secret: &vaelkeep_core::VaultSecret,
+    secret_key: Option<vaelkeep_core::SecretKey>,
+    tags: &[vaelkeep_core::VaultSecretTag],
     cap: AccessCapability,
     vault_cap: VaultCapability,
     selector: Option<CanonicalSelector>,
@@ -523,7 +523,7 @@ async fn query_share_summaries(
     let is_admin = caller.is_admin
         || matches!(
             caller.member_role,
-            Some(vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin)
+            Some(vaelkeep_core::MemberRole::Owner | vaelkeep_core::MemberRole::Admin)
         );
     // Explicit non-digest columns only: token_digest and every secret-bearing
     // column are never selected for the listing surface.
@@ -538,7 +538,7 @@ async fn query_share_summaries(
             vec![id(caller.scope_id), id(caller.user_id)],
         )
     };
-    let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)
+    let dialect = vaelkeep_store::SqlDialect::from_dbapi(state.ext.dialect)
         .ok_or_else(|| map_store_error(StoreError::Unsupported))?;
     let mut session = state.ext.pool.acquire_async().await.map_err(db_response)?;
     let transaction = session
@@ -547,7 +547,7 @@ async fn query_share_summaries(
         ))
         .await
         .map_err(db_response)?;
-    let mut tx = vaelguard_store::DialectTx::from_transaction(dialect, transaction);
+    let mut tx = vaelkeep_store::DialectTx::from_transaction(dialect, transaction);
     let limit = RowLimit::new(500, 4 * 1024 * 1024).map_err(db_response)?;
     let options = QueryOptions::new()
         .bind_all(&params)
@@ -646,8 +646,8 @@ fn resolve_share_expiry(
 #[allow(clippy::type_complexity)]
 fn canonicalize_secret_projection(
     entries: &[String],
-    template: &vaelguard_core::SecretTemplateManifest,
-    fields: &[vaelguard_core::VaultSecretField],
+    template: &vaelkeep_core::SecretTemplateManifest,
+    fields: &[vaelkeep_core::VaultSecretField],
 ) -> Result<(Vec<(CanonicalSelector, Option<Id>)>, Vec<String>), Response> {
     let custom_keys: Vec<FieldKey> = fields.iter().map(|f| f.field_key.clone()).collect();
     let effective: Vec<String> = if entries.is_empty() {
@@ -663,7 +663,7 @@ fn canonicalize_secret_projection(
         }
         let field_key = FieldKey::parse(entry)
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_projection"))?;
-        let selector = VgSelector::Field(field_key);
+        let selector = VkSelector::Field(field_key);
         let canonical = resolve_selector(template, Some(&selector), &custom_keys)
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_projection"))?;
         if matches!(canonical, CanonicalSelector::Attachment(_)) {
@@ -1056,7 +1056,7 @@ pub(super) async fn create_member_share_handler(
     if getrandom::fill(&mut *raw).is_err() {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
-    let mut token = Zeroizing::new(String::from("vgs_"));
+    let mut token = Zeroizing::new(String::from("vks_"));
     URL_SAFE_NO_PAD.encode_string(*raw, &mut token);
     let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     let share_id = Id::now_v7();
@@ -1126,7 +1126,7 @@ pub(super) async fn revoke_member_share_handler(
     let is_admin = caller.is_admin
         || matches!(
             caller.member_role,
-            Some(vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin)
+            Some(vaelkeep_core::MemberRole::Owner | vaelkeep_core::MemberRole::Admin)
         );
     if share.issuer_principal_id != caller.user_id && !is_admin {
         return not_found();
@@ -1166,7 +1166,7 @@ async fn decrypt_cert_leaf(
     vault: &Vault,
     kek: &KeyBytes,
     cache: &mut DekCache,
-    cert: &vaelguard_core::VaultCert,
+    cert: &vaelkeep_core::VaultCert,
 ) -> Result<Vec<u8>, Response> {
     let dek = dek_for(
         state,
@@ -1188,8 +1188,8 @@ async fn decrypt_cert_leaf(
     )
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let pt = open_inner(&dek, &aad, &cert.cert_cipher)?;
-    match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::CERTIFICATE) {
-        Ok(Vgpm2Payload::Certificate(body)) => Ok(body.leaf),
+    match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::CERTIFICATE) {
+        Ok(Vkpm2Payload::Certificate(body)) => Ok(body.leaf),
         _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
     }
 }
@@ -1202,15 +1202,15 @@ fn stored_projection_entries(share: &VaultMemberShare) -> Result<Vec<String>, Re
 /// for decryption after the serialized consume.
 enum VerifiedShareTarget {
     Secret {
-        secret: vaelguard_core::VaultSecret,
-        fields: Vec<vaelguard_core::VaultSecretField>,
+        secret: vaelkeep_core::VaultSecret,
+        fields: Vec<vaelkeep_core::VaultSecretField>,
         canonicals: Vec<(CanonicalSelector, Option<Id>)>,
     },
     Cert {
-        cert: vaelguard_core::VaultCert,
+        cert: vaelkeep_core::VaultCert,
     },
     Key {
-        meta: vaelguard_core::VaultKeyMeta,
+        meta: vaelkeep_core::VaultKeyMeta,
     },
 }
 
@@ -1271,7 +1271,7 @@ async fn load_issuer_principal(
     issuer_caller.member_state = Some(issuer_member.state);
     issuer_caller.is_admin = matches!(
         issuer_member.role,
-        vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin
+        vaelkeep_core::MemberRole::Owner | vaelkeep_core::MemberRole::Admin
     );
     issuer_caller.token_id = None;
     issuer_caller.scopes = None;
@@ -1834,7 +1834,7 @@ pub(super) async fn redeem_member_share_handler(
                             field_id: None,
                             name: "notes".to_owned(),
                             label: None,
-                            type_hint: vaelguard_core::FieldTypeHint::Multiline,
+                            type_hint: vaelkeep_core::FieldTypeHint::Multiline,
                             encrypted: true,
                             sort_order: 0,
                             value: Some(WireSecretText::from_str_slice(&text)),
@@ -1852,7 +1852,7 @@ pub(super) async fn redeem_member_share_handler(
                             field_id: None,
                             name: "username".to_owned(),
                             label: None,
-                            type_hint: vaelguard_core::FieldTypeHint::Text,
+                            type_hint: vaelkeep_core::FieldTypeHint::Text,
                             encrypted: false,
                             sort_order: 0,
                             value: Some(WireSecretText::from_str_slice(username)),
@@ -1870,7 +1870,7 @@ pub(super) async fn redeem_member_share_handler(
                             field_id: None,
                             name: "url".to_owned(),
                             label: None,
-                            type_hint: vaelguard_core::FieldTypeHint::Url,
+                            type_hint: vaelkeep_core::FieldTypeHint::Url,
                             encrypted: false,
                             sort_order: 0,
                             value: Some(WireSecretText::from_str_slice(url)),

@@ -1,5 +1,5 @@
 {
-  "name": "@vaelworks/vaelguard",
+  "name": "@vaelworks/vaelkeep",
   "version": "0.0.0-alpha.0",
   "tasks": {
     "build": {
@@ -7,11 +7,11 @@
       "description": "Build project artifacts"
     },
     "build:offline": {
-      "command": "VAELGUARD_OFFLINE=1 vjs eng/build.vts",
+      "command": "VAELKEEP_OFFLINE=1 vjs eng/build.vts",
       "description": "Build without network access"
     },
     "build:release": {
-      "command": "VAELGUARD_RELEASE=1 vjs eng/build.vts",
+      "command": "VAELKEEP_RELEASE=1 vjs eng/build.vts",
       "description": "Build release artifacts"
     },
     "cross": {
@@ -19,7 +19,7 @@
       "description": "Cross-compile for supported platforms"
     },
     "cross:check": {
-      "command": "VAELGUARD_CROSS_CHECK=1 vjs eng/cross.vts",
+      "command": "VAELKEEP_CROSS_CHECK=1 vjs eng/cross.vts",
       "description": "Check cross-compilation configuration"
     },
     "test": {
@@ -27,7 +27,7 @@
       "description": "Run full verification suite"
     },
     "test:offline": {
-      "command": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+      "command": "VAELKEEP_OFFLINE=1 vjs eng/test.vts",
       "description": "Run offline verification suite"
     },
     "verify": {
@@ -35,7 +35,7 @@
       "description": "Run full verification suite"
     },
     "verify:offline": {
-      "command": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+      "command": "VAELKEEP_OFFLINE=1 vjs eng/test.vts",
       "description": "Run offline verification suite"
     },
     "demo": {
@@ -43,39 +43,39 @@
       "description": "Start the interactive demo"
     },
     "demo:offline": {
-      "command": "VAELGUARD_OFFLINE=1 vjs eng/demo.vts",
+      "command": "VAELKEEP_OFFLINE=1 vjs eng/demo.vts",
       "description": "Start demo without network access"
     },
     "demo:reset": {
-      "command": "VAELGUARD_DEMO_RESET=1 vjs eng/demo.vts",
+      "command": "VAELKEEP_DEMO_RESET=1 vjs eng/demo.vts",
       "description": "Reset demo state"
     },
     "demo:smoke": {
-      "command": "VAELGUARD_OFFLINE=1 VAELGUARD_DEMO_SMOKE=1 vjs eng/demo.vts",
+      "command": "VAELKEEP_OFFLINE=1 VAELKEEP_DEMO_SMOKE=1 vjs eng/demo.vts",
       "description": "Run end-to-end demo smoke test"
     },
     "server:up": {
-      "command": "VAELGUARD_SERVER_ARGS='up --build' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='up --build' vjs eng/server.vts",
       "description": "Build and start local server"
     },
     "server:down": {
-      "command": "VAELGUARD_SERVER_ARGS='down' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='down' vjs eng/server.vts",
       "description": "Stop local server"
     },
     "server:status": {
-      "command": "VAELGUARD_SERVER_ARGS='status' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='status' vjs eng/server.vts",
       "description": "Check local server health"
     },
     "server:logs": {
-      "command": "VAELGUARD_SERVER_ARGS='logs' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='logs' vjs eng/server.vts",
       "description": "Show local server logs"
     },
     "server:build": {
-      "command": "VAELGUARD_SERVER_ARGS='build' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='build' vjs eng/server.vts",
       "description": "Build server container image"
     },
     "server:dev": {
-      "command": "VAELGUARD_SERVER_ARGS='dev' vjs eng/server.vts",
+      "command": "VAELKEEP_SERVER_ARGS='dev' vjs eng/server.vts",
       "description": "Run server in development mode"
     },
     "web:check": {
@@ -89,7 +89,7 @@
       "description": "Lint web client"
     },
     "web:build": {
-      "command": "VAELGUARD_UI=static pnpm build",
+      "command": "VAELKEEP_UI=static pnpm build",
       "cwd": "web",
       "description": "Build static web client"
     },

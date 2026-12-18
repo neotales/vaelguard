@@ -1,4 +1,4 @@
-//! Modular native Rune UI hierarchy for `vaelguard-desktop`.
+//! Modular native Rune UI hierarchy for `vaelkeep-desktop`.
 //!
 //! Renders a clean 3-pane layout under a slim top header bar (`header`, `sidebar`, `list`,
 //! `detail`/`editor`/`panels`) plus non-destructive [`rune_kit::Dialog`] modals (`modals`).
@@ -23,82 +23,82 @@ pub mod sidebar;
 use controls::Button;
 use rune::{AppSpec, Cx, El, Icon, Key, KeyEvent, TextStyle, Tx, Waker, col, el, icon, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Divider, Kit, glyphs, root};
-use vaelguard_client::KeyOrCertExportFormat;
-use vaelguard_core::{KeyBytes, KeyUsage};
+use vaelkeep_client::KeyOrCertExportFormat;
+use vaelkeep_core::{KeyBytes, KeyUsage};
 
 use crate::backend::validate_litestream_replica_url;
 use crate::state::{ActiveModal, DesktopApp, OpenDropdown, RightPaneView};
 
-// 16 curated built-in SVG icons matching `vaelguard_core::BUILTIN_ICONS`.
+// 16 curated built-in SVG icons matching `vaelkeep_core::BUILTIN_ICONS`.
 static ICON_DRAGON: Icon = Icon {
-    name: "vg-dragon",
+    name: "vk-dragon",
     view: 16.0,
     body: r#"<path d="M3 12c1-4 4-7 8-8l2 2-3 2c2 1 3 3 2 5-2-1-4-1-6 0l-3-1Z" stroke="currentColor" stroke-linejoin="round"/>"#,
 };
 static ICON_SHIELD: Icon = Icon {
-    name: "vg-shield",
+    name: "vk-shield",
     view: 16.0,
     body: r#"<path d="M8 1.5 13.5 3.5V7.5C13.5 11 11 13.3 8 14.5 5 13.3 2.5 11 2.5 7.5V3.5L8 1.5Z" stroke="currentColor" stroke-linejoin="round"/>"#,
 };
 static ICON_KEY: Icon = Icon {
-    name: "vg-key",
+    name: "vk-key",
     view: 16.0,
     body: r#"<circle cx="5.5" cy="8" r="3" stroke="currentColor"/><path d="M8.5 8H14M12 8V10.5M14 8V10" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 static ICON_SSH: Icon = Icon {
-    name: "vg-ssh",
+    name: "vk-ssh",
     view: 16.0,
     body: r#"<rect x="1.5" y="2.5" width="13" height="11" rx="1.5" stroke="currentColor"/><path d="M4.5 6.5 7 8 4.5 9.5M8.5 10H11.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 static ICON_CERT: Icon = Icon {
-    name: "vg-cert",
+    name: "vk-cert",
     view: 16.0,
     body: r#"<rect x="2.5" y="2" width="11" height="9" rx="1" stroke="currentColor"/><circle cx="8" cy="12" r="2" stroke="currentColor"/><path d="M5 5.5H11M5 8H9" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 static ICON_PASSKEY: Icon = Icon {
-    name: "vg-passkey",
+    name: "vk-passkey",
     view: 16.0,
     body: r#"<circle cx="6" cy="5.5" r="2.5" stroke="currentColor"/><path d="M2 13.5c.5-2.5 2.5-3.5 4-3.5s3.5 1 4 3.5M11.5 6.5a2 2 0 1 0 0 4M11.5 10.5V14M11.5 12.5H13.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 static ICON_SERVER: Icon = Icon {
-    name: "vg-server",
+    name: "vk-server",
     view: 16.0,
     body: r#"<rect x="2" y="2.5" width="12" height="4.5" rx="1" stroke="currentColor"/><rect x="2" y="9" width="12" height="4.5" rx="1" stroke="currentColor"/><path d="M4.5 4.75H5.5M4.5 11.25H5.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 static ICON_DB: Icon = Icon {
-    name: "vg-db",
+    name: "vk-db",
     view: 16.0,
     body: r#"<ellipse cx="8" cy="4" rx="5" ry="2" stroke="currentColor"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2" stroke="currentColor"/>"#,
 };
 static ICON_CLOUD: Icon = Icon {
-    name: "vg-cloud",
+    name: "vk-cloud",
     view: 16.0,
     body: r#"<path d="M4.5 12.5h7a2.5 2.5 0 0 0 .3-5A3.5 3.5 0 0 0 5 6.5a3 3 0 0 0-.5 6Z" stroke="currentColor" stroke-linejoin="round"/>"#,
 };
 static ICON_GLOBE: Icon = Icon {
-    name: "vg-globe",
+    name: "vk-globe",
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor"/><path d="M2.5 8h11M8 2.5c1.8 1.8 1.8 9.2 0 11M8 2.5c-1.8 1.8-1.8 9.2 0 11" stroke="currentColor"/>"#,
 };
 static ICON_TERMINAL: Icon = Icon {
-    name: "vg-terminal",
+    name: "vk-terminal",
     view: 16.0,
     body: r#"<path d="M3 4.5 6.5 8 3 11.5M8 11.5H13" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 static ICON_CARD: Icon = Icon {
-    name: "vg-card",
+    name: "vk-card",
     view: 16.0,
     body: r#"<rect x="2" y="3.5" width="12" height="9" rx="1.5" stroke="currentColor"/><path d="M2 6.5h12M4.5 9.5H7.5" stroke="currentColor" stroke-linecap="round"/>"#,
 };
 static ICON_TAG: Icon = Icon {
-    name: "vg-tag",
+    name: "vk-tag",
     view: 16.0,
     body: r#"<path d="M2.5 3.5h5l6 6-4.5 4.5-6-6v-4.5Z" stroke="currentColor" stroke-linejoin="round"/><circle cx="5.5" cy="6.5" r="0.8" fill="currentColor"/>"#,
 };
 
 /// Resolve one of the 16 built-in SVG icons by slug.
 #[must_use]
-pub fn builtin_svg_icon(slug: &str) -> &'static Icon {
+pub fn builtin_svk_icon(slug: &str) -> &'static Icon {
     match slug {
         "dragon" => &ICON_DRAGON,
         "shield" => &ICON_SHIELD,
@@ -133,12 +133,12 @@ pub fn render_entry_icon(
         if let Some(pixels) = s.custom_icon_pixels.get(id_str) {
             return el().size(size, size).pixels(pixels);
         }
-        return icon(builtin_svg_icon(id_str), size).color(color);
+        return icon(builtin_svk_icon(id_str), size).color(color);
     }
-    icon(builtin_svg_icon(fallback_slug), size).color(color)
+    icon(builtin_svk_icon(fallback_slug), size).color(color)
 }
 
-/// Build the Rune [`AppSpec`] for `vaelguard-desktop`.
+/// Build the Rune [`AppSpec`] for `vaelkeep-desktop`.
 #[must_use]
 pub fn app_spec() -> AppSpec<DesktopApp> {
     AppSpec {
@@ -146,7 +146,7 @@ pub fn app_spec() -> AppSpec<DesktopApp> {
         setup: Some(setup_app),
         poll: Some(poll_app),
         on_key: Some(handle_global_key),
-        ..AppSpec::new("Vaelguard", (1280.0, 820.0), DesktopApp::new, view)
+        ..AppSpec::new("Vaelkeep", (1280.0, 820.0), DesktopApp::new, view)
     }
 }
 
@@ -195,7 +195,7 @@ fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Root Rune view builder for `vaelguard-desktop`.
+/// Root Rune view builder for `vaelkeep-desktop`.
 pub fn view(s: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
     let k = s.theme.kit();
     let mut overlays = Vec::new();

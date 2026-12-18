@@ -1,6 +1,6 @@
-//! End-to-end integration tests for `vaelguard-client` (Mark 2):
-//! - local singleton `.vgdb` composite unlock, CRUD, backup, Litestream
-//! - remote `/api/v1` server (`vaelguard-server`) session + API-key auth,
+//! End-to-end integration tests for `vaelkeep-client` (Mark 2):
+//! - local singleton `.vkdb` composite unlock, CRUD, backup, Litestream
+//! - remote `/api/v1` server (`vaelkeep-server`) session + API-key auth,
 //!   `sync_vault` bidirectional sync with conflict copies, `ssh_sign`
 //! - `StoreModeMismatch` for `remote_server` SQLite DBs and fail-closed
 //!   rejection of pre-Mark-2 database family markers
@@ -15,20 +15,20 @@
 use std::time::Duration;
 
 use tokio::net::TcpListener;
-use vaelguard_client::{
-    ClientError, InitVgdbOptions, LocalVaultClient, RemoteClient, VgdbContainerMode,
+use vaelkeep_client::{
+    ClientError, InitVkdbOptions, LocalVaultClient, RemoteClient, VkdbContainerMode,
     generate_litestream_config, sync_vault,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CreateApiKeyRequestDto, CreateCertDto, CreateGroupDto, CreateSecretDto,
     CreateVaultDto, RevealSecretRequestDto, SecretFieldDto, SecretTagDto, SshSignRequestDto,
     UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     CertEncoding, FieldTypeHint, KeyBytes, KeyKind, KeyUsage, SecretBytes, SecretKey, SecretText,
 };
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
-use vaelguard_server::{KEY_LEN, RateLimitSettings, Settings, app_with};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_server::{KEY_LEN, RateLimitSettings, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -38,14 +38,14 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
 
 /// Generate an OpenSSH private-key PEM fixture for `kind` via the seal crate.
 fn ssh_fixture(kind: KeyKind) -> (String, String) {
-    let body = vaelguard_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelguard", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let body = vaelkeep_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelkeep", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key");
     };
-    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    let pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .unwrap()
         .to_string();
-    let line = vaelguard_seal::format_openssh_public_key(&material).unwrap();
+    let line = vaelkeep_seal::format_openssh_public_key(&material).unwrap();
     (pem, line)
 }
 
@@ -75,7 +75,7 @@ async fn spawn_live_server(
     let settings = Settings::new(dir.join("server.sqlite"))
         .with_key(auth_key)
         .with_admin("owner@example.com", "OwnerPassword#2026!")
-        .with_instance_flavor(vaelguard_core::InstanceFlavor::Business)
+        .with_instance_flavor(vaelkeep_core::InstanceFlavor::Business)
         .with_rate_limits(RateLimitSettings {
             enabled: false,
             auth_per_minute: 600,
@@ -96,7 +96,7 @@ async fn spawn_live_server(
 #[tokio::test]
 async fn local_composite_unlock_crud_backup_and_litestream() {
     let dir = canonical_tempdir().unwrap();
-    let db_path = dir.path().join("local.vgdb");
+    let db_path = dir.path().join("local.vkdb");
     let pw1 = SecretBytes::from_slice(b"correct-horse-battery-staple");
     let kf1 = SecretBytes::from_slice(&[0x7Au8; 32]);
     let factors_primary = [
@@ -113,7 +113,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
     )
     .await
     .unwrap();
-    assert!(client.is_vgdb1_container());
+    assert!(client.is_vkdb1_container());
     assert!(!client.is_fips_mode());
     let vault = client.vault().await.unwrap();
     assert_eq!(vault.slug.as_str(), "default");
@@ -242,25 +242,25 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
     assert_eq!(gen_key.key_kind, Some(KeyKind::EcP256));
 
-    // vg:// resolution: value alias, username, notes, custom field, ssh public_key.
-    let db_pw_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#password").unwrap();
+    // vk:// resolution: value alias, username, notes, custom field, ssh public_key.
+    let db_pw_uri = vaelkeep_core::VkUri::parse("vk://default/infra/prod-db#password").unwrap();
     assert_eq!(
-        client.resolve_vg_uri(&db_pw_uri).await.unwrap().expose(),
+        client.resolve_vk_uri(&db_pw_uri).await.unwrap().expose(),
         b"s3cr3t-pg-pass"
     );
-    let user_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#username").unwrap();
+    let user_uri = vaelkeep_core::VkUri::parse("vk://default/infra/prod-db#username").unwrap();
     assert_eq!(
-        client.resolve_vg_uri(&user_uri).await.unwrap().expose(),
+        client.resolve_vk_uri(&user_uri).await.unwrap().expose(),
         b"pg_app"
     );
-    let host_uri = vaelguard_core::VgUri::parse("vg://default/infra/prod-db#host").unwrap();
+    let host_uri = vaelkeep_core::VkUri::parse("vk://default/infra/prod-db#host").unwrap();
     assert_eq!(
-        client.resolve_vg_uri(&host_uri).await.unwrap().expose(),
+        client.resolve_vk_uri(&host_uri).await.unwrap().expose(),
         b"db.internal.example"
     );
-    let pub_uri = vaelguard_core::VgUri::parse("vg://default/infra/deploy-key#public_key").unwrap();
+    let pub_uri = vaelkeep_core::VkUri::parse("vk://default/infra/deploy-key#public_key").unwrap();
     assert_eq!(
-        client.resolve_vg_uri(&pub_uri).await.unwrap().expose(),
+        client.resolve_vk_uri(&pub_uri).await.unwrap().expose(),
         line.as_bytes()
     );
 
@@ -285,7 +285,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
     assert_eq!(fetched.id, github.id);
     let _ = db_secret;
 
-    // Recovery slot + VGDB1 backup (generation-1 sealed container).
+    // Recovery slot + VKDB1 backup (generation-1 sealed container).
     let recovery_bytes = KeyBytes::new([0xC3u8; 32]);
     let recovery_slot = client
         .add_unlock_slot(
@@ -296,17 +296,17 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await
         .unwrap();
     assert_eq!(client.list_unlock_slots().await.unwrap().len(), 2);
-    let backup_path = dir.path().join("backup.vgdb");
+    let backup_path = dir.path().join("backup.vkdb");
     client.backup_to(&backup_path).await.unwrap();
     assert!(backup_path.exists());
-    assert!(std::fs::read(&backup_path).unwrap().starts_with(b"VGDB1\0"));
+    assert!(std::fs::read(&backup_path).unwrap().starts_with(b"VKDB1\0"));
 
     // Litestream YAML for the standard container path + URL validation.
     let yaml = generate_litestream_config(&db_path, "s3://my-vault-bucket/replica").unwrap();
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
     assert!(generate_litestream_config(&db_path, "not-a-url").is_err());
-    // The client method refuses VGDB1 containers (needs --plain-sqlite).
+    // The client method refuses VKDB1 containers (needs --plain-sqlite).
     assert!(client.generate_litestream_config("s3://b/k").is_err());
 
     // Revoke recovery slot; revoking the sole remaining primary slot is refused.
@@ -319,7 +319,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|s| s.status == vaelguard_core::KeyStatus::Active)
+        .filter(|s| s.status == vaelkeep_core::KeyStatus::Active)
         .collect();
     assert_eq!(active_slots.len(), 1);
     assert!(
@@ -357,7 +357,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await
         .unwrap();
     assert_eq!(
-        unlocked.resolve_vg_uri(&db_pw_uri).await.unwrap().expose(),
+        unlocked.resolve_vk_uri(&db_pw_uri).await.unwrap().expose(),
         b"s3cr3t-pg-pass"
     );
     drop(unlocked);
@@ -373,7 +373,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
     .unwrap();
     assert_eq!(
         unlocked_backup
-            .resolve_vg_uri(&db_pw_uri)
+            .resolve_vk_uri(&db_pw_uri)
             .await
             .unwrap()
             .expose(),
@@ -425,7 +425,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
             slug: "team-shared".to_owned(),
             name: "Team Shared".to_owned(),
             description: None,
-            vault_kind: Some(vaelguard_core::VaultKind::Shared),
+            vault_kind: Some(vaelkeep_core::VaultKind::Shared),
             encryption_mode: None,
             current_inner_key_id: None,
             initial_slots: vec![],
@@ -484,10 +484,10 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     assert_ne!(signed.signature.0, [] as [u8; 0]);
     assert_eq!(signed.public_key.0, remote_identities[0].wire_public_blob);
 
-    let cloud_uri = vaelguard_core::VgUri::parse("vg://team-shared/cloud/token#value").unwrap();
+    let cloud_uri = vaelkeep_core::VkUri::parse("vk://team-shared/cloud/token#value").unwrap();
     assert_eq!(
         api_client
-            .resolve_vg_uri(&cloud_uri)
+            .resolve_vk_uri(&cloud_uri)
             .await
             .unwrap()
             .expose(),
@@ -495,7 +495,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     );
 
     // 2. Local singleton vault; sync pulls remote items and pushes local ones.
-    let local_db = dir.path().join("sync-local.vgdb");
+    let local_db = dir.path().join("sync-local.vkdb");
     let local_pw = SecretBytes::from_slice(b"sync-local-password-2026");
     let local = LocalVaultClient::init(
         &local_db,
@@ -524,19 +524,19 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     assert!(first_sync.pushed >= 1, "pushed={}", first_sync.pushed);
     assert_eq!(first_sync.conflicts.len(), 0);
 
-    let laptop_uri = vaelguard_core::VgUri::parse("vg://team-shared/laptop/key#value").unwrap();
+    let laptop_uri = vaelkeep_core::VkUri::parse("vk://team-shared/laptop/key#value").unwrap();
     assert_eq!(
         api_client
-            .resolve_vg_uri(&laptop_uri)
+            .resolve_vk_uri(&laptop_uri)
             .await
             .unwrap()
             .expose(),
         b"local-v1"
     );
-    let local_cloud_uri = vaelguard_core::VgUri::parse("vg://default/cloud/token#value").unwrap();
+    let local_cloud_uri = vaelkeep_core::VkUri::parse("vk://default/cloud/token#value").unwrap();
     assert_eq!(
         local
-            .resolve_vg_uri(&local_cloud_uri)
+            .resolve_vk_uri(&local_cloud_uri)
             .await
             .unwrap()
             .expose(),
@@ -599,18 +599,18 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
 
     assert_eq!(
         local
-            .resolve_vg_uri(&local_cloud_uri)
+            .resolve_vk_uri(&local_cloud_uri)
             .await
             .unwrap()
             .expose(),
         b"remote-v2-wins-path"
     );
     let conflict_local_uri =
-        vaelguard_core::VgUri::parse(&format!("vg://default/{}#value", conflict.conflict_path))
+        vaelkeep_core::VkUri::parse(&format!("vk://default/{}#value", conflict.conflict_path))
             .unwrap();
     assert_eq!(
         local
-            .resolve_vg_uri(&conflict_local_uri)
+            .resolve_vk_uri(&conflict_local_uri)
             .await
             .unwrap()
             .expose(),
@@ -669,11 +669,11 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     // A remote_server SQLite database must be refused by the local client.
     let remote_db = dir.path().join("remote.sqlite");
     {
-        let store = vaelguard_store::sqlite::open_with_options(
+        let store = vaelkeep_store::sqlite::open_with_options(
             &remote_db,
-            vaelguard_store::sqlite::OpenOptions {
-                store_format: vaelguard_core::StoreFormat::RemoteServer,
-                ..vaelguard_store::sqlite::OpenOptions::default()
+            vaelkeep_store::sqlite::OpenOptions {
+                store_format: vaelkeep_core::StoreFormat::RemoteServer,
+                ..vaelkeep_store::sqlite::OpenOptions::default()
             },
         )
         .await
@@ -686,24 +686,24 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert!(
         matches!(
             mismatch,
-            ClientError::Store(vaelguard_core::StoreError::StoreModeMismatch)
+            ClientError::Store(vaelkeep_core::StoreError::StoreModeMismatch)
         ),
         "expected StoreModeMismatch, got {mismatch:?}"
     );
 
     // Pre-Mark-2 family marker fails closed: byte-patch the schema_family
-    // marker (vgmk2 -> vgmk9, length-preserving) in a VACUUM INTO backup of
+    // marker (vkmk2 -> vkmk9, length-preserving) in a VACUUM INTO backup of
     // a valid Mark 2 plain DB, simulating a pre-Mark-2 `vault_meta` row.
-    let plain_path = dir.path().join("plain.vgdb");
-    let plain = LocalVaultClient::init_vgdb_with_options(
+    let plain_path = dir.path().join("plain.vkdb");
+    let plain = LocalVaultClient::init_vkdb_with_options(
         &plain_path,
         "slot1",
         &factors,
         TEST_PASS_PARAMS,
-        InitVgdbOptions {
-            container: VgdbContainerMode::PlainSqlite,
+        InitVkdbOptions {
+            container: VkdbContainerMode::PlainSqlite,
             litestream_managed: true,
-            ..InitVgdbOptions::default()
+            ..InitVkdbOptions::default()
         },
     )
     .await
@@ -732,7 +732,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     let mut bytes = std::fs::read(&backup_path).unwrap();
     let mut patched = 0usize;
     for i in 0..bytes.len().saturating_sub(4) {
-        if &bytes[i..i + 5] == b"vgmk2" {
+        if &bytes[i..i + 5] == b"vkmk2" {
             bytes[i + 4] = b'9';
             patched += 1;
         }
@@ -749,15 +749,15 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert_eq!(sniff_kind(&backup_path), "sqlite");
 
     // FIPS litestream refusal + corrupt-file sniff errors.
-    let fips_path = dir.path().join("fips.vgdb");
-    let fips_client = LocalVaultClient::init_vgdb_with_options(
+    let fips_path = dir.path().join("fips.vkdb");
+    let fips_client = LocalVaultClient::init_vkdb_with_options(
         &fips_path,
         "slot1",
         &factors,
         TEST_PASS_PARAMS,
-        InitVgdbOptions {
-            container: VgdbContainerMode::Vgdb1Fips,
-            ..InitVgdbOptions::default()
+        InitVkdbOptions {
+            container: VkdbContainerMode::Vkdb1Fips,
+            ..InitVkdbOptions::default()
         },
     )
     .await

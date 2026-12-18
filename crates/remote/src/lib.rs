@@ -1,7 +1,7 @@
 //! Bounded, metadata-only remote store interfaces (Mark 2).
 //!
-//! Remote mounts are addressed by Mark 2 `vg://~<mount>/<key>[#<selector>]`
-//! URIs ([`VgUri`], [`MountSlug`], [`SecretKey`], [`VgSelector`]). Adapters
+//! Remote mounts are addressed by Mark 2 `vk://~<mount>/<key>[#<selector>]`
+//! URIs ([`VkUri`], [`MountSlug`], [`SecretKey`], [`VkSelector`]). Adapters
 //! declare which selectors they can resolve via
 //! [`RemoteSelectorCapabilities`] / [`RemoteStore::supports_selector`] and
 //! fail closed with [`RemoteError::Unsupported`] (Mark 2
@@ -23,11 +23,11 @@ pub use factory::{NeotalesVaultsRemote, ProviderSettings};
 pub use kdbx_store::KdbxRemoteStore;
 pub use object_store::{HttpBearerObjectStore, MemoryObjectStore, ObjectStore, S3SigV4ObjectStore};
 
-pub use vaelguard_core::{
+pub use vaelkeep_core::{
     AttachmentKey, CanonicalSelector, FieldKey, Id, MountSlug, ROOT_UUID, SecretKey, StoreError,
-    VaultSlug, VgAuthority, VgSelector, VgUri,
+    VaultSlug, VkAuthority, VkSelector, VkUri,
 };
-pub use vaelguard_import_kdbx::*;
+pub use vaelkeep_import_kdbx::*;
 
 /// Maximum size of an individual remote value.
 pub const MAX_VALUE_BYTES: usize = 256 * 1024;
@@ -117,7 +117,7 @@ impl From<StoreError> for RemoteError {
     }
 }
 
-/// Which Mark 2 `vg://` selectors a remote adapter can resolve.
+/// Which Mark 2 `vk://` selectors a remote adapter can resolve.
 ///
 /// External flat KV adapters support only the primary value:
 /// [`Self::external_value_only`]. `KdbxRemoteStore` supports the full set:
@@ -192,11 +192,11 @@ impl RemoteSelectorCapabilities {
     /// example SSH `#password` meaning the passphrase field) is handled by
     /// the KDBX store itself.
     #[must_use]
-    pub fn supports(&self, selector: Option<&VgSelector>) -> bool {
+    pub fn supports(&self, selector: Option<&VkSelector>) -> bool {
         match selector {
             None => self.value,
-            Some(VgSelector::Attachment(_)) => self.attachments,
-            Some(VgSelector::Field(field)) => match field.as_str() {
+            Some(VkSelector::Attachment(_)) => self.attachments,
+            Some(VkSelector::Field(field)) => match field.as_str() {
                 "value" | "password" => self.value,
                 "username" => self.username,
                 "url" => self.url,
@@ -211,7 +211,7 @@ impl RemoteSelectorCapabilities {
     /// # Errors
     ///
     /// Returns [`RemoteError::Unsupported`] for an unsupported selector.
-    pub fn check(&self, selector: Option<&VgSelector>) -> Result<(), RemoteError> {
+    pub fn check(&self, selector: Option<&VkSelector>) -> Result<(), RemoteError> {
         if self.supports(selector) {
             Ok(())
         } else {
@@ -364,7 +364,7 @@ pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
 /// Validate a remote path before dispatch.
 ///
 /// Mark 2 [`SecretKey`]-backed paths are allowed up to
-/// [`vaelguard_core::MAX_SECRET_KEY_BYTES`] (1024) bytes, including their
+/// [`vaelkeep_core::MAX_SECRET_KEY_BYTES`] (1024) bytes, including their
 /// canonical percent-encoded KDBX spellings; legacy non-`SecretKey` paths
 /// keep the historical 256-byte bound.
 ///
@@ -429,9 +429,9 @@ pub trait RemoteStore: Send + Sync {
         RemoteSelectorCapabilities::external_value_only()
     }
 
-    /// Whether this adapter resolves `selector` on a `vg://~<mount>` read.
+    /// Whether this adapter resolves `selector` on a `vk://~<mount>` read.
     #[must_use]
-    fn supports_selector(&self, selector: &VgSelector) -> bool {
+    fn supports_selector(&self, selector: &VkSelector) -> bool {
         self.selector_capabilities().supports(Some(selector))
     }
 
@@ -453,7 +453,7 @@ pub trait RemoteStore: Send + Sync {
     /// Returns [`RemoteError::Unsupported`] for an unsupported selector.
     fn canonicalize_selector(
         &self,
-        selector: Option<&VgSelector>,
+        selector: Option<&VkSelector>,
     ) -> Result<CanonicalSelector, RemoteError> {
         let caps = self.selector_capabilities();
         match selector {
@@ -464,14 +464,14 @@ pub trait RemoteStore: Send + Sync {
                     Err(RemoteError::Unsupported)
                 }
             }
-            Some(VgSelector::Attachment(key)) => {
+            Some(VkSelector::Attachment(key)) => {
                 if caps.attachments {
                     Ok(CanonicalSelector::Attachment(key.clone()))
                 } else {
                     Err(RemoteError::Unsupported)
                 }
             }
-            Some(VgSelector::Field(field)) => match field.as_str() {
+            Some(VkSelector::Field(field)) => match field.as_str() {
                 "value" | "password" if caps.value => Ok(CanonicalSelector::Value),
                 "username" if caps.username => Ok(CanonicalSelector::Username),
                 "url" if caps.url => Ok(CanonicalSelector::Url),
@@ -501,7 +501,7 @@ pub trait RemoteStore: Send + Sync {
         kind: RemoteKind,
         scope_id: Id,
         key: &SecretKey,
-        selector: Option<&VgSelector>,
+        selector: Option<&VkSelector>,
     ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
         validate_mark2_key(scope_id, key)?;
         let canonical = self.canonicalize_selector(selector)?;
@@ -532,7 +532,7 @@ pub trait RemoteStore: Send + Sync {
             RemoteKind::Secret,
             scope_id,
             key,
-            Some(&VgSelector::Attachment(attachment.clone())),
+            Some(&VkSelector::Attachment(attachment.clone())),
         )
         .await
     }

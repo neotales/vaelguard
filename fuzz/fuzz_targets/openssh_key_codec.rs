@@ -1,10 +1,10 @@
-//! Fuzz bounded `openssh-key-v1` parser/decryptor and encryptor/formatter in `vaelguard-seal`.
+//! Fuzz bounded `openssh-key-v1` parser/decryptor and encryptor/formatter in `vaelkeep-seal`.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{KeyKind, KeyUsage};
-use vaelguard_seal::{
+use vaelkeep_core::{KeyKind, KeyUsage};
+use vaelkeep_seal::{
     convert_unified_public_key_for_usage, decrypt_openssh_private_key,
     derive_openssh_public_key_line, encrypt_openssh_private_key_with_rounds,
     format_openssh_public_key, is_openssh_private_key_encrypted, openssh_pub_to_spki,

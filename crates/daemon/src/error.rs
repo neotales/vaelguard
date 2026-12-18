@@ -2,17 +2,17 @@
 
 use std::fmt;
 
-use vaelguard_client::ClientError;
-use vaelguard_core::{CodecError, StoreError, UriError};
+use vaelkeep_client::ClientError;
+use vaelkeep_core::{CodecError, StoreError, UriError};
 
-/// Sanitized error returned by `vaelguard-daemon` IPC, session keeper, and `AgentExec`.
+/// Sanitized error returned by `vaelkeep-daemon` IPC, session keeper, and `AgentExec`.
 #[derive(Debug)]
 pub enum DaemonError {
     /// Invalid request parameter or path.
     InvalidInput(&'static str),
-    /// Malformed `VGDA1` frame or payload.
+    /// Malformed `VKDA1` frame or payload.
     Protocol(&'static str),
-    /// Missing or invalid `daemon.token`, `peer_cred`, or `vgc_*` token.
+    /// Missing or invalid `daemon.token`, `peer_cred`, or `vkc_*` token.
     Unauthorized(&'static str),
     /// Operation forbidden on this socket or by agent policy.
     Forbidden(&'static str),

@@ -85,15 +85,15 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
 /// # Errors
 /// Invalid static module definitions.
 #[cfg(feature = "server")]
-pub fn vaelguard_vault_ext_remote() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
+pub fn vaelkeep_vault_ext_remote() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
     use neotales_migration::Migrations;
     let mut module = vaelx_laravel_dbapi::MigrationModule::new(
-        "vaelguard_vault_ext_remote",
-        "vaelguard-vault-ext/remote/v1",
+        "vaelkeep_vault_ext_remote",
+        "vaelkeep-vault-ext/remote/v1",
     )
     .map_err(|_| "invalid remote module")?
     .managed_objects(TABLES)
-    .depends_on("vaelguard_vault_ext_access");
+    .depends_on("vaelkeep_vault_ext_access");
     for dialect in crate::PORTABLE_DIALECTS {
         module = module.dialect(
             dialect,

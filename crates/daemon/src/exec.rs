@@ -1,14 +1,14 @@
-//! Hardened `AgentExec` (`vg x`) runner and agent metadata/reveal handlers for `vgc_*` tokens.
+//! Hardened `AgentExec` (`vk x`) runner and agent metadata/reveal handlers for `vkc_*` tokens.
 //!
 //! Security invariants:
 //! - Rejects wildcards, relative paths, shells, and interpreters via [`AgentPolicyMatcher::validate_command_path`]
 //!   AND verifies canonicalized symlink targets.
 //! - Calls `cmd.env_clear()` and injects ONLY pinned safe `PATH`, allowlisted safe env vars, and
-//!   explicitly authorized `vg://` secret bindings.
+//!   explicitly authorized `vk://` secret bindings.
 //! - Rejects any loader/interpreter/vault env var (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `PYTHONPATH`,
-//!   `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PSQLRC`, `VAELGUARD_*`, `VG_*`, etc.) in both
+//!   `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PSQLRC`, `VAELKEEP_*`, `VK_*`, etc.) in both
 //!   `extra_env` AND `-e` secret bindings.
-//! - Evaluates `vgc_*` policy + increments `used_count` + writes `vault_audit` BEFORE spawning.
+//! - Evaluates `vkc_*` policy + increments `used_count` + writes `vault_audit` BEFORE spawning.
 //! - Enforces `kill_on_drop(true)`, bounded timeout (`<= 300s`), and bounded stdout/stderr (`<= 256 KiB` each).
 
 use std::collections::HashSet;
@@ -20,11 +20,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use vaelguard_client::LocalVaultClient;
-use vaelguard_core::api::SecretDetailDto;
-use vaelguard_core::{
+use vaelkeep_client::LocalVaultClient;
+use vaelkeep_core::api::SecretDetailDto;
+use vaelkeep_core::{
     AgentCapability, AgentPolicyMatcher, CanonicalSelector, Id, SecretBytes, SecretText, Timestamp,
-    VaultSecret, VgAuthority, VgUri, floor_micros, resolve_selector,
+    VaultSecret, VkAuthority, VkUri, floor_micros, resolve_selector,
 };
 use zeroize::Zeroizing;
 
@@ -121,11 +121,11 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &[
     "PHP_",
     "LUA_",
     "GIT_",
-    "VAELGUARD_",
-    "__VAELGUARD_",
+    "VAELKEEP_",
+    "__VAELKEEP_",
     "BASH_FUNC_",
-    "VG_",
-    "VGC_",
+    "VK_",
+    "VKC_",
     "AWS_",
     "NPM_CONFIG_",
 ];
@@ -211,7 +211,7 @@ impl fmt::Debug for PreparedAgentExec {
     }
 }
 
-/// Authenticate `vgc_*` token, validate command/env policies, consume 1 token use, and decrypt
+/// Authenticate `vkc_*` token, validate command/env policies, consume 1 token use, and decrypt
 /// authorized secret bindings into zeroizing buffers while holding the unlocked DB client.
 ///
 /// Must be paired with [`spawn_and_wait_agent_exec`] AFTER dropping the daemon `unlocked` mutex.
@@ -282,12 +282,12 @@ pub async fn prepare_agent_exec(
 
     let mut parsed_uris = Vec::with_capacity(bindings.len());
     for b in bindings {
-        let uri = VgUri::parse(&b.vg_uri)?;
+        let uri = VkUri::parse(&b.vk_uri)?;
         require_uri_vault(&uri, vault_slug)?;
         parsed_uris.push((b.env_var.clone(), uri));
     }
 
-    // 2. Authenticate vgc_* token hash & active status BEFORE touching disk paths (canonicalize / metadata).
+    // 2. Authenticate vkc_* token hash & active status BEFORE touching disk paths (canonicalize / metadata).
     let vault = client
         .vault()
         .await
@@ -330,7 +330,7 @@ pub async fn prepare_agent_exec(
     // value is evaluated as `private_key` (excluded from `"*"`), preserving
     // the pre-Mark-2 wildcard guard for private key material.
     let now = floor_micros(Timestamp::now_utc())?;
-    let mut parsed_bindings: Vec<(String, VgUri, Id, String)> =
+    let mut parsed_bindings: Vec<(String, VkUri, Id, String)> =
         Vec::with_capacity(parsed_uris.len());
     for (env_var, uri) in parsed_uris {
         let (item, policy_field) = resolve_agent_target(client, &uri, true).await?;
@@ -361,15 +361,15 @@ pub async fn prepare_agent_exec(
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
     // 6. Decrypt secret values into zeroizing buffers only AFTER policy check + audit commit.
-    // `resolve_vg_uri` is the exact decrypt path used by
-    // `LocalVaultClient::resolve_vg_uri_for_agent` after its consume; doing the
+    // `resolve_vk_uri` is the exact decrypt path used by
+    // `LocalVaultClient::resolve_vk_uri_for_agent` after its consume; doing the
     // consume here (with the `private_key` field mapping above) preserves the
     // wildcard guard that the client's canonical `value` name would bypass
     // for `ssh` secrets. Attachment selectors were already rejected above.
     let mut secret_envs: Vec<(String, Zeroizing<String>)> =
         Vec::with_capacity(parsed_bindings.len());
     for (env_var, uri, _, _) in &parsed_bindings {
-        let raw_bytes = client.resolve_vg_uri(uri).await?;
+        let raw_bytes = client.resolve_vk_uri(uri).await?;
         let text = std::str::from_utf8(raw_bytes.expose()).map_err(|_| {
             DaemonError::InvalidInput("secret field is not UTF-8 for env injection")
         })?;
@@ -502,8 +502,8 @@ pub async fn spawn_and_wait_agent_exec(
     }
 }
 
-/// Execute an allowlisted absolute binary with `vg://` secrets injected directly into child env
-/// after verifying and consuming a `vgc_*` token (`can_use`).
+/// Execute an allowlisted absolute binary with `vk://` secrets injected directly into child env
+/// after verifying and consuming a `vkc_*` token (`can_use`).
 ///
 /// # Errors
 /// Returns [`DaemonError`] on policy denial, blocked env/program, missing item, or timeout.
@@ -576,9 +576,9 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
 
 /// Reject any non-`Vault` authority (including `~<mount>` URIs) and any
 /// slug other than the caller-requested singleton vault slug.
-fn require_uri_vault(uri: &VgUri, vault_slug: &str) -> Result<(), DaemonError> {
+fn require_uri_vault(uri: &VkUri, vault_slug: &str) -> Result<(), DaemonError> {
     match uri.authority() {
-        VgAuthority::Vault(slug) if slug.as_str() == vault_slug => Ok(()),
+        VkAuthority::Vault(slug) if slug.as_str() == vault_slug => Ok(()),
         _ => Err(DaemonError::Forbidden(
             "cross-vault URI rejected for agent token",
         )),
@@ -605,12 +605,12 @@ fn policy_field_name(
     }
 }
 
-/// Resolve a `vg://` target for an agent token: load the secret by canonical
+/// Resolve a `vk://` target for an agent token: load the secret by canonical
 /// `SecretKey`, reject trashed targets and attachment selectors, canonicalize
 /// the selector through the pinned template, and map it to a policy field.
 async fn resolve_agent_target(
     client: &LocalVaultClient,
-    uri: &VgUri,
+    uri: &VkUri,
     map_private_key: bool,
 ) -> Result<(VaultSecret, String), DaemonError> {
     let item = client
@@ -628,7 +628,7 @@ async fn resolve_agent_target(
         .list_secret_fields(item.id)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
-    let custom_keys: Vec<vaelguard_core::FieldKey> =
+    let custom_keys: Vec<vaelkeep_core::FieldKey> =
         fields.iter().map(|f| f.field_key.clone()).collect();
     let canonical = resolve_selector(&template, uri.selector(), &custom_keys)
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
@@ -639,11 +639,11 @@ async fn resolve_agent_target(
     Ok((item, policy_field))
 }
 
-fn agent_target_is_active(item: &VaultSecret, now: vaelguard_core::Timestamp) -> bool {
+fn agent_target_is_active(item: &VaultSecret, now: vaelkeep_core::Timestamp) -> bool {
     !item.disabled && item.deleted_at.is_none() && item.expires_at.is_none_or(|exp| exp > now)
 }
 
-/// Evaluate `vgc_*` token for `AgentCapability::ReadMeta` and return non-secret item detail.
+/// Evaluate `vkc_*` token for `AgentCapability::ReadMeta` and return non-secret item detail.
 ///
 /// # Errors
 /// Returns [`DaemonError::Forbidden`] if token or policy denies `ReadMeta`.
@@ -651,9 +651,9 @@ pub async fn execute_agent_read_meta(
     client: &LocalVaultClient,
     vault_slug: &str,
     token: &SecretText,
-    vg_uri: &str,
+    vk_uri: &str,
 ) -> Result<SecretDetailDto, DaemonError> {
-    let uri = VgUri::parse(vg_uri)?;
+    let uri = VkUri::parse(vk_uri)?;
     require_uri_vault(&uri, vault_slug)?;
     let vault = client
         .vault()
@@ -688,7 +688,7 @@ pub async fn execute_agent_read_meta(
     secret_detail_dto(client, &item).await
 }
 
-/// Evaluate `vgc_*` token for `AgentCapability::ReadSecret` and reveal the requested field bytes.
+/// Evaluate `vkc_*` token for `AgentCapability::ReadSecret` and reveal the requested field bytes.
 ///
 /// `can_use = true, can_reveal = false` MUST fail with [`DaemonError::Forbidden`].
 ///
@@ -698,9 +698,9 @@ pub async fn execute_agent_reveal(
     client: &LocalVaultClient,
     vault_slug: &str,
     token: &SecretText,
-    vg_uri: &str,
+    vk_uri: &str,
 ) -> Result<SecretBytes, DaemonError> {
-    let uri = VgUri::parse(vg_uri)?;
+    let uri = VkUri::parse(vk_uri)?;
     require_uri_vault(&uri, vault_slug)?;
     let vault = client
         .vault()
@@ -730,15 +730,15 @@ pub async fn execute_agent_reveal(
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
-    // Exact equivalent of `resolve_vg_uri_for_agent`'s post-consume decrypt,
+    // Exact equivalent of `resolve_vk_uri_for_agent`'s post-consume decrypt,
     // retaining the `private_key` policy-field mapping above.
-    Ok(client.resolve_vg_uri(&uri).await?)
+    Ok(client.resolve_vk_uri(&uri).await?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelguard_core::{FieldKey, PathSegment};
+    use vaelkeep_core::{FieldKey, PathSegment};
 
     fn secret_of_type(secret_type: &str) -> VaultSecret {
         let now = floor_micros(Timestamp::now_utc()).expect("now");
@@ -746,7 +746,7 @@ mod tests {
             id: Id::now_v7(),
             vault_id: Id::now_v7(),
             group_id: None,
-            group_slot: vaelguard_core::slot_for_optional(None),
+            group_slot: vaelkeep_core::slot_for_optional(None),
             leaf_key: PathSegment::parse("item").expect("leaf"),
             secret_type: secret_type.to_owned(),
             template_revision: 1,
@@ -761,9 +761,9 @@ mod tests {
             deleted_at: None,
             expires_at: None,
             disabled: false,
-            created_by_kind: vaelguard_core::ActorKind::User,
+            created_by_kind: vaelkeep_core::ActorKind::User,
             created_by_id: None,
-            updated_by_kind: vaelguard_core::ActorKind::User,
+            updated_by_kind: vaelkeep_core::ActorKind::User,
             updated_by_id: None,
             value_cipher: vec![1],
             value_seal_id: Id::now_v7(),

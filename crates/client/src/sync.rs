@@ -16,13 +16,13 @@
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CertDetailDto, CreateCertDto, CreateGroupDto, CreateKeyDto, CreateSecretDto,
     GroupDto, KeySummaryDto, RevealSecretRequestDto, SecretDetailDto, SecretFieldDto,
     SecretFieldUpdateDto, SecretTagDto, UpdateCertDto, UpdateGroupDto, UpdateKeyDto,
     UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, FieldStorage, Id, KeyBody,
     KeyBodyFormat, KeyKind, KeyUsage, KeyVisibility, ParentIdPatch, PatchField, SecretBytes,
     SecretKey, SecretText, SshPrivateKey, StoreError, Timestamp, VaultCertMeta, VaultChangeLog,
@@ -120,7 +120,7 @@ impl EntityChanges {
         )
     }
 
-    fn from_remote(entries: &[vaelguard_core::api::ChangeLogEntryDto]) -> Self {
+    fn from_remote(entries: &[vaelkeep_core::api::ChangeLogEntryDto]) -> Self {
         Self::build(
             entries
                 .iter()
@@ -159,7 +159,7 @@ async fn collect_remote_changes(
     remote: &RemoteClient,
     remote_vault_id: Id,
     since_seq: u64,
-) -> Result<(Vec<vaelguard_core::api::ChangeLogEntryDto>, u64), ClientError> {
+) -> Result<(Vec<vaelkeep_core::api::ChangeLogEntryDto>, u64), ClientError> {
     const BATCH_LIMIT: usize = 200;
     let mut cursor = since_seq;
     let mut all = Vec::new();
@@ -184,7 +184,7 @@ async fn collect_remote_changes(
 
 fn cursor_device_id(kind: &str, remote_url: &str, remote_vault_id: Id) -> Id {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-client-sync-cursor-v2\0");
+    hasher.update(b"vaelkeep-client-sync-cursor-v2\0");
     hasher.update(kind.as_bytes());
     hasher.update([0u8]);
     hasher.update(remote_url.as_bytes());
@@ -419,7 +419,7 @@ fn hash_opt(hasher: &mut Sha256, value: Option<&str>) {
 
 fn secret_data_fingerprint(data: &SyncSecretData) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"vaelguard-sync-secret-v2\0");
+    h.update(b"vaelkeep-sync-secret-v2\0");
     hash_part(&mut h, data.secret_type.as_bytes());
     h.update(data.template_revision.to_le_bytes());
     hash_opt(&mut h, data.url.as_deref());
@@ -534,7 +534,7 @@ fn remote_cert_snapshot(detail: &CertDetailDto) -> Result<SyncCertData, ClientEr
 
 fn cert_data_fingerprint(data: &SyncCertData) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"vaelguard-sync-cert-v2\0");
+    h.update(b"vaelkeep-sync-cert-v2\0");
     for part in [
         data.name.as_str(),
         data.fingerprint.as_str(),
@@ -708,7 +708,7 @@ async fn remote_key_snapshot(
 
 fn key_data_fingerprint(data: &SyncKeyData) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"vaelguard-sync-key-v2\0");
+    h.update(b"vaelkeep-sync-key-v2\0");
     for part in [
         data.name.as_str(),
         data.algorithm.as_str(),
@@ -1498,9 +1498,9 @@ pub async fn sync_vault(
 
     // Push secrets.
     {
-        let mut remote_by_key: HashMap<String, vaelguard_core::api::SecretSummaryDto> =
+        let mut remote_by_key: HashMap<String, vaelkeep_core::api::SecretSummaryDto> =
             HashMap::new();
-        let mut remote_by_id: HashMap<Id, vaelguard_core::api::SecretSummaryDto> = HashMap::new();
+        let mut remote_by_id: HashMap<Id, vaelkeep_core::api::SecretSummaryDto> = HashMap::new();
         for item in remote.list_secrets(remote_vault_id, true).await? {
             remote_by_key.insert(item.key.clone(), item.clone());
             remote_by_id.insert(item.id, item);
@@ -1599,9 +1599,9 @@ pub async fn sync_vault(
 
     // Push certs.
     {
-        let mut remote_by_name: HashMap<String, vaelguard_core::api::CertSummaryDto> =
+        let mut remote_by_name: HashMap<String, vaelkeep_core::api::CertSummaryDto> =
             HashMap::new();
-        let mut remote_by_id: HashMap<Id, vaelguard_core::api::CertSummaryDto> = HashMap::new();
+        let mut remote_by_id: HashMap<Id, vaelkeep_core::api::CertSummaryDto> = HashMap::new();
         for item in remote.list_certs(remote_vault_id, true).await? {
             remote_by_name.insert(item.name.clone(), item.clone());
             remote_by_id.insert(item.id, item);

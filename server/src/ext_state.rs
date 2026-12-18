@@ -18,22 +18,22 @@ pub struct ServerExt {
 impl ServerExt {
     /// JIT metadata persistence.
     #[must_use]
-    pub fn jit_store(&self) -> vaelguard_store::ext::jit::JitStore {
-        vaelguard_store::ext::jit::JitStore::new(Arc::clone(&self.pool), self.dialect)
+    pub fn jit_store(&self) -> vaelkeep_store::ext::jit::JitStore {
+        vaelkeep_store::ext::jit::JitStore::new(Arc::clone(&self.pool), self.dialect)
     }
     /// PKI persistence on the vault database.
     #[must_use]
-    pub fn pki(&self) -> vaelguard_store::ext::pki::PkiStore {
-        vaelguard_store::ext::pki::PkiStore::new(Arc::clone(&self.pool), self.dialect)
+    pub fn pki(&self) -> vaelkeep_store::ext::pki::PkiStore {
+        vaelkeep_store::ext::pki::PkiStore::new(Arc::clone(&self.pool), self.dialect)
     }
     /// Ciphertext-only KDBX persistence handle.
     #[must_use]
-    pub fn remote_blobs(&self) -> vaelguard_store::ext::remote::RemoteBlobStore {
-        vaelguard_store::ext::remote::RemoteBlobStore::new(Arc::clone(&self.pool), self.dialect)
+    pub fn remote_blobs(&self) -> vaelkeep_store::ext::remote::RemoteBlobStore {
+        vaelkeep_store::ext::remote::RemoteBlobStore::new(Arc::clone(&self.pool), self.dialect)
     }
     /// Construct the policy persistence handle.
     #[must_use]
-    pub fn access(&self) -> vaelguard_store::ext::access::AccessStore {
-        vaelguard_store::ext::access::AccessStore::new(Arc::clone(&self.pool), self.dialect)
+    pub fn access(&self) -> vaelkeep_store::ext::access::AccessStore {
+        vaelkeep_store::ext::access::AccessStore::new(Arc::clone(&self.pool), self.dialect)
     }
 }

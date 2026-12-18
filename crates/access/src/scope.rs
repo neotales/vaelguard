@@ -15,7 +15,7 @@
 
 use std::fmt;
 
-use vaelguard_core::{Id, ROOT_UUID};
+use vaelkeep_core::{Id, ROOT_UUID};
 
 use crate::{Principal, PrincipalKind};
 

@@ -17,9 +17,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use neotales_dbapi::{DbType, Parameter, QueryOptions, Value};
 use serde_json::json;
-use vaelguard_access::{CoreScopeResolver, ScopeResolver, ScopeSelection, VerifiedPrincipal};
-use vaelguard_core::api::AuthChannelKind;
-use vaelguard_core::{
+use vaelkeep_access::{CoreScopeResolver, ScopeResolver, ScopeSelection, VerifiedPrincipal};
+use vaelkeep_core::api::AuthChannelKind;
+use vaelkeep_core::{
     ActorKind, AuditOutcome, Id, MemberRole, MemberState, SecretText, StoreError, VaultAuditInput,
     floor_micros,
 };
@@ -34,8 +34,8 @@ use crate::auth::{
 use crate::vault_api::ALLOWED_API_KEY_SCOPES;
 use crate::vault_state::VaultServerState;
 
-/// API key prefix used by `vaelguard-server`.
-pub const API_KEY_PREFIX: &str = "vg";
+/// API key prefix used by `vaelkeep-server`.
+pub const API_KEY_PREFIX: &str = "vk";
 
 /// Pure parsed authentication channel extracted from HTTP headers.
 #[derive(PartialEq, Eq)]
@@ -457,8 +457,8 @@ async fn apply_member_barrier(
     let verified = VerifiedPrincipal {
         principal_id: caller.user_id,
         kind: match caller.principal_kind {
-            ActorKind::ServiceAccount => vaelguard_access::PrincipalKind::ServiceAccount,
-            _ => vaelguard_access::PrincipalKind::User,
+            ActorKind::ServiceAccount => vaelkeep_access::PrincipalKind::ServiceAccount,
+            _ => vaelkeep_access::PrincipalKind::User,
         },
         group_ids: caller.group_ids.clone(),
         external_group_names: caller.groups.clone(),
@@ -599,7 +599,7 @@ pub async fn vault_auth_middleware(
         let Some(verifier) = state.vaelspire.as_ref() else {
             return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
         };
-        let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", token);
+        let digest = state.vaelspire_cookie_digest("vaelkeep.vaelspire.session.v1", token);
         let mut sessions = state.vaelspire_sessions.lock().await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         sessions.retain(|_, entry| entry.expires_at > now);
@@ -686,10 +686,10 @@ pub async fn vault_auth_middleware(
         AuthChannel::ApiKey { token, .. }
             if state.auth_settings.mode.vaelspire_enabled()
                 && request.headers().contains_key(header::AUTHORIZATION)
-                // Existing releases issue `vg_`; also reserve the documented `vgk_`
+                // Existing releases issue `vk_`; also reserve the documented `vkk_`
                 // namespace. Neither may ever fall through to the external provider.
-                && !token.as_str().starts_with("vg_")
-                && !token.as_str().starts_with("vgk_") =>
+                && !token.as_str().starts_with("vk_")
+                && !token.as_str().starts_with("vkk_") =>
         {
             Some(token)
         }

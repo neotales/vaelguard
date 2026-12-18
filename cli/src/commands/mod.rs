@@ -29,17 +29,17 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::ensure_existing_local_db_file;
-use vaelguard_client::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::ensure_existing_local_db_file;
+use vaelkeep_client::{
     ClientError, DetectedContainer, LocalVaultClient, MAX_CLIPBOARD_TTL_SECS,
-    MIN_CLIPBOARD_TTL_SECS, RemoteClient, SystemClipboard, TimedClipboard, VaelguardConfig,
-    default_config_path, default_vgdb_path, load_config, read_vgdb1_header_unverified,
+    MIN_CLIPBOARD_TTL_SECS, RemoteClient, SystemClipboard, TimedClipboard, VaelkeepConfig,
+    default_config_path, default_vkdb_path, load_config, read_vkdb1_header_unverified,
     sniff_container_format,
 };
-use vaelguard_core::api::{SecretSummaryDto, VaultDto};
-use vaelguard_core::{Id, SecretKey, SecretText, VaultSecret, format_rfc3339_micros};
-use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
+use vaelkeep_core::api::{SecretSummaryDto, VaultDto};
+use vaelkeep_core::{Id, SecretKey, SecretText, VaultSecret, format_rfc3339_micros};
+use vaelkeep_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
 
 use crate::factors::{
     UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags, resolve_api_key,
@@ -58,7 +58,7 @@ pub enum SlotOverride {
 pub enum TargetClient {
     /// Local single-user SQLite database (singleton Mark 2 vault).
     Local(LocalVaultClient),
-    /// Remote `vaelguard-server` HTTP API.
+    /// Remote `vaelkeep-server` HTTP API.
     Remote(RemoteClient),
 }
 
@@ -69,27 +69,27 @@ pub enum TargetMode {
 }
 
 /// Load `config.json` from `default_config_path()`, returning defaults if missing or unresolvable.
-pub fn load_config_best_effort() -> VaelguardConfig {
+pub fn load_config_best_effort() -> VaelkeepConfig {
     let Ok(path) = default_config_path() else {
-        return VaelguardConfig::default();
+        return VaelkeepConfig::default();
     };
     load_config(&path).unwrap_or_default()
 }
 
 /// Load `config.json` strictly, returning errors if malformed or unsafe.
-pub fn load_config_strict() -> Result<(PathBuf, VaelguardConfig), CliError> {
+pub fn load_config_strict() -> Result<(PathBuf, VaelkeepConfig), CliError> {
     let path = default_config_path()?;
     let cfg = load_config(&path)?;
     Ok((path, cfg))
 }
 
 /// Resolve the daemon runtime socket directory:
-/// `--socket-dir` -> `VAELGUARD_RUNTIME_DIR` -> `config.daemon_socket_dir` -> `default_runtime_dir()`.
+/// `--socket-dir` -> `VAELKEEP_RUNTIME_DIR` -> `config.daemon_socket_dir` -> `default_runtime_dir()`.
 pub fn resolve_runtime_dir(root: &ArgMatches) -> Result<PathBuf, CliError> {
     if let Some(dir) = root.get_one::<PathBuf>("socket-dir") {
         return Ok(dir.clone());
     }
-    if let Some(env_dir) = std::env::var_os("VAELGUARD_RUNTIME_DIR")
+    if let Some(env_dir) = std::env::var_os("VAELKEEP_RUNTIME_DIR")
         && !env_dir.is_empty()
     {
         return Ok(PathBuf::from(env_dir));
@@ -101,7 +101,7 @@ pub fn resolve_runtime_dir(root: &ArgMatches) -> Result<PathBuf, CliError> {
     Ok(default_runtime_dir()?)
 }
 
-/// Resolve a database alias or path argument against `config.json`, falling back to active DB or `default.vgdb`.
+/// Resolve a database alias or path argument against `config.json`, falling back to active DB or `default.vkdb`.
 pub fn resolve_alias_or_db_path(
     root: &ArgMatches,
     arg: Option<&str>,
@@ -124,7 +124,7 @@ pub fn resolve_alias_or_db_path(
 }
 
 /// Auto-resolve local DB path, litestream flag, and configured default vault:
-/// `--local-db` / `VAELGUARD_LOCAL_DB` -> `config.json` `active_db` -> `default_vgdb_path()` if it exists.
+/// `--local-db` / `VAELKEEP_LOCAL_DB` -> `config.json` `active_db` -> `default_vkdb_path()` if it exists.
 pub fn resolve_local_db_context(
     root: &ArgMatches,
 ) -> Result<(PathBuf, bool, Option<String>), CliError> {
@@ -159,14 +159,14 @@ pub fn resolve_local_db_context(
         ));
     }
 
-    if let Ok(def_path) = default_vgdb_path()
+    if let Ok(def_path) = default_vkdb_path()
         && std::fs::symlink_metadata(&def_path).is_ok()
     {
         return Ok((def_path, litestream_flag, cfg.active_vault));
     }
 
     Err(CliError::InvalidArgs(
-        "local database required: specify --local-db (VAELGUARD_LOCAL_DB) or run 'vaelguard init'"
+        "local database required: specify --local-db (VAELKEEP_LOCAL_DB) or run 'vaelkeep init'"
             .to_owned(),
     ))
 }
@@ -181,7 +181,7 @@ pub fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Decide whether the command targets local `.vgdb` or remote `--server`.
+/// Decide whether the command targets local `.vkdb` or remote `--server`.
 pub fn resolve_target_mode(matches: &ArgMatches) -> Result<TargetMode, CliError> {
     let has_local = matches.contains_id("local-db");
     let has_remote = matches.contains_id("server");
@@ -194,7 +194,7 @@ pub fn resolve_target_mode(matches: &ArgMatches) -> Result<TargetMode, CliError>
                 Ok(TargetMode::Local)
             } else {
                 Err(CliError::InvalidArgs(
-                    "target required: specify --local-db (VAELGUARD_LOCAL_DB), --server (VAELGUARD_SERVER), or run 'vaelguard init'".to_owned(),
+                    "target required: specify --local-db (VAELKEEP_LOCAL_DB), --server (VAELKEEP_SERVER), or run 'vaelkeep init'".to_owned(),
                 ))
             }
         }
@@ -212,7 +212,7 @@ pub fn resolve_target_mode(matches: &ArgMatches) -> Result<TargetMode, CliError>
     }
 }
 
-/// Resolve a `--db` subcommand argument falling back to `--local-db` / `config.json` / `default.vgdb`.
+/// Resolve a `--db` subcommand argument falling back to `--local-db` / `config.json` / `default.vkdb`.
 pub fn resolve_local_db_path(root: &ArgMatches, sub: &ArgMatches) -> Result<PathBuf, CliError> {
     if let Some(p) = sub.get_one::<PathBuf>("db") {
         return Ok(p.clone());
@@ -223,17 +223,17 @@ pub fn resolve_local_db_path(root: &ArgMatches, sub: &ArgMatches) -> Result<Path
     resolve_local_db_context(root).map(|(p, _, _)| p)
 }
 
-/// Verify upfront that an existing `.vgdb` path satisfies `require_fips` before prompting/KDF.
-pub fn ensure_vgdb_satisfies_fips(db_path: &Path) -> Result<(), CliError> {
+/// Verify upfront that an existing `.vkdb` path satisfies `require_fips` before prompting/KDF.
+pub fn ensure_vkdb_satisfies_fips(db_path: &Path) -> Result<(), CliError> {
     match sniff_container_format(db_path)? {
         DetectedContainer::PlainSqlite => Err(CliError::Client(ClientError::FipsDisallowed(
             "plaintext SQLite vault is disallowed in FIPS mode",
         ))),
-        DetectedContainer::Vgdb1 => {
-            let hdr = read_vgdb1_header_unverified(db_path)?;
+        DetectedContainer::Vkdb1 => {
+            let hdr = read_vkdb1_header_unverified(db_path)?;
             if !hdr.fips_mode() {
                 return Err(CliError::Client(ClientError::FipsDisallowed(
-                    "non-FIPS VGDB1 container refused under --fips",
+                    "non-FIPS VKDB1 container refused under --fips",
                 )));
             }
             Ok(())
@@ -257,7 +257,7 @@ pub async fn open_local(
     ensure_existing_local_db_file(&db_path)?;
     let require_fips = root.get_flag("fips");
     if require_fips {
-        ensure_vgdb_satisfies_fips(&db_path)?;
+        ensure_vkdb_satisfies_fips(&db_path)?;
     }
     let slot_id = match slot_override {
         SlotOverride::Explicit(s) => s,
@@ -307,7 +307,7 @@ pub async fn try_connect_unlocked_daemon(
     Some((client, canon))
 }
 
-/// Resolve the (singleton) vault slug for a daemon-unlocked `.vgdb`.
+/// Resolve the (singleton) vault slug for a daemon-unlocked `.vkdb`.
 pub async fn resolve_daemon_vault_slug(
     root: &ArgMatches,
     client: &mut DaemonClient,
@@ -350,7 +350,7 @@ pub async fn resolve_daemon_vault_slug(
         return Ok(vaults.into_iter().next().expect("single vault").slug);
     }
     Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
+        "--vault <slug-or-id> (or VAELKEEP_VAULT) is required".to_owned(),
     ))
 }
 
@@ -372,10 +372,10 @@ pub fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
     Ok(Some(id))
 }
 
-/// Construct a [`RemoteClient`] targeting `--server` (`VAELGUARD_SERVER`).
+/// Construct a [`RemoteClient`] targeting `--server` (`VAELKEEP_SERVER`).
 pub fn connect_remote(root: &ArgMatches, require_auth: bool) -> Result<RemoteClient, CliError> {
     let server_url = root.get_one::<String>("server").ok_or_else(|| {
-        CliError::InvalidArgs("--server (or VAELGUARD_SERVER) is required".to_owned())
+        CliError::InvalidArgs("--server (or VAELKEEP_SERVER) is required".to_owned())
     })?;
     let token = crate::factors::resolve_access_token(root)?;
     let api_key = resolve_api_key(root)?;
@@ -389,7 +389,7 @@ pub fn connect_remote(root: &ArgMatches, require_auth: bool) -> Result<RemoteCli
         Some(key) => Ok(RemoteClient::with_api_key(server_url, key)?),
         None if !require_auth => Ok(RemoteClient::new(server_url)?),
         None => Err(CliError::InvalidArgs(
-            "authentication required: set VAELGUARD_ACCESS_TOKEN or VAELGUARD_API_KEY, or use --api-key-file"
+            "authentication required: set VAELKEEP_ACCESS_TOKEN or VAELKEEP_API_KEY, or use --api-key-file"
                 .to_owned(),
         )),
     }
@@ -413,11 +413,11 @@ pub async fn local_vault_slug(local: &LocalVaultClient) -> Result<String, CliErr
     Ok(local.vault().await?.slug.as_str().to_owned())
 }
 
-/// Project a local singleton [`vaelguard_core::Vault`] onto the wire [`VaultDto`].
+/// Project a local singleton [`vaelkeep_core::Vault`] onto the wire [`VaultDto`].
 ///
 /// # Errors
 /// Returns [`CliError`] on timestamp formatting failure.
-pub fn local_vault_to_dto(v: &vaelguard_core::Vault) -> Result<VaultDto, CliError> {
+pub fn local_vault_to_dto(v: &vaelkeep_core::Vault) -> Result<VaultDto, CliError> {
     Ok(VaultDto {
         id: v.id,
         scope_id: v.scope_id,
@@ -463,7 +463,7 @@ pub async fn resolve_remote_vault(
                 Ok(vaults.into_iter().next().expect("single vault"))
             } else {
                 Err(CliError::InvalidArgs(
-                    "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
+                    "--vault <slug-or-id> (or VAELKEEP_VAULT) is required".to_owned(),
                 ))
             }
         }
@@ -650,7 +650,7 @@ pub async fn resolve_remote_group_id(
 pub fn ensure_local_only(root: &ArgMatches, cmd: &str) -> Result<(), CliError> {
     if root.value_source("server") == Some(ValueSource::CommandLine) {
         return Err(CliError::InvalidArgs(format!(
-            "'{cmd}' operates on local .vgdb databases and does not accept --server"
+            "'{cmd}' operates on local .vkdb databases and does not accept --server"
         )));
     }
     Ok(())
@@ -670,7 +670,7 @@ impl CopiedClipboard {
             return Ok(());
         };
         eprintln!(
-            "Copied to clipboard; auto-clearing in {}s (Ctrl+C to clear now; run 'vaelguard daemon start' for background auto-clear)",
+            "Copied to clipboard; auto-clearing in {}s (Ctrl+C to clear now; run 'vaelkeep daemon start' for background auto-clear)",
             self.ttl_secs
         );
         let ttl = Duration::from_secs(self.ttl_secs);
@@ -699,8 +699,8 @@ fn active_local_db_is_fips(root: &ArgMatches) -> bool {
     };
     matches!(
         sniff_container_format(&db_path),
-        Ok(DetectedContainer::Vgdb1)
-    ) && read_vgdb1_header_unverified(&db_path).is_ok_and(|hdr| hdr.fips_mode())
+        Ok(DetectedContainer::Vkdb1)
+    ) && read_vkdb1_header_unverified(&db_path).is_ok_and(|hdr| hdr.fips_mode())
 }
 
 /// Copy `secret` to the daemon's timed clipboard (if running) or fallback to local [`TimedClipboard`].
@@ -822,7 +822,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
+    use vaelkeep_client::{ClipboardBackend as _, InMemoryClipboard};
 
     #[tokio::test]
     async fn local_timed_clipboard_clears_on_ttl_and_cancel() {

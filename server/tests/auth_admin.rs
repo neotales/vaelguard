@@ -11,7 +11,7 @@ use tower::ServiceExt;
 use vaelx_auth::{Auth, Policy, hash_password};
 use vaelx_auth_core::{AuthError, AuthStore as _, Id, MembershipStatus, Timestamp};
 
-use vaelguard_server::{KEY_LEN, Settings, app_with};
+use vaelkeep_server::{KEY_LEN, Settings, app_with};
 
 /// A fresh 32-byte digest key for one temporary database.
 fn random_key() -> [u8; KEY_LEN] {
@@ -36,7 +36,7 @@ fn random_password() -> String {
 /// A store in `directory` with a bootstrapped administrator.
 async fn boot(directory: &tempfile::TempDir, email: &str, password: &str) -> Router {
     app_with(
-        Settings::new(directory.path().join("vaelguard.sqlite"))
+        Settings::new(directory.path().join("vaelkeep.sqlite"))
             .with_key(random_key())
             .with_admin(email, password),
     )
@@ -251,7 +251,7 @@ async fn clear_bootstrap_row(database: &std::path::Path) {
         .expect("store");
     store
         .provider()
-        .execute_async("DELETE FROM vg_system_bootstrap", QueryOptions::new())
+        .execute_async("DELETE FROM vk_system_bootstrap", QueryOptions::new())
         .await
         .expect("clear the completion row");
 }
@@ -264,7 +264,7 @@ async fn bootstrap_rows(database: &std::path::Path) -> Vec<Id> {
     let table = store
         .provider()
         .fetch_first_async(
-            "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='vg_system_bootstrap'",
+            "SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='vk_system_bootstrap'",
             QueryOptions::new(),
         )
         .await
@@ -275,7 +275,7 @@ async fn bootstrap_rows(database: &std::path::Path) -> Vec<Id> {
     store
         .provider()
         .fetch_all_async(
-            "SELECT user_id FROM vg_system_bootstrap",
+            "SELECT user_id FROM vk_system_bootstrap",
             QueryOptions::new(),
         )
         .await
@@ -437,7 +437,7 @@ async fn a_store_with_a_user_ignores_the_administrator_settings() {
 #[tokio::test]
 async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -449,7 +449,7 @@ async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
             .expect("store");
         let tenant = Id::now_v7();
         store
-            .create_tenant(tenant, "vaelguard", Timestamp::now_utc())
+            .create_tenant(tenant, "vaelkeep", Timestamp::now_utc())
             .await
             .expect("tenant");
         let hash = hash_password(admin_password.as_bytes()).expect("hash");
@@ -527,7 +527,7 @@ async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
 #[tokio::test]
 async fn a_revoked_membership_stays_revoked_on_the_next_open() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -586,7 +586,7 @@ async fn a_revoked_membership_stays_revoked_on_the_next_open() {
 #[tokio::test]
 async fn a_store_with_memberships_adopts_the_existing_administrator() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -628,7 +628,7 @@ async fn a_store_with_memberships_adopts_the_existing_administrator() {
 #[tokio::test]
 async fn a_deleted_bootstrap_user_is_not_replaced() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -695,7 +695,7 @@ async fn a_deleted_bootstrap_user_is_not_replaced() {
 #[tokio::test]
 async fn a_start_that_stopped_after_membership_grants_the_role_once() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -707,7 +707,7 @@ async fn a_start_that_stopped_after_membership_grants_the_role_once() {
             .expect("store");
         let tenant = Id::now_v7();
         store
-            .create_tenant(tenant, "vaelguard", Timestamp::now_utc())
+            .create_tenant(tenant, "vaelkeep", Timestamp::now_utc())
             .await
             .expect("tenant");
         let hash = hash_password(admin_password.as_bytes()).expect("hash");
@@ -776,7 +776,7 @@ async fn a_start_that_stopped_after_membership_grants_the_role_once() {
 #[tokio::test]
 async fn a_second_database_in_the_same_directory_creates_its_own_administrator() {
     let directory = canonical_tempdir().expect("temp dir");
-    let first_database = directory.path().join("vaelguard.sqlite");
+    let first_database = directory.path().join("vaelkeep.sqlite");
     let second_database = directory.path().join("other.sqlite");
 
     let first_password = random_password();
@@ -955,7 +955,7 @@ async fn non_admin_unassigned_and_suspended_users_are_denied_all_admin_and_list_
     use std::net::SocketAddr;
 
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
     let router = app_with(
@@ -1057,7 +1057,7 @@ async fn non_admin_unassigned_and_suspended_users_are_denied_all_admin_and_list_
 #[tokio::test]
 async fn host_header_and_exact_origin_allowlists_and_vite_dev_origin() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
     let router = app_with(
@@ -1157,7 +1157,7 @@ async fn host_header_and_exact_origin_allowlists_and_vite_dev_origin() {
 #[tokio::test]
 async fn security_headers_csrf_rotation_and_split_cookies() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
     let router = app_with(
@@ -1236,7 +1236,7 @@ async fn security_headers_csrf_rotation_and_split_cookies() {
 async fn cookie_secure_uses_host_prefix_and_secure_flag() {
     let directory = canonical_tempdir().expect("temp dir");
     let secure_router = app_with(
-        Settings::new(directory.path().join("vaelguard.sqlite"))
+        Settings::new(directory.path().join("vaelkeep.sqlite"))
             .with_key(random_key())
             .with_admin("admin@example.test", random_password())
             .with_cookie_secure(true),
@@ -1272,7 +1272,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
     use std::net::SocketAddr;
 
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let admin_password = random_password();
     let router = app_with(
         Settings::new(&database)
@@ -1307,7 +1307,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::COOKIE, jar.cookie_header().unwrap())
             .header("x-csrf-token", jar.csrf.clone().unwrap())
-            .header(header::USER_AGENT, "vaelguard-test-agent/1.0")
+            .header(header::USER_AGENT, "vaelkeep-test-agent/1.0")
             .body(Body::from(body))
             .expect("req")
     };
@@ -1369,7 +1369,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
                 .ok()
                 .flatten()
                 .as_deref()
-                == Some("vaelguard-test-agent/1.0")
+                == Some("vaelkeep-test-agent/1.0")
     });
     assert!(has_create_group, "expected audited group.create row");
 }
@@ -1377,7 +1377,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
 #[tokio::test]
 async fn recover_single_user_refuses_mismatched_admin_email() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -1387,7 +1387,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
             .expect("store");
         let tenant = Id::now_v7();
         store
-            .create_tenant(tenant, "vaelguard", Timestamp::now_utc())
+            .create_tenant(tenant, "vaelkeep", Timestamp::now_utc())
             .await
             .expect("tenant");
         let hash = hash_password(admin_password.as_bytes()).expect("hash");
@@ -1406,7 +1406,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
     .expect_err("mismatched single-user recovery must fail closed");
     assert!(matches!(
         err,
-        vaelguard_server::StartupError::Auth(AuthError::Unauthorized)
+        vaelkeep_server::StartupError::Auth(AuthError::Unauthorized)
     ));
 
     let (tenant, _) = tenant_and_first_user(&database).await;
@@ -1417,7 +1417,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
 #[tokio::test]
 async fn bootstrap_refuses_suspended_single_user() {
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
     {
@@ -1426,7 +1426,7 @@ async fn bootstrap_refuses_suspended_single_user() {
             .expect("store");
         let tenant = Id::now_v7();
         store
-            .create_tenant(tenant, "vaelguard", Timestamp::now_utc())
+            .create_tenant(tenant, "vaelkeep", Timestamp::now_utc())
             .await
             .expect("tenant");
         let auth = Auth::new(&store, key, Policy::default());
@@ -1453,7 +1453,7 @@ async fn bootstrap_refuses_suspended_single_user() {
     .expect_err("suspended single-user recovery must fail closed");
     assert!(matches!(
         err,
-        vaelguard_server::StartupError::Auth(AuthError::Unauthorized)
+        vaelkeep_server::StartupError::Auth(AuthError::Unauthorized)
     ));
     assert_eq!(bootstrap_rows(&database).await, Vec::<Id>::new());
 }
@@ -1465,7 +1465,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     // 1. Deleted or suspended admin without bootstrap row is not adopted, and >1 user without an
     // active admin fails closed.
     let directory2 = canonical_tempdir().expect("temp dir");
-    let database2 = directory2.path().join("vaelguard.sqlite");
+    let database2 = directory2.path().join("vaelkeep.sqlite");
     let router = boot(&directory2, "admin@example.test", &admin_password).await;
     drop(router);
     let (tenant2, admin_id) = tenant_and_first_user(&database2).await;
@@ -1500,20 +1500,20 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     .expect_err("suspended admin adoption and >1-user unbootstrapped store must fail closed");
     assert!(matches!(
         err,
-        vaelguard_server::StartupError::Auth(AuthError::Unauthorized)
+        vaelkeep_server::StartupError::Auth(AuthError::Unauthorized)
     ));
     assert_eq!(bootstrap_rows(&database2).await, Vec::<Id>::new());
 
     // 2. Inactive (suspended/pending) auth_user status is refused by single-user recovery.
     let directory3 = canonical_tempdir().expect("temp dir");
-    let database3 = directory3.path().join("vaelguard.sqlite");
+    let database3 = directory3.path().join("vaelkeep.sqlite");
     {
         let store = vaelx_auth_store_sqlite::open(&database3)
             .await
             .expect("store");
         let tenant3 = Id::now_v7();
         store
-            .create_tenant(tenant3, "vaelguard", Timestamp::now_utc())
+            .create_tenant(tenant3, "vaelkeep", Timestamp::now_utc())
             .await
             .expect("tenant");
         let auth = Auth::new(&store, key, Policy::default());
@@ -1539,7 +1539,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     .expect_err("inactive auth_user must not be promoted to singleton admin");
     assert!(matches!(
         err,
-        vaelguard_server::StartupError::Auth(AuthError::Unauthorized)
+        vaelkeep_server::StartupError::Auth(AuthError::Unauthorized)
     ));
     assert_eq!(bootstrap_rows(&database3).await, Vec::<Id>::new());
 }
@@ -1550,7 +1550,7 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
     use std::net::SocketAddr;
 
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let admin_password = random_password();
     let router = app_with(
         Settings::new(&database)
@@ -1612,7 +1612,7 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
         Request::get("/users")
             .header(header::HOST, "127.0.0.1:8787")
             .header(header::COOKIE, jar.cookie_header().unwrap())
-            .header(header::USER_AGENT, "vaelguard-admin-list/2.0")
+            .header(header::USER_AGENT, "vaelkeep-admin-list/2.0")
             .body(Body::empty())
             .expect("req"),
     )
@@ -1634,17 +1634,17 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
     );
     assert_eq!(
         row.read::<Option<String>>("user_agent").unwrap().as_deref(),
-        Some("vaelguard-admin-list/2.0")
+        Some("vaelkeep-admin-list/2.0")
     );
 }
 
 #[tokio::test]
 async fn laravel_app_container_registers_vaelx_services_and_db_models_without_leaking_secrets() {
     use std::sync::Arc;
-    use vaelguard_server::models::{
+    use vaelkeep_server::models::{
         VaelGroupModel, VaelPermissionModel, VaelUserModel, VaultBootstrapModel,
     };
-    use vaelguard_server::{Settings, build_laravel_app};
+    use vaelkeep_server::{Settings, build_laravel_app};
     use vaelx_audit::AuditPipeline;
     use vaelx_laravel_auth::VaelAuth;
     use vaelx_laravel_config::NeotalesConfig;
@@ -1652,7 +1652,7 @@ async fn laravel_app_container_registers_vaelx_services_and_db_models_without_le
     use vaelx_laravel_resilience::ResilientHttpClient;
 
     let directory = canonical_tempdir().expect("temp dir");
-    let database = directory.path().join("vaelguard.sqlite");
+    let database = directory.path().join("vaelkeep.sqlite");
     let key = random_key();
     let admin_password = random_password();
 
@@ -1666,17 +1666,14 @@ async fn laravel_app_container_registers_vaelx_services_and_db_models_without_le
 
     // 1. neotales-config snapshot is registered and contains non-secret app config only.
     let cfg = app.resolve::<NeotalesConfig>().await;
+    assert_eq!(cfg.get::<String>("app.name").expect("app.name"), "vaelkeep");
     assert_eq!(
-        cfg.get::<String>("app.name").expect("app.name"),
-        "vaelguard"
-    );
-    assert_eq!(
-        cfg.get::<String>("vaelguard.db_mode").expect("db_mode"),
+        cfg.get::<String>("vaelkeep.db_mode").expect("db_mode"),
         "shared"
     );
-    assert!(!cfg.has("vaelguard.auth_key").unwrap_or(false));
-    assert!(!cfg.has("vaelguard.vault_kek").unwrap_or(false));
-    assert!(!cfg.has("vaelguard.admin_password").unwrap_or(false));
+    assert!(!cfg.has("vaelkeep.auth_key").unwrap_or(false));
+    assert!(!cfg.has("vaelkeep.vault_kek").unwrap_or(false));
+    assert!(!cfg.has("vaelkeep.admin_password").unwrap_or(false));
 
     // 2. DbapiManager, MigrationRegistry, VaelAuth, AuditPipeline, and ResilientHttpClient resolve.
     let dbapi = app.resolve::<DbapiManager>().await;

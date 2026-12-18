@@ -7,21 +7,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::read_bounded_regular_file;
-use vaelguard_client::{
-    ClientError, LocalVaultClient, RevealedLocalSecret, check_password_offline,
-};
-use vaelguard_core::api::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::read_bounded_regular_file;
+use vaelkeep_client::{ClientError, LocalVaultClient, RevealedLocalSecret, check_password_offline};
+use vaelkeep_core::api::{
     CreateSecretDto, RevealSecretRequestDto, SecretFieldDto, SecretFieldUpdateDto,
     SecretSummaryDto, SecretTagDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldTypeHint, Id, PatchField, PathSegment, SecretAddressWrite, SecretBytes, SecretKey,
     SecretText, VaultSecret, format_rfc3339_micros,
 };
-use vaelguard_daemon::{DaemonRequest, DaemonResponse};
-use vaelguard_seal::{
+use vaelkeep_daemon::{DaemonRequest, DaemonResponse};
+use vaelkeep_seal::{
     BreachHashSplit, BreachResult, MAX_HIBP_RANGE_BODY_BYTES, PassphraseGenConfig,
     PasswordGenConfig, generate_passphrase, generate_password, parse_hibp_range_response,
     sha1_prefix_and_suffix,
@@ -215,7 +213,7 @@ async fn full_key_string(local: &LocalVaultClient, row: &VaultSecret) -> String 
     }
 }
 
-/// Handle `vaelguard ls [query]`.
+/// Handle `vaelkeep ls [query]`.
 pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let query = args.get_one::<String>("query").map(String::as_str);
     let group_arg = args.get_one::<String>("group").map(String::as_str);
@@ -245,7 +243,7 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     }
 
     // Passwordless daemon fast path: when the daemon already holds this
-    // `.vgdb` unlocked and no unlock factors were supplied, list through it
+    // `.vkdb` unlocked and no unlock factors were supplied, list through it
     // instead of requiring a fresh direct unlock.
     let is_cert_or_key = matches!(
         kind_arg.map(str::to_ascii_lowercase).as_deref(),
@@ -316,7 +314,7 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
 #[allow(clippy::too_many_arguments)]
 async fn ls_remote(
     root: &ArgMatches,
-    remote: &vaelguard_client::RemoteClient,
+    remote: &vaelkeep_client::RemoteClient,
     vault_id: Id,
     kind_arg: Option<&str>,
     include_deleted: bool,
@@ -563,7 +561,7 @@ fn emit_secret_table(json: bool, items: &[SecretSummaryDto]) -> Result<(), CliEr
     })
 }
 
-/// Handle `vaelguard show <path-or-id>` (complete redacted metadata, ZERO secret bytes).
+/// Handle `vaelkeep show <path-or-id>` (complete redacted metadata, ZERO secret bytes).
 #[allow(clippy::too_many_lines)]
 pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let secret_ref = required_str(args, "secret")?;
@@ -740,7 +738,7 @@ fn emit_show_out(json: bool, out: &ShowMetadataOut) -> Result<(), CliError> {
     })
 }
 
-/// Handle `vaelguard get <path-or-id>`.
+/// Handle `vaelkeep get <path-or-id>`.
 pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let secret_ref = required_str(args, "secret")?;
     let field = args.get_one::<String>("field").map(String::as_str);
@@ -939,7 +937,7 @@ async fn emit_revealed_view(
     write_raw_stdout(bytes.expose())
 }
 
-/// Handle `vaelguard set [path]`.
+/// Handle `vaelkeep set [path]`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "set")?;
@@ -1082,10 +1080,10 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let mut otp_field: Option<(String, FieldTypeHint, String)> = None;
     if let Some(otp_var) = args.get_one::<String>("totp-uri") {
         let raw_uri = read_env_secret_text(otp_var)?;
-        let parsed = vaelguard_seal::OtpAuthUri::parse(raw_uri.as_str())?;
+        let parsed = vaelkeep_seal::OtpAuthUri::parse(raw_uri.as_str())?;
         let (key, hint) = match parsed.kind {
-            vaelguard_seal::OtpKind::Totp => ("totp", FieldTypeHint::Totp),
-            vaelguard_seal::OtpKind::Hotp => ("hotp", FieldTypeHint::Hotp),
+            vaelkeep_seal::OtpKind::Totp => ("totp", FieldTypeHint::Totp),
+            vaelkeep_seal::OtpKind::Hotp => ("hotp", FieldTypeHint::Hotp),
         };
         otp_field = Some((key.to_owned(), hint, raw_uri.as_str().to_owned()));
     }
@@ -1255,7 +1253,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     })
 }
 
-/// Handle `vaelguard mv <path-or-id> [-g/--group <group>] [--title <title>]`.
+/// Handle `vaelkeep mv <path-or-id> [-g/--group <group>] [--title <title>]`.
 pub async fn handle_mv(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "mv")?;
     let secret_ref = required_str(args, "secret")?;
@@ -1292,7 +1290,7 @@ pub async fn handle_mv(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     let new_version = local
         .update_secret_metadata(
             row.id,
-            vaelguard_client::LocalSecretMetadataPatch {
+            vaelkeep_client::LocalSecretMetadataPatch {
                 address: Some(address),
                 url: PatchField::Unchanged,
                 username: PatchField::Unchanged,
@@ -1319,7 +1317,7 @@ pub async fn handle_mv(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     })
 }
 
-/// Handle `vaelguard rm <path-or-id>`.
+/// Handle `vaelkeep rm <path-or-id>`.
 pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "rm")?;
     let secret_ref = required_str(args, "secret")?;
@@ -1376,7 +1374,7 @@ pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     )
 }
 
-/// Handle `vaelguard gen` (password or diceware passphrase).
+/// Handle `vaelkeep gen` (password or diceware passphrase).
 pub async fn handle_gen(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let clip = args.get_flag("clip");
     let ttl = args.get_one::<u64>("ttl").copied();
@@ -1456,7 +1454,7 @@ pub async fn handle_gen(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     Ok(())
 }
 
-/// Handle `vaelguard otp <path-or-id>`.
+/// Handle `vaelkeep otp <path-or-id>`.
 pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "otp")?;
     let secret_ref = required_str(args, "secret")?;
@@ -1559,7 +1557,7 @@ const HIBP_RANGE_BASE: &str = "https://api.pwnedpasswords.com/range/";
 const HIBP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HIBP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Handle `vaelguard leak [path-or-id | --all]`.
+/// Handle `vaelkeep leak [path-or-id | --all]`.
 pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "leak")?;
     if root.get_flag("fips") {
@@ -1675,7 +1673,7 @@ async fn check_split_online_hibp_cached(
         let mut resp = client
             .get(&url)
             .header("Add-Padding", "true")
-            .header("User-Agent", "vaelguard-cli")
+            .header("User-Agent", "vaelkeep-cli")
             .send()
             .await
             .map_err(|e| {

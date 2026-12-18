@@ -1,4 +1,4 @@
-//! End-to-end CLI tests for `vaelguard inject` (script/template `{{ vg://... }}` secret injection).
+//! End-to-end CLI tests for `vaelkeep inject` (script/template `{{ vk://... }}` secret injection).
 
 #![allow(
     missing_docs,
@@ -10,24 +10,24 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelguard")
+fn vk_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vaelkeep")
 }
 
 fn run_vg(cfg_dir: &Path, data_dir: &Path, args: &[&str], pw: &str) -> Output {
-    Command::new(vg_bin())
+    Command::new(vk_bin())
         .args(args)
-        .env("VAELGUARD_CONFIG_DIR", cfg_dir)
-        .env("VAELGUARD_DATA_DIR", data_dir)
+        .env("VAELKEEP_CONFIG_DIR", cfg_dir)
+        .env("VAELKEEP_DATA_DIR", data_dir)
         .env("PW", pw)
         .env("SCRIPT_PASS", "s3cr3t-script-pass!")
-        .env_remove("VAELGUARD_SERVER")
-        .env_remove("VAELGUARD_API_KEY")
-        .env_remove("VAELGUARD_LOCAL_DB")
-        .env_remove("VAELGUARD_VAULT")
-        .env_remove("VAELGUARD_RUNTIME_DIR")
+        .env_remove("VAELKEEP_SERVER")
+        .env_remove("VAELKEEP_API_KEY")
+        .env_remove("VAELKEEP_LOCAL_DB")
+        .env_remove("VAELKEEP_VAULT")
+        .env_remove("VAELKEEP_RUNTIME_DIR")
         .output()
-        .expect("run vaelguard")
+        .expect("run vaelkeep")
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
     let tpl_path = tmp.path().join("deploy.sh.tpl");
     std::fs::write(
         &tpl_path,
-        "#!/usr/bin/env bash\nset -euo pipefail\necho \"PASS={{ vg://default/db#password }} LITERAL=\\{{keep}}\"\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\necho \"PASS={{ vk://default/db#password }} LITERAL=\\{{keep}}\"\n",
     )
     .expect("write template");
     let out_path = tmp.path().join("deploy.sh");

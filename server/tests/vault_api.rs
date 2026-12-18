@@ -1,4 +1,4 @@
-//! Comprehensive Mark 2 E2E coverage for the `vaelguard-server` `/api/v1/**`
+//! Comprehensive Mark 2 E2E coverage for the `vaelkeep-server` `/api/v1/**`
 //! vault API: single-instance flavors, tree/flat addressing and group moves,
 //! custom/stateful fields, attachments and versions, standalone certs/keys,
 //! icons and templates, SSH signing, expiring member shares, client-E2EE
@@ -20,8 +20,8 @@ use ed25519_dalek::{Signature as EdSignature, Verifier as _, VerifyingKey as EdV
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, InstanceFlavor, KeyBytes, KeyUsage as CoreKeyUsage};
-use vaelguard_server::{BuiltApp, RateLimitSettings, Settings, StartupError, app_with_handles};
+use vaelkeep_core::{Id, InstanceFlavor, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelkeep_server::{BuiltApp, RateLimitSettings, Settings, StartupError, app_with_handles};
 
 const PASSWORD: &str = "vault-api-fixture-passphrase-123";
 
@@ -984,10 +984,10 @@ async fn tree_flat_addressing_groups_reorder_and_cas() {
 
 #[tokio::test]
 async fn fields_stateful_attachments_and_versions() {
-    use vaelguard_core::api::{
+    use vaelkeep_core::api::{
         SecretFieldDto, SecretFieldUpdateDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
     };
-    use vaelguard_core::{FieldTypeHint, SecretBytes};
+    use vaelkeep_core::{FieldTypeHint, SecretBytes};
 
     let dir = canonical_tempdir().unwrap();
     let built = boot(dir.path(), "fields.sqlite", InstanceFlavor::Business).await;
@@ -1583,15 +1583,15 @@ async fn certs_keys_icons_and_templates() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-fn ssh_fixture(kind: vaelguard_core::KeyKind) -> (String, String) {
-    let body = vaelguard_seal::generate_key(kind, CoreKeyUsage::Ssh, "sign@host", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+fn ssh_fixture(kind: vaelkeep_core::KeyKind) -> (String, String) {
+    let body = vaelkeep_seal::generate_key(kind, CoreKeyUsage::Ssh, "sign@host", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key")
     };
-    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    let pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .unwrap()
         .to_string();
-    let line = vaelguard_seal::format_openssh_public_key(&material).unwrap();
+    let line = vaelkeep_seal::format_openssh_public_key(&material).unwrap();
     (pem, line)
 }
 
@@ -1717,8 +1717,8 @@ async fn ssh_sign_capabilities_and_crypto() {
     let vault = make_vault(&mut admin, "sshvault").await;
     let vault_id = vault["id"].as_str().unwrap().to_owned();
 
-    let (pem_ed, line_ed) = ssh_fixture(vaelguard_core::KeyKind::Ed25519);
-    let (pem_ec, line_ec) = ssh_fixture(vaelguard_core::KeyKind::EcP256);
+    let (pem_ed, line_ed) = ssh_fixture(vaelkeep_core::KeyKind::Ed25519);
+    let (pem_ec, line_ec) = ssh_fixture(vaelkeep_core::KeyKind::EcP256);
 
     let ed = make_secret(
         &mut admin,
@@ -1738,13 +1738,13 @@ async fn ssh_sign_capabilities_and_crypto() {
             Some(json!({})),
         )
         .await;
-    // (field reveal returns JSON; both shapes inspected below via vg resolve)
+    // (field reveal returns JSON; both shapes inspected below via vk resolve)
     let _ = pub_reveal_raw;
     let resolved_pub = admin
         .ok(
             Method::POST,
-            "/api/v1/vg/resolve",
-            Some(json!({"uri":"vg://sshvault/ed-key#public_key"})),
+            "/api/v1/vk/resolve",
+            Some(json!({"uri":"vk://sshvault/ed-key#public_key"})),
             StatusCode::OK,
         )
         .await;
@@ -2062,7 +2062,7 @@ async fn member_shares_lifecycle_and_offboarding() {
     assert_eq!(status, StatusCode::CREATED, "{issued}");
     assert_eq!(headers["cache-control"], "no-store");
     let token = issued["token"].as_str().unwrap().to_owned();
-    assert!(token.starts_with("vgs_"), "{token}");
+    assert!(token.starts_with("vks_"), "{token}");
     let (status, headers, redeemed) = redeem_share(&mut recipient, &token).await;
     assert_eq!(status, StatusCode::OK, "{redeemed}");
     assert_eq!(headers["cache-control"], "no-store");
@@ -2360,15 +2360,15 @@ async fn client_e2ee_vaults_and_split_database() {
         .await;
     let admin_uid = me["principal_id"].as_str().unwrap().to_owned();
     let inner_id = Id::now_v7().to_string();
-    // The server pre-validates the VG01 header of client slots, so the
+    // The server pre-validates the VK01 header of client slots, so the
     // fixture must carry a real sealed envelope (opaque body bytes).
     let slot_aad =
-        vaelguard_seal::ContextAad::wrapped_response(built.vault_state.scope_id, Id::now_v7(), 0)
+        vaelkeep_seal::ContextAad::wrapped_response(built.vault_state.scope_id, Id::now_v7(), 0)
             .expect("slot aad");
-    let slot_wrapped = vaelguard_seal::VgEnvelope::seal(
-        &vaelguard_seal::SealConfig::symmetric_default(),
-        vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7_u8; 32])),
-        &vaelguard_seal::HeaderExt::default(),
+    let slot_wrapped = vaelkeep_seal::VkEnvelope::seal(
+        &vaelkeep_seal::SealConfig::symmetric_default(),
+        vaelkeep_seal::KeyMaterial::Symmetric(&KeyBytes::new([7_u8; 32])),
+        &vaelkeep_seal::HeaderExt::default(),
         &slot_aad,
         &[9_u8; 32],
     )
@@ -2706,18 +2706,18 @@ async fn member_share_cert_chain_projection_rejected_at_issuance_and_redemption(
         .ok(Method::GET, "/api/v1/me", None, StatusCode::OK)
         .await;
     let admin_id: Id = serde_json::from_value(me["principal_id"].clone()).unwrap();
-    let raw_token = "vgs_chainfixturetoken0123456789abcdef";
+    let raw_token = "vks_chainfixturetoken0123456789abcdef";
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
-    let now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
+    let now = vaelkeep_core::floor_micros(vaelkeep_core::Timestamp::now_utc()).unwrap();
     let share_id = Id::now_v7();
-    let share = vaelguard_core::VaultMemberShare {
+    let share = vaelkeep_core::VaultMemberShare {
         scope_id: built.vault_state.scope_id,
         id: share_id,
         token_digest: digest,
         issuer_principal_id: admin_id,
         recipient_principal_id: recipient_id,
         vault_id: Id::parse_str(&vault_id).unwrap(),
-        domain: vaelguard_core::ShareDomain::Cert,
+        domain: vaelkeep_core::ShareDomain::Cert,
         item_id: Id::parse_str(&cert_id).unwrap(),
         pinned_row_version: cert_rv,
         projection_json: "[\"chain\"]".to_owned(),
@@ -2913,8 +2913,8 @@ async fn disabled_secret_reveal_is_uniform_404_for_unprivileged_caller() {
 
 #[tokio::test]
 async fn ssh_rotation_without_fields_updates_public_key_preserving_field_id() {
-    use vaelguard_core::SecretBytes;
-    use vaelguard_core::api::{UpdateSecretDto, WireSecretBytes};
+    use vaelkeep_core::SecretBytes;
+    use vaelkeep_core::api::{UpdateSecretDto, WireSecretBytes};
 
     let dir = canonical_tempdir().unwrap();
     let built = boot(dir.path(), "ssh-rotate.sqlite", InstanceFlavor::Business).await;
@@ -2923,9 +2923,9 @@ async fn ssh_rotation_without_fields_updates_public_key_preserving_field_id() {
     let vault = make_vault(&mut admin, "sshrotatevault").await;
     let vault_id = vault["id"].as_str().unwrap().to_owned();
 
-    let (pem1, line1) = ssh_fixture(vaelguard_core::KeyKind::Ed25519);
-    let (pem2, _line2) = ssh_fixture(vaelguard_core::KeyKind::Ed25519);
-    let (pem3, _line3) = ssh_fixture(vaelguard_core::KeyKind::EcP256);
+    let (pem1, line1) = ssh_fixture(vaelkeep_core::KeyKind::Ed25519);
+    let (pem2, _line2) = ssh_fixture(vaelkeep_core::KeyKind::Ed25519);
+    let (pem3, _line3) = ssh_fixture(vaelkeep_core::KeyKind::EcP256);
 
     let created = make_secret(
         &mut admin,
@@ -2966,8 +2966,8 @@ async fn ssh_rotation_without_fields_updates_public_key_preserving_field_id() {
     let resolved = admin
         .ok(
             Method::POST,
-            "/api/v1/vg/resolve",
-            Some(json!({"uri":"vg://sshrotatevault/rotate-key#public_key"})),
+            "/api/v1/vk/resolve",
+            Some(json!({"uri":"vk://sshrotatevault/rotate-key#public_key"})),
             StatusCode::OK,
         )
         .await;
@@ -3210,7 +3210,7 @@ async fn invalid_instance_flavor_env_fails_closed_with_startup_key_error() {
     // `std::env::set_var` is unsafe in edition 2024 and this crate forbids
     // unsafe code, so the invalid-env startup is exercised in a child
     // process (this same test binary) with the env var set only there.
-    const CHILD_MARKER: &str = "VAELGUARD_PHASE3E2_FLAVOR_CHILD";
+    const CHILD_MARKER: &str = "VAELKEEP_PHASE3E2_FLAVOR_CHILD";
     if std::env::var_os(CHILD_MARKER).is_some() {
         let dir = canonical_tempdir().unwrap();
         // Deliberately no `with_instance_flavor` override: the invalid env
@@ -3222,10 +3222,10 @@ async fn invalid_instance_flavor_env_fails_closed_with_startup_key_error() {
             .with_rate_limits(no_rate_limits());
         match app_with_handles(settings).await {
             Err(StartupError::Key(message)) => {
-                assert!(message.contains("VAELGUARD_INSTANCE_FLAVOR"), "{message}");
+                assert!(message.contains("VAELKEEP_INSTANCE_FLAVOR"), "{message}");
             }
             Err(other) => panic!("expected StartupError::Key, got {other:?}"),
-            Ok(_built) => panic!("invalid VAELGUARD_INSTANCE_FLAVOR must fail closed"),
+            Ok(_built) => panic!("invalid VAELKEEP_INSTANCE_FLAVOR must fail closed"),
         }
         return;
     }
@@ -3236,9 +3236,9 @@ async fn invalid_instance_flavor_env_fails_closed_with_startup_key_error() {
             "--exact",
             "--nocapture",
         ])
-        .env("VAELGUARD_INSTANCE_FLAVOR", "not-a-flavor")
+        .env("VAELKEEP_INSTANCE_FLAVOR", "not-a-flavor")
         .env(CHILD_MARKER, "1")
-        .env_remove("VAELGUARD_CERT_KEY_UI_ENABLED")
+        .env_remove("VAELKEEP_CERT_KEY_UI_ENABLED")
         .status()
         .expect("spawn child test");
     assert!(

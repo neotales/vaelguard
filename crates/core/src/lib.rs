@@ -1,21 +1,21 @@
-//! Pure domain model, redacted secret buffers, Mark 2 `vg://` KV addressing, `VGPM2`
+//! Pure domain model, redacted secret buffers, Mark 2 `vk://` KV addressing, `VKPM2`
 //! binary payload codec, data-driven secret templates, agent policy matcher, and the
-//! async [`VaultStore`] persistence trait for `vaelguard`.
+//! async [`VaultStore`] persistence trait for `vaelkeep`.
 //!
 //! This crate intentionally contains **no SQL**, **no HTTP**, and **no AEAD/KDF ciphers**.
 //!
 //! # Example
 //! ```
-//! use vaelguard_core::{SecretBytes, VgUri, Vgpm2Codec, Vgpm2Payload};
+//! use vaelkeep_core::{SecretBytes, VkUri, Vkpm2Codec, Vkpm2Payload};
 //!
-//! let uri = VgUri::parse("vg://prod-infra/db/postgres#password").unwrap();
+//! let uri = VkUri::parse("vk://prod-infra/db/postgres#password").unwrap();
 //! assert_eq!(uri.key().as_str(), "db/postgres");
 //!
 //! let encoded =
-//!     Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(b"example-secret")))
+//!     Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(b"example-secret")))
 //!         .unwrap();
-//! match Vgpm2Codec::decode(encoded.expose()).unwrap() {
-//!     Vgpm2Payload::Value(bytes) => assert_eq!(bytes.expose(), b"example-secret"),
+//! match Vkpm2Codec::decode(encoded.expose()).unwrap() {
+//!     Vkpm2Payload::Value(bytes) => assert_eq!(bytes.expose(), b"example-secret"),
 //!     _ => panic!("expected a primary value payload"),
 //! }
 //! ```
@@ -49,15 +49,15 @@ pub use api::{
     SecretVersionSummaryDto, SshSignRequestDto, SshSignResponseDto, SyncSeqResponseDto,
     SystemStatusDto, TemplateAliasDto, TemplateDto, TemplateFieldDto, UnlockRequestDto,
     UpdateCertDto, UpdateFolderRequestDto, UpdateGroupDto, UpdateKeyDto, UpdateSecretDto,
-    UpdateSecretRequestDto, UpdateVaultDto, VaultDto, VaultHealthDto, VgResolveRequest,
-    VgResolveResponse, WireKeyBytes, WireSecretBytes, WireSecretText,
+    UpdateSecretRequestDto, UpdateVaultDto, VaultDto, VaultHealthDto, VkResolveRequest,
+    VkResolveResponse, WireKeyBytes, WireSecretBytes, WireSecretText,
 };
 pub use codec::{
     CertificateBody, CodecError, HotpConfig, KeyBody, KeyBodyFormat, MAX_AGGREGATE_FIELDS_BYTES,
     MAX_ATTACHMENT_BYTES, MAX_FIELD_BYTES_EXTENDED, MAX_FIELD_BYTES_STANDARD, MAX_PAYLOAD_BYTES,
     MAX_RSA_PRIVATE_BYTES, PrincipalKeyBackupBody, SshKeyAlg, SshPrivateKey, TotpAlg, TotpConfig,
-    UnifiedKeyMaterial, VGPM2_MAGIC, VGPM2_VERSION, Vgpm2Codec, Vgpm2Payload, WrappedDekBody,
-    WrappedLocalMkBody, vgpm2_tag,
+    UnifiedKeyMaterial, VKPM2_MAGIC, VKPM2_VERSION, Vkpm2Codec, Vkpm2Payload, WrappedDekBody,
+    WrappedLocalMkBody, vkpm2_tag,
 };
 pub use icon::{
     BUILTIN_ICONS, IconError, MAX_ICON_BYTES, MAX_ICON_DIMENSION, NormalizedIcon, is_builtin_icon,
@@ -110,6 +110,6 @@ pub use types::{
 pub use uri::{
     AttachmentKey, FieldKey, GroupPrefix, MAX_ATTACHMENT_KEY_BYTES, MAX_FIELD_KEY_BYTES,
     MAX_SECRET_KEY_BYTES, MAX_SEGMENT_BYTES, MAX_URL_BYTES, MAX_URL_ORIGIN_BYTES,
-    MAX_VAULT_SLUG_BYTES, MAX_VG_URI_WIRE_BYTES, MountSlug, PathSegment, SecretKey, UriError,
-    UrlOrigin, VaultSlug, VgAuthority, VgSelector, VgUri, validate_plaintext_url,
+    MAX_VAULT_SLUG_BYTES, MAX_VK_URI_WIRE_BYTES, MountSlug, PathSegment, SecretKey, UriError,
+    UrlOrigin, VaultSlug, VkAuthority, VkSelector, VkUri, validate_plaintext_url,
 };

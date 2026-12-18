@@ -1,11 +1,11 @@
-//! Fuzz `.vaelguard.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser
-//! (`parse_shell_trust_json`), `__VAELGUARD_EXPORTED` parser (`parse_exported_env_names`),
+//! Fuzz `.vaelkeep.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser
+//! (`parse_shell_trust_json`), `__VAELKEEP_EXPORTED` parser (`parse_exported_env_names`),
 //! and unified `validate_shell_env_var` blocklist enforcement.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_client::{
+use vaelkeep_client::{
     MAX_EXPORTED_VARS_BYTES, MAX_EXPORTED_VARS_COUNT, MAX_SHELL_CONFIG_BYTES,
     MAX_SHELL_TRUST_BYTES, MAX_SHELL_TRUST_ENTRIES, parse_exported_env_names,
     parse_shell_config_toml, parse_shell_trust_json, validate_shell_env_var,

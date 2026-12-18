@@ -4,13 +4,13 @@
 //! group rows only and never reseals or rewrites secret rows, because content
 //! AAD binds immutable ids rather than mutable paths.
 
-use vaelguard_core::{
+use vaelkeep_core::{
     GroupPrefix, Id, PathSegment, VaultGroup, VaultStore, slot_for_optional, validate_icon_id,
 };
 
 use super::{LocalVaultClient, now_micros};
 use crate::error::ClientError;
-use vaelguard_core::api::{CreateGroupDto, UpdateGroupDto};
+use vaelkeep_core::api::{CreateGroupDto, UpdateGroupDto};
 
 impl LocalVaultClient {
     /// Create a group from a [`CreateGroupDto`].
@@ -128,7 +128,7 @@ impl LocalVaultClient {
         let now = now_micros()?;
         let mut expected = dto.expected_row_version;
 
-        if let vaelguard_core::ParentIdPatch::Set(new_parent) = dto.parent_id {
+        if let vaelkeep_core::ParentIdPatch::Set(new_parent) = dto.parent_id {
             let audit = self.make_audit(
                 Some(self.vault_id),
                 "group.move",

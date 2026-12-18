@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-pki"
+name = "vaelkeep-pki"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-vaelguard-core = { path = "../core" }
-vaelguard-seal = { path = "../seal" }
+vaelkeep-core = { path = "../core" }
+vaelkeep-seal = { path = "../seal" }
 rcgen = { version = "=0.14.12", features = ["zeroize", "x509-parser"] }
 neotales-x509.workspace = true
 zeroize.workspace = true

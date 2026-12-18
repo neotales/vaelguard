@@ -33,7 +33,7 @@ impl std::fmt::Display for SqliteMigrationError {
 impl std::error::Error for SqliteMigrationError {}
 
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/mark2";
+const MIGRATION_FINGERPRINT: &str = "vaelkeep-vault/sqlite/mark2";
 const MIGRATION_LEDGER: &str = crate::vault::VAULT_MIGRATION_LEDGER;
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 

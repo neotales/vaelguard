@@ -43,32 +43,32 @@ const LOCAL_V2_CONFIG_DIR = path.join(DEMO_DIR, 'local-config');
 const LOCAL_V2_DATA_DIR = path.join(DEMO_DIR, 'local-data');
 const LOCAL_V2_SOCK_DIR = path.join(DEMO_DIR, 'sock');
 const DAEMON_LOG = path.join(DEMO_DIR, 'daemon.log');
-const PERSONAL_VGDB = path.join(DEMO_DIR, 'personal.vgdb');
-const WORK_VGDB = path.join(DEMO_DIR, 'work.vgdb');
-const FIPS_VGDB = path.join(DEMO_DIR, 'fips.vgdb');
+const PERSONAL_VGDB = path.join(DEMO_DIR, 'personal.vkdb');
+const WORK_VGDB = path.join(DEMO_DIR, 'work.vkdb');
+const FIPS_VGDB = path.join(DEMO_DIR, 'fips.vkdb');
 const V2_EXPORT_AGE = path.join(DEMO_DIR, 'personal-backup.age');
 const V2_ATTACHMENT_PATH = path.join(FIXTURES_DIR, 'prod-db-ca.pem');
 const V2_HASHLIST_PATH = path.join(FIXTURES_DIR, 'demo-hibp-hashlist.txt');
 const V2_DOTENV_PATH = path.join(FIXTURES_DIR, 'demo.env');
 const TRUSTED_PROJECT_DIR = path.join(DEMO_DIR, 'trusted-project');
-const TRUSTED_PROJECT_TOML = path.join(TRUSTED_PROJECT_DIR, '.vaelguard.toml');
+const TRUSTED_PROJECT_TOML = path.join(TRUSTED_PROJECT_DIR, '.vaelkeep.toml');
 const V2_AGENT_PROBE_SRC = path.join(FIXTURES_DIR, 'agent-probe.rs');
 const V2_AGENT_PROBE_BIN = path.join(FIXTURES_DIR, 'agent-probe');
 
-const ADMIN_EMAIL = 'admin@demo.vaelguard.local';
+const ADMIN_EMAIL = 'admin@demo.vaelkeep.local';
 const ADMIN_PASS = 'DemoAdminPass!2026';
-const MEMBER_EMAIL = 'dev@demo.vaelguard.local';
+const MEMBER_EMAIL = 'dev@demo.vaelkeep.local';
 const MEMBER_PASS = 'DemoMemberPass!2026';
 const UNLOCK_PASSPHRASE = 'DemoUnlockPassphrase!2026';
 const LOCAL_PASSPHRASE = 'DemoLocalPassphrase!2026';
-const PERSONAL_VGDB_PASS = 'DemoPersonalVgdb!2026';
-const WORK_VGDB_PASS = 'DemoWorkVgdb!2026';
-const FIPS_VGDB_PASS = 'DemoFipsVgdb!2026';
+const PERSONAL_VGDB_PASS = 'DemoPersonalVkdb!2026';
+const WORK_VGDB_PASS = 'DemoWorkVkdb!2026';
+const FIPS_VGDB_PASS = 'DemoFipsVkdb!2026';
 const AGE_ARCHIVE_PASS = 'DemoAgeExportPass!2026';
 const DEMO_AGENT_DB_SECRET = 'DemoLocalProdPgSecret!2026';
 const DEMO_LEAKED_PW = 'DemoBreachedSample!123';
 const DEMO_TOTP_URI =
-	'otpauth://totp/VaelguardDemo:ops@vaelguard.local?secret=JBSWY3DPEHPK3PXP&issuer=VaelguardDemo';
+	'otpauth://totp/VaelkeepDemo:ops@vaelkeep.local?secret=JBSWY3DPEHPK3PXP&issuer=VaelkeepDemo';
 
 function existsPathSync(p: string): boolean {
 	try {
@@ -144,7 +144,7 @@ interface DbProfileInfo {
 	alias: string;
 	path: string;
 	active: boolean;
-	is_vgdb1?: boolean;
+	is_vkdb1?: boolean;
 	fips_mode?: boolean;
 }
 
@@ -303,44 +303,44 @@ class SessionClient {
 
 function printHelp(): void {
 	console.log(`Usage: vjs demo
-       VAELGUARD_DEMO_ARGS="--smoke --split-db" vjs eng/demo.vts
+       VAELKEEP_DEMO_ARGS="--smoke --split-db" vjs eng/demo.vts
 
 Options:
   --reset      Wipe .demo/ before starting and re-seed from scratch
   --smoke      Seed, run end-to-end verification, shut down server, clean .demo/, and exit 0
-  --split-db   Store auth_* in .demo/vaelguard.sqlite and vault_* in .demo/vaelguard-vault.sqlite
-  --offline    Pass --offline to Cargo if an auto-build is needed (also VAELGUARD_OFFLINE=1)
+  --split-db   Store auth_* in .demo/vaelkeep.sqlite and vault_* in .demo/vaelkeep-vault.sqlite
+  --offline    Pass --offline to Cargo if an auto-build is needed (also VAELKEEP_OFFLINE=1)
   --no-build   Skip automatic build check for missing web/server/cli artifacts
   -h, --help   Show this help message
 
 Environment:
-  VAELGUARD_DEMO_ARGS       Additional arguments (space-separated)
-  VAELGUARD_HELP            Show this help (truthy: 1, true, yes, on)
-  VAELGUARD_OFFLINE         Enable Cargo offline mode
-  VAELGUARD_DEMO_RESET      Enable --reset
-  VAELGUARD_DEMO_SMOKE      Enable --smoke
-  VAELGUARD_DEMO_SPLIT_DB   Enable --split-db
-  VAELGUARD_DEMO_NO_BUILD   Enable --no-build
+  VAELKEEP_DEMO_ARGS       Additional arguments (space-separated)
+  VAELKEEP_HELP            Show this help (truthy: 1, true, yes, on)
+  VAELKEEP_OFFLINE         Enable Cargo offline mode
+  VAELKEEP_DEMO_RESET      Enable --reset
+  VAELKEEP_DEMO_SMOKE      Enable --smoke
+  VAELKEEP_DEMO_SPLIT_DB   Enable --split-db
+  VAELKEEP_DEMO_NO_BUILD   Enable --no-build
 `);
 }
 
 async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 	const webIndex = path.join(REPO_ROOT, 'web', 'build', 'index.html');
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
-	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelkeep-server');
+	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelkeep');
 	const offlineArgs: string[] = offline ? ['--offline'] : [];
 
 	if (!isFileSync(webIndex)) {
 		await runStep('Demo preflight: Web UI static build', 'pnpm', ['build'], {
 			cwd: path.join(REPO_ROOT, 'web'),
-			env: { VAELGUARD_UI: 'static' }
+			env: { VAELKEEP_UI: 'static' }
 		});
 	}
 	if (!isFileSync(serverBin)) {
-		await runStep('Demo preflight: vaelguard-server (embed-ui)', 'cargo', [
+		await runStep('Demo preflight: vaelkeep-server (embed-ui)', 'cargo', [
 			'build',
 			'-p',
-			'vaelguard-server',
+			'vaelkeep-server',
 			'--features',
 			'embed-ui',
 			'--locked',
@@ -348,10 +348,10 @@ async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 		]);
 	}
 	if (!isFileSync(cliBin)) {
-		await runStep('Demo preflight: vaelguard CLI', 'cargo', [
+		await runStep('Demo preflight: vaelkeep CLI', 'cargo', [
 			'build',
 			'-p',
-			'vaelguard',
+			'vaelkeep',
 			'--locked',
 			...offlineArgs
 		]);
@@ -373,20 +373,20 @@ function spawnServer(splitDb: boolean): {
 	earlyExit: Promise<never>;
 	stop: () => Promise<void>;
 } {
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelkeep-server');
 	writeFileSync(SERVER_LOG, new Uint8Array(0), { append: true, mode: 0o600 });
 	chmodIfUnix(SERVER_LOG, 0o600);
 
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		PATH: buildPathEnv(process.env.PATH),
-		VAELGUARD_ADMIN_EMAIL: ADMIN_EMAIL,
-		VAELGUARD_ADMIN_PASSWORD: ADMIN_PASS
+		VAELKEEP_ADMIN_EMAIL: ADMIN_EMAIL,
+		VAELKEEP_ADMIN_PASSWORD: ADMIN_PASS
 	};
 	if (splitDb) {
-		env.VAELGUARD_VAULT_DB = path.join(DEMO_DIR, 'vaelguard-vault.sqlite');
+		env.VAELKEEP_VAULT_DB = path.join(DEMO_DIR, 'vaelkeep-vault.sqlite');
 	} else {
-		delete env.VAELGUARD_VAULT_DB;
+		delete env.VAELKEEP_VAULT_DB;
 	}
 
 	const proc = spawn(serverBin, [], {
@@ -400,13 +400,13 @@ function spawnServer(splitDb: boolean): {
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
 		proc.once('error', (err) => {
-			reject(new Error(`vaelguard-server failed to spawn: ${err.message}`));
+			reject(new Error(`vaelkeep-server failed to spawn: ${err.message}`));
 		});
 		proc.once('exit', (code, signal) => {
 			if (!stopping) {
 				reject(
 					new Error(
-						`vaelguard-server exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readServerLogTail()}`
+						`vaelkeep-server exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readServerLogTail()}`
 					)
 				);
 			}
@@ -541,7 +541,7 @@ async function ensureFixtures(): Promise<{
 				'-days',
 				'730',
 				'-subj',
-				'/CN=api.demo.vaelguard.local'
+				'/CN=api.demo.vaelkeep.local'
 			]);
 			generated = true;
 		} catch {
@@ -600,7 +600,7 @@ async function ensureFixtures(): Promise<{
 		const noteBody = [
 			'# Incident Recovery Runbook (Demo)',
 			'',
-			'1. Check `GET /health` and `vaelguard server status`.',
+			'1. Check `GET /health` and `vaelkeep server status`.',
 			'2. If `locked: true`, unlock with the operator passphrase or recovery key.',
 			'3. Verify `prod-infra` TLS cert/key link (`tls/api-gateway` -> `tls/api-gateway-key`).',
 			'4. Restore local 1-file SQLite replica from `.demo/local-personal-backup.sqlite` if needed.',
@@ -639,33 +639,33 @@ function buildLocalV2Env(
 	extra?: Record<string, string | undefined>
 ): Record<string, string | undefined> {
 	return {
-		VAELGUARD_SERVER: undefined,
-		VAELGUARD_API_KEY: undefined,
-		VAELGUARD_LOCAL_DB: undefined,
-		VAELGUARD_VAULT: undefined,
-		VAELGUARD_FIPS: undefined,
-		__VAELGUARD_EXPORTED: undefined,
-		VAELGUARD_CONFIG_DIR: LOCAL_V2_CONFIG_DIR,
-		VAELGUARD_DATA_DIR: LOCAL_V2_DATA_DIR,
-		VAELGUARD_RUNTIME_DIR: LOCAL_V2_SOCK_DIR,
+		VAELKEEP_SERVER: undefined,
+		VAELKEEP_API_KEY: undefined,
+		VAELKEEP_LOCAL_DB: undefined,
+		VAELKEEP_VAULT: undefined,
+		VAELKEEP_FIPS: undefined,
+		__VAELKEEP_EXPORTED: undefined,
+		VAELKEEP_CONFIG_DIR: LOCAL_V2_CONFIG_DIR,
+		VAELKEEP_DATA_DIR: LOCAL_V2_DATA_DIR,
+		VAELKEEP_RUNTIME_DIR: LOCAL_V2_SOCK_DIR,
 		...extra
 	};
 }
 
-function assertVgdb1Container(dbPath: string): void {
+function assertVkdb1Container(dbPath: string): void {
 	const file = openSync(dbPath, { read: true });
 	try {
 		const magic = new Uint8Array(6);
 		const bytesRead = file.readSync(magic) ?? 0;
-		if (bytesRead < 6 || Buffer.from(magic.subarray(0, bytesRead)).toString('ascii') !== 'VGDB1\0') {
-			throw new Error(`Expected VGDB1\\0 container magic in ${dbPath}`);
+		if (bytesRead < 6 || Buffer.from(magic.subarray(0, bytesRead)).toString('ascii') !== 'VKDB1\0') {
+			throw new Error(`Expected VKDB1\\0 container magic in ${dbPath}`);
 		}
 	} finally {
 		file.close();
 	}
 	for (const suffix of ['-wal', '-shm']) {
 		if (existsPathSync(`${dbPath}${suffix}`)) {
-			throw new Error(`Unexpected SQLite sidecar ${dbPath}${suffix} for VGDB1 container`);
+			throw new Error(`Unexpected SQLite sidecar ${dbPath}${suffix} for VKDB1 container`);
 		}
 	}
 }
@@ -762,13 +762,13 @@ function spawnDaemon(cliBin: string): DaemonHandle {
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
 		proc.once('error', (err) => {
-			reject(new Error(`vaelguard daemon failed to spawn: ${err.message}`));
+			reject(new Error(`vaelkeep daemon failed to spawn: ${err.message}`));
 		});
 		proc.once('exit', (code, signal) => {
 			if (!stopping) {
 				reject(
 					new Error(
-						`vaelguard daemon exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readDaemonLogTail()}`
+						`vaelkeep daemon exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readDaemonLogTail()}`
 					)
 				);
 			}
@@ -824,7 +824,7 @@ async function waitForDaemon(cliBin: string, earlyExit: Promise<never>): Promise
 			setTimeout(resolve, 100);
 		});
 	}
-	throw new Error(`Timed out waiting for vaelguard daemon in ${LOCAL_V2_SOCK_DIR}: ${lastErr}`);
+	throw new Error(`Timed out waiting for vaelkeep daemon in ${LOCAL_V2_SOCK_DIR}: ${lastErr}`);
 }
 
 async function ensureLocalV2Fixtures(): Promise<string> {
@@ -845,8 +845,8 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 		writeTextFileSync(
 			V2_DOTENV_PATH,
 			[
-				'# Demo .env fixture (vg:// reference + literal)',
-				'DEMO_ENV_REGION=vg://default/secrets/prod/db/primary#region',
+				'# Demo .env fixture (vk:// reference + literal)',
+				'DEMO_ENV_REGION=vk://default/secrets/prod/db/primary#region',
 				'DEMO_ENV_LITERAL=from-demo-env',
 				''
 			].join('\n'),
@@ -860,9 +860,9 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 			'    let val = std::env::var("DEMO_DB_SECRET").unwrap_or_default();',
 			'    let leaked = std::env::vars().any(|(k, _)| {',
 			'        let u = k.to_ascii_uppercase();',
-			'        u.starts_with("VG_")',
-			'            || u.starts_with("VGC_")',
-			'            || u.starts_with("VAELGUARD_")',
+			'        u.starts_with("VK_")',
+			'            || u.starts_with("VKC_")',
+			'            || u.starts_with("VAELKEEP_")',
 			'            || u == "DEMO_AGENT_TOK"',
 			'    });',
 			'    let mut hash: u64 = 0xcbf29ce484222325;',
@@ -901,7 +901,7 @@ function buildExecProbeScript(expectedLiteral: string, label: string): string {
 		`if (process.env.DEMO_LITERAL !== '${expectedLiteral}') process.exit(3);`,
 		"if (process.env.DEMO_ENV_REGION !== 'us-east-1') process.exit(4);",
 		"if (process.env.DEMO_ENV_LITERAL !== 'from-demo-env') process.exit(5);",
-		"if (Object.keys(process.env).some((k) => /^(VG|VGC|VAELGUARD)_/i.test(k))) process.exit(6);",
+		"if (Object.keys(process.env).some((k) => /^(VG|VGC|VAELKEEP)_/i.test(k))) process.exit(6);",
 		`console.log('${label} ok');`
 	].join(' ');
 }
@@ -910,15 +910,15 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 	const vjsBin = findBin('vjs');
 	const implicitProbe = path.join(FIXTURES_DIR, 'exec-probe-implicit.vts');
 	const explicitProbe = path.join(FIXTURES_DIR, 'exec-probe-explicit.vts');
-	writeTextFileSync(implicitProbe, buildExecProbeScript('hello', 'vaelguard x implicit'), { mode: 0o600 });
-	writeTextFileSync(explicitProbe, buildExecProbeScript('hello-explicit', 'vaelguard x explicit'), { mode: 0o600 });
+	writeTextFileSync(implicitProbe, buildExecProbeScript('hello', 'vaelkeep x implicit'), { mode: 0o600 });
+	writeTextFileSync(explicitProbe, buildExecProbeScript('hello-explicit', 'vaelkeep x explicit'), { mode: 0o600 });
 	const implicitRes = await runCapture(
 		cliBin,
 		[
 			'x',
 			'--socket-dir',
 			LOCAL_V2_SOCK_DIR,
-			'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
+			'DEMO_DB_SECRET=vk://default/secrets/prod/db/primary',
 			'DEMO_LITERAL=hello',
 			V2_DOTENV_PATH,
 			vjsBin,
@@ -926,8 +926,8 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 		],
 		{ env: buildLocalV2Env() }
 	);
-	if (implicitRes.stdout.trim() !== 'vaelguard x implicit ok') {
-		throw new Error(`Implicit \`vaelguard x\` verification failed: ${implicitRes.stdout}`);
+	if (implicitRes.stdout.trim() !== 'vaelkeep x implicit ok') {
+		throw new Error(`Implicit \`vaelkeep x\` verification failed: ${implicitRes.stdout}`);
 	}
 
 	const explicitRes = await runCapture(
@@ -937,7 +937,7 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 			'--socket-dir',
 			LOCAL_V2_SOCK_DIR,
 			'-e',
-			'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
+			'DEMO_DB_SECRET=vk://default/secrets/prod/db/primary',
 			'-e',
 			'DEMO_LITERAL=hello-explicit',
 			'-E',
@@ -947,8 +947,8 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 		],
 		{ env: buildLocalV2Env() }
 	);
-	if (explicitRes.stdout.trim() !== 'vaelguard x explicit ok') {
-		throw new Error(`Explicit \`vaelguard x\` verification failed: ${explicitRes.stdout}`);
+	if (explicitRes.stdout.trim() !== 'vaelkeep x explicit ok') {
+		throw new Error(`Explicit \`vaelkeep x\` verification failed: ${explicitRes.stdout}`);
 	}
 }
 
@@ -964,10 +964,10 @@ async function verifyShellExportRoundtrip(cliBin: string): Promise<void> {
 	if (
 		!insideRes.stdout.includes(`export DEMO_DB_SECRET='${DEMO_AGENT_DB_SECRET}';`) ||
 		!insideRes.stdout.includes("export DEMO_PROJECT_ENV='demo-trusted';") ||
-		!insideRes.stdout.includes("export __VAELGUARD_EXPORTED='DEMO_DB_SECRET,DEMO_PROJECT_ENV';")
+		!insideRes.stdout.includes("export __VAELKEEP_EXPORTED='DEMO_DB_SECRET,DEMO_PROJECT_ENV';")
 	) {
 		throw new Error(
-			'`vaelguard shell export bash` inside trusted directory did not resolve expected env exports'
+			'`vaelkeep shell export bash` inside trusted directory did not resolve expected env exports'
 		);
 	}
 
@@ -976,17 +976,17 @@ async function verifyShellExportRoundtrip(cliBin: string): Promise<void> {
 		['shell', 'export', 'bash', '--socket-dir', LOCAL_V2_SOCK_DIR],
 		{
 			cwd: DEMO_DIR,
-			env: buildLocalV2Env({ __VAELGUARD_EXPORTED: 'DEMO_DB_SECRET,DEMO_PROJECT_ENV' })
+			env: buildLocalV2Env({ __VAELKEEP_EXPORTED: 'DEMO_DB_SECRET,DEMO_PROJECT_ENV' })
 		}
 	);
 	if (
 		!outsideRes.stdout.includes('unset DEMO_DB_SECRET;') ||
 		!outsideRes.stdout.includes('unset DEMO_PROJECT_ENV;') ||
-		!outsideRes.stdout.includes('unset __VAELGUARD_EXPORTED;') ||
+		!outsideRes.stdout.includes('unset __VAELKEEP_EXPORTED;') ||
 		outsideRes.stdout.includes(DEMO_AGENT_DB_SECRET)
 	) {
 		throw new Error(
-			'`vaelguard shell export bash` outside trusted directory did not cleanly unset exported vars'
+			'`vaelkeep shell export bash` outside trusted directory did not cleanly unset exported vars'
 		);
 	}
 }
@@ -996,7 +996,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	probeBinCanon: string;
 	agentExecSummary: string;
 }> {
-	console.log('\n==> Setting up Local-First .vgdb + Shared Daemon + age + Agent Policy showcase');
+	console.log('\n==> Setting up Local-First .vkdb + Shared Daemon + age + Agent Policy showcase');
 	ensureDir0700(LOCAL_V2_CONFIG_DIR);
 	ensureDir0700(LOCAL_V2_DATA_DIR);
 	ensureDir0700(LOCAL_V2_SOCK_DIR);
@@ -1004,7 +1004,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 
 	const probeBinCanon = await ensureLocalV2Fixtures();
 
-	// 1. Initialize personal.vgdb + work.vgdb + fips.vgdb, verify VGDB1\0 magic, create `ops` vault, list DB profiles
+	// 1. Initialize personal.vkdb + work.vkdb + fips.vkdb, verify VKDB1\0 magic, create `ops` vault, list DB profiles
 	if (!isFileSync(PERSONAL_VGDB)) {
 		await runCapture(
 			cliBin,
@@ -1051,8 +1051,8 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			{ env: buildLocalV2Env({ DEMO_FIPS_VGDB_PASS: FIPS_VGDB_PASS }) }
 		);
 	}
-	assertVgdb1Container(PERSONAL_VGDB);
-	assertVgdb1Container(FIPS_VGDB);
+	assertVkdb1Container(PERSONAL_VGDB);
+	assertVkdb1Container(FIPS_VGDB);
 
 	await runCapture(cliBin, ['--json', 'use', 'personal', 'default'], {
 		env: buildLocalV2Env()
@@ -1085,14 +1085,14 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	const personalProfile = dbProfiles.find((d) => d.alias === 'personal' && d.active);
 	const workProfile = dbProfiles.find((d) => d.alias === 'work');
 	const fipsProfile = dbProfiles.find((d) => d.alias === 'fips');
-	if (!personalProfile?.is_vgdb1 || !workProfile || !fipsProfile?.is_vgdb1 || !fipsProfile.fips_mode) {
+	if (!personalProfile?.is_vkdb1 || !workProfile || !fipsProfile?.is_vkdb1 || !fipsProfile.fips_mode) {
 		throw new Error(
-			`Expected personal (active, VGDB1), work, and fips (VGDB1+FIPS) in db ls, got: ${JSON.stringify(dbProfiles)}`
+			`Expected personal (active, VKDB1), work, and fips (VKDB1+FIPS) in db ls, got: ${JSON.stringify(dbProfiles)}`
 		);
 	}
 
-	// 2. Direct-local seeding BEFORE starting/unlocking the daemon on personal.vgdb
-	//    (single-writer VGDB1 generation CAS requires all disk mutations to complete before daemon load)
+	// 2. Direct-local seeding BEFORE starting/unlocking the daemon on personal.vkdb
+	//    (single-writer VKDB1 generation CAS requires all disk mutations to complete before daemon load)
 	let groups = await cliJson<GroupInfo[]>(
 		cliBin,
 		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'ls'],
@@ -1210,7 +1210,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		personalPassEnv
 	);
 	if (!icons.some((ic) => ic.id === 'dragon')) {
-		throw new Error('Expected built-in icon "dragon" in `vaelguard icon ls`');
+		throw new Error('Expected built-in icon "dragon" in `vaelkeep icon ls`');
 	}
 
 	// Passkey
@@ -1232,7 +1232,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 				'--rp',
 				'github.com',
 				'--user',
-				'demo@vaelguard.local'
+				'demo@vaelkeep.local'
 			],
 			{ env: personalPassEnv }
 		);
@@ -1245,10 +1245,10 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		buildLocalV2Env()
 	);
 	if (generated.secret.split('-').length !== 4 || generated.entropy_bits <= 0) {
-		throw new Error('`vaelguard gen --words 4` did not return 4-word Diceware passphrase');
+		throw new Error('`vaelkeep gen --words 4` did not return 4-word Diceware passphrase');
 	}
 
-	// TOTP login seeding (verified passwordlessly via daemon `vaelguard otp` in step 4)
+	// TOTP login seeding (verified passwordlessly via daemon `vaelkeep otp` in step 4)
 	if (!localSecrets.some((i) => i.path === 'logins/demo-totp')) {
 		await runCapture(
 			cliBin,
@@ -1317,10 +1317,10 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	const leakedHit = leakResults.find((r) => r.path === 'logins/leaked-sample');
 	const cleanHit = leakResults.find((r) => r.path === 'prod/db/primary');
 	if (!leakedHit?.compromised || cleanHit?.compromised !== false) {
-		throw new Error('Offline `vaelguard leak` check did not match expected breach results');
+		throw new Error('Offline `vaelkeep leak` check did not match expected breach results');
 	}
 
-	// Encrypted `age` export + import into `work.vgdb` + `.vgdb` merge
+	// Encrypted `age` export + import into `work.vkdb` + `.vkdb` merge
 	await runCapture(
 		cliBin,
 		[
@@ -1378,13 +1378,13 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		workPassEnv
 	);
 	if (mergeRes.created + mergeRes.updated + mergeRes.skipped + mergeRes.conflicts.length === 0) {
-		throw new Error('Expected non-empty merge report into work.vgdb');
+		throw new Error('Expected non-empty merge report into work.vkdb');
 	}
 	await runCapture(cliBin, ['--json', 'use', 'personal', 'default'], {
 		env: buildLocalV2Env()
 	});
 
-	// Scoped Agent Policy + vgc_* token (seeded directly before daemon start)
+	// Scoped Agent Policy + vkc_* token (seeded directly before daemon start)
 	const policies = await cliJson<AgentPolicyInfo[]>(
 		cliBin,
 		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', '--vault', 'default', 'pol', 'ls'],
@@ -1434,12 +1434,12 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		],
 		personalPassEnv
 	);
-	if (!issuedTok.token.startsWith('vgc_')) {
-		throw new Error('Issued agent token did not start with vgc_');
+	if (!issuedTok.token.startsWith('vkc_')) {
+		throw new Error('Issued agent token did not start with vkc_');
 	}
 
-	// 3. Start split-socket daemon in background & unlock personal.vgdb once (`vaelguard u`)
-	//    From here on, the daemon is the sole unlocked owner of personal.vgdb.
+	// 3. Start split-socket daemon in background & unlock personal.vkdb once (`vaelkeep u`)
+	//    From here on, the daemon is the sole unlocked owner of personal.vkdb.
 	const daemon = spawnDaemon(cliBin);
 	try {
 		await waitForDaemon(cliBin, daemon.earlyExit);
@@ -1462,10 +1462,10 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			buildLocalV2Env()
 		);
 		if (dStatus.unlocked_dbs.length === 0) {
-			throw new Error('Daemon status reported zero unlocked databases after `vaelguard u`');
+			throw new Error('Daemon status reported zero unlocked databases after `vaelkeep u`');
 		}
 
-		// 4. Passwordless daemon-backed operations while the daemon owns personal.vgdb
+		// 4. Passwordless daemon-backed operations while the daemon owns personal.vkdb
 		const daemonSecrets = await cliJson<SecretSummary[]>(
 			cliBin,
 			['ls', '--socket-dir', LOCAL_V2_SOCK_DIR],
@@ -1510,7 +1510,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			{ env: buildLocalV2Env() }
 		);
 		if (gotSecret.stdout !== DEMO_AGENT_DB_SECRET) {
-			throw new Error('Passwordless `vg g prod/db/primary` via daemon did not match expected secret');
+			throw new Error('Passwordless `vk g prod/db/primary` via daemon did not match expected secret');
 		}
 
 		const otpRes = await cliJson<OtpResultInfo>(
@@ -1519,21 +1519,21 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			buildLocalV2Env()
 		);
 		if (otpRes.kind !== 'totp' || otpRes.code.length !== 6) {
-			throw new Error('Passwordless `vaelguard otp` via daemon returned invalid TOTP');
+			throw new Error('Passwordless `vaelkeep otp` via daemon returned invalid TOTP');
 		}
 
-		// 5. Ergonomic `vaelguard x` WITHOUT `--` (implicit KEY=vg:// / literal / .env, and explicit -e / -E)
+		// 5. Ergonomic `vaelkeep x` WITHOUT `--` (implicit KEY=vk:// / literal / .env, and explicit -e / -E)
 		await verifyErgonomicExec(cliBin);
-		console.log('    vaelguard x (implicit & explicit -e/-E without --) ok');
+		console.log('    vaelkeep x (implicit & explicit -e/-E without --) ok');
 
-		// 6. Directory-scoped `vaelguard shell` (.vaelguard.toml, trust, bash export/unset)
+		// 6. Directory-scoped `vaelkeep shell` (.vaelkeep.toml, trust, bash export/unset)
 		ensureDir0700(TRUSTED_PROJECT_DIR);
 		const tomlContent = [
 			'db = "personal"',
 			'vault = "default"',
 			'',
 			'[env]',
-			'DEMO_DB_SECRET = "vg://default/secrets/prod/db/primary"',
+			'DEMO_DB_SECRET = "vk://default/secrets/prod/db/primary"',
 			'DEMO_PROJECT_ENV = "demo-trusted"',
 			''
 		].join('\n');
@@ -1549,7 +1549,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			env: buildLocalV2Env()
 		});
 		await verifyShellExportRoundtrip(cliBin);
-		console.log('    vaelguard shell (trust + export bash inside/outside trusted dir) ok');
+		console.log('    vaelkeep shell (trust + export bash inside/outside trusted dir) ok');
 
 		// 7. AgentExec over agent.sock
 		const execRes = await runCapture(
@@ -1557,7 +1557,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			[
 				'x',
 				'-B',
-				'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
+				'DEMO_DB_SECRET=vk://default/secrets/prod/db/primary',
 				'--token-env',
 				'DEMO_AGENT_TOK',
 				'--socket-dir',
@@ -1574,8 +1574,8 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		}
 		console.log(`    ${actualLine}`);
 
-		// Verify VGDB1\0 container integrity and absence of -wal/-shm sidecars after daemon writes
-		assertVgdb1Container(PERSONAL_VGDB);
+		// Verify VKDB1\0 container integrity and absence of -wal/-shm sidecars after daemon writes
+		assertVkdb1Container(PERSONAL_VGDB);
 
 		return { daemon, probeBinCanon, agentExecSummary: actualLine };
 	} catch (err) {
@@ -1585,9 +1585,9 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 }
 
 function printCheatSheet(keys: DemoKeys, splitDb: boolean, probeBinCanon: string): void {
-	const authDbPath = path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelguard.sqlite'));
+	const authDbPath = path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelkeep.sqlite'));
 	const vaultDbPath = splitDb
-		? path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelguard-vault.sqlite'))
+		? path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelkeep-vault.sqlite'))
 		: `${authDbPath} (shared)`;
 	const localDbRel = path.relative(REPO_ROOT, LOCAL_DB);
 	const backupRel = path.relative(REPO_ROOT, LOCAL_BACKUP_DB);
@@ -1597,9 +1597,9 @@ function printCheatSheet(keys: DemoKeys, splitDb: boolean, probeBinCanon: string
 	const v2CfgRel = path.relative(REPO_ROOT, LOCAL_V2_CONFIG_DIR);
 	const v2DataRel = path.relative(REPO_ROOT, LOCAL_V2_DATA_DIR);
 	const v2SockRel = path.relative(REPO_ROOT, LOCAL_V2_SOCK_DIR);
-	const personalVgdbRel = path.relative(REPO_ROOT, PERSONAL_VGDB);
-	const workVgdbRel = path.relative(REPO_ROOT, WORK_VGDB);
-	const fipsVgdbRel = path.relative(REPO_ROOT, FIPS_VGDB);
+	const personalVkdbRel = path.relative(REPO_ROOT, PERSONAL_VGDB);
+	const workVkdbRel = path.relative(REPO_ROOT, WORK_VGDB);
+	const fipsVkdbRel = path.relative(REPO_ROOT, FIPS_VGDB);
 	const exportAgeRel = path.relative(REPO_ROOT, V2_EXPORT_AGE);
 	const demoEnvRel = path.relative(REPO_ROOT, V2_DOTENV_PATH);
 	const trustedProjRel = path.relative(REPO_ROOT, TRUSTED_PROJECT_DIR);
@@ -1608,7 +1608,7 @@ function printCheatSheet(keys: DemoKeys, splitDb: boolean, probeBinCanon: string
 
 	console.log(`
 ========================================================================
-vaelguard Live Demo Cheat Sheet
+vaelkeep Live Demo Cheat Sheet
 ========================================================================
 Web UI & API:        ${DEMO_URL}
 Admin Login:         ${ADMIN_EMAIL} / ${ADMIN_PASS}
@@ -1631,16 +1631,16 @@ Local 1-File SQLite Vault (2FA: passphrase + USB keyfile):
   Verified Backup:  ${backupRel}
   Litestream YAML:  ${litestreamRel}
 
-Local-First .vgdb + Shared Daemon + age + Agent Policy:
+Local-First .vkdb + Shared Daemon + age + Agent Policy:
   Config Dir:       ${v2CfgRel}
   Data Dir:         ${v2DataRel}
   Socket Dir:       ${v2SockRel} (daemon.sock + agent.sock)
   Daemon Log:       ${daemonLogRel}
-  Databases:        ${personalVgdbRel} (active: personal), ${workVgdbRel} (work), ${fipsVgdbRel} (fips)
+  Databases:        ${personalVkdbRel} (active: personal), ${workVkdbRel} (work), ${fipsVkdbRel} (fips)
   Vaults:           default, ops
-  age Archive:      ${exportAgeRel} (armored VGA1)
+  age Archive:      ${exportAgeRel} (armored VKA1)
   Dotenv Fixture:   ${demoEnvRel}
-  Trusted Project:  ${trustedProjRel} (.vaelguard.toml)
+  Trusted Project:  ${trustedProjRel} (.vaelkeep.toml)
   Passphrases/Tok:  <redacted>
   Agent Probe Bin:  ${probeBinRel}
   Seeded Local v2:  prod/db/primary (+ custom field 'region', attachment 'prod-db-ca.pem')
@@ -1659,34 +1659,34 @@ Seeded Remote Vaults & Typed Items:
     - Secret (KV):      personal-laptop -> laptop/wifi-recovery
 
 Sample Local-First CLI Commands (daemon-backed, passwordless while unlocked):
-  export VAELGUARD_CONFIG_DIR=${v2CfgRel} VAELGUARD_DATA_DIR=${v2DataRel} VAELGUARD_RUNTIME_DIR=${v2SockRel}
-  ./target/debug/vaelguard db ls
-  ./target/debug/vaelguard ls
-  ./target/debug/vaelguard show prod/db/primary
-  ./target/debug/vaelguard otp logins/demo-totp
-  ./target/debug/vaelguard pol ls
-  ./target/debug/vaelguard daemon status
-  ./target/debug/vaelguard x DEMO_DB_SECRET=vg://default/secrets/prod/db/primary DEMO_LITERAL=hello ${demoEnvRel} env
-  ./target/debug/vaelguard x -e DEMO_DB_SECRET=vg://default/secrets/prod/db/primary -E ${demoEnvRel} env
-  (cd ${trustedProjRel} && ./target/debug/vaelguard shell status && ./target/debug/vaelguard shell export bash)
-  ./target/debug/vaelguard shell hook pwsh
-  ./target/debug/vaelguard shell completion nushell
-  DEMO_FIPS_VGDB_PASS='<redacted>' ./target/debug/vaelguard --local-db ${fipsVgdbRel} --fips --password-env DEMO_FIPS_VGDB_PASS ls
-  ./target/debug/vaelguard l
-  DEMO_AGENT_TOK='<redacted>' ./target/debug/vaelguard x \\
-    -B DEMO_DB_SECRET=vg://default/secrets/prod/db/primary \\
+  export VAELKEEP_CONFIG_DIR=${v2CfgRel} VAELKEEP_DATA_DIR=${v2DataRel} VAELKEEP_RUNTIME_DIR=${v2SockRel}
+  ./target/debug/vaelkeep db ls
+  ./target/debug/vaelkeep ls
+  ./target/debug/vaelkeep show prod/db/primary
+  ./target/debug/vaelkeep otp logins/demo-totp
+  ./target/debug/vaelkeep pol ls
+  ./target/debug/vaelkeep daemon status
+  ./target/debug/vaelkeep x DEMO_DB_SECRET=vk://default/secrets/prod/db/primary DEMO_LITERAL=hello ${demoEnvRel} env
+  ./target/debug/vaelkeep x -e DEMO_DB_SECRET=vk://default/secrets/prod/db/primary -E ${demoEnvRel} env
+  (cd ${trustedProjRel} && ./target/debug/vaelkeep shell status && ./target/debug/vaelkeep shell export bash)
+  ./target/debug/vaelkeep shell hook pwsh
+  ./target/debug/vaelkeep shell completion nushell
+  DEMO_FIPS_VGDB_PASS='<redacted>' ./target/debug/vaelkeep --local-db ${fipsVkdbRel} --fips --password-env DEMO_FIPS_VGDB_PASS ls
+  ./target/debug/vaelkeep l
+  DEMO_AGENT_TOK='<redacted>' ./target/debug/vaelkeep x \\
+    -B DEMO_DB_SECRET=vk://default/secrets/prod/db/primary \\
     --token-env DEMO_AGENT_TOK -- ${probeBinRel}
 
 Sample Remote CLI Commands:
-  VAELGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelguard \\
+  VAELKEEP_API_KEY='${keys.cliKey}' ./target/debug/vaelkeep \\
     --server ${DEMO_URL} --vault prod-infra secret list
 
-  VAELGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelguard \\
+  VAELKEEP_API_KEY='${keys.cliKey}' ./target/debug/vaelkeep \\
     --server ${DEMO_URL} run \\
-    --env DEMO_DB_PASS=vg://prod-infra/secrets/db/postgres#password \\
+    --env DEMO_DB_PASS=vk://prod-infra/secrets/db/postgres#password \\
     -- env
 
-  DEMO_LOCAL_PASS='${LOCAL_PASSPHRASE}' ./target/debug/vaelguard \\
+  DEMO_LOCAL_PASS='${LOCAL_PASSPHRASE}' ./target/debug/vaelkeep \\
     --local-db ${localDbRel} --litestream --password-env DEMO_LOCAL_PASS \\
     --keyfile ${keyfileRel} --vault personal-laptop secret list
 
@@ -1785,7 +1785,7 @@ async function runSmokeChecks(
 		throw new Error('Smoke check failed: backup DB missing laptop/wifi-recovery');
 	}
 
-	// Verify age archive armor header and work.vgdb merge contents.
+	// Verify age archive armor header and work.vkdb merge contents.
 	const ageText = readTextFileSync(V2_EXPORT_AGE);
 	if (!ageText.includes('-----BEGIN AGE ENCRYPTED FILE-----')) {
 		throw new Error('Smoke check failed: personal-backup.age missing armored age header');
@@ -1796,12 +1796,12 @@ async function runSmokeChecks(
 		buildLocalV2Env({ DEMO_WORK_VGDB_PASS: WORK_VGDB_PASS })
 	);
 	if (!workSecrets.some((i) => i.path === 'prod/db/primary')) {
-		throw new Error('Smoke check failed: work.vgdb missing imported/merged prod/db/primary');
+		throw new Error('Smoke check failed: work.vkdb missing imported/merged prod/db/primary');
 	}
 
-	// Verify VGDB1\0 containers (and zero -wal/-shm sidecars) + FIPS refusal on fips.vgdb.
-	assertVgdb1Container(PERSONAL_VGDB);
-	assertVgdb1Container(FIPS_VGDB);
+	// Verify VKDB1\0 containers (and zero -wal/-shm sidecars) + FIPS refusal on fips.vkdb.
+	assertVkdb1Container(PERSONAL_VGDB);
+	assertVkdb1Container(FIPS_VGDB);
 	const fipsLeakRes = await runCapture(
 		cliBin,
 		[
@@ -1822,11 +1822,11 @@ async function runSmokeChecks(
 	);
 	if (fipsLeakRes.code === 0 || !/fips/i.test(fipsLeakRes.stderr)) {
 		throw new Error(
-			`Smoke check failed: expected FIPS refusal on \`vaelguard --fips leak\`, got code=${fipsLeakRes.code} stderr=${fipsLeakRes.stderr}`
+			`Smoke check failed: expected FIPS refusal on \`vaelkeep --fips leak\`, got code=${fipsLeakRes.code} stderr=${fipsLeakRes.stderr}`
 		);
 	}
 
-	// Verify ergonomic `vaelguard x` (implicit & explicit -e/-E without `--`), `shell` export/unset,
+	// Verify ergonomic `vaelkeep x` (implicit & explicit -e/-E without `--`), `shell` export/unset,
 	// `shell hook pwsh` (ConvertFrom-Json, no Invoke-Expression), and `shell completion nushell`.
 	await verifyErgonomicExec(cliBin);
 	await verifyShellExportRoundtrip(cliBin);
@@ -1838,16 +1838,16 @@ async function runSmokeChecks(
 		pwshHookRes.stdout.includes('Invoke-Expression')
 	) {
 		throw new Error(
-			'Smoke check failed: `vaelguard shell hook pwsh` must use ConvertFrom-Json and never Invoke-Expression'
+			'Smoke check failed: `vaelkeep shell hook pwsh` must use ConvertFrom-Json and never Invoke-Expression'
 		);
 	}
 	const nuCompRes = await runCapture(cliBin, ['shell', 'completion', 'nushell'], {
 		env: buildLocalV2Env()
 	});
-	for (const binName of ['vaelguard', 'vg', 'vguard', 'vgd']) {
+	for (const binName of ['vaelkeep', 'vk', 'vkeep', 'vkd']) {
 		if (!nuCompRes.stdout.includes(binName)) {
 			throw new Error(
-				`Smoke check failed: \`vaelguard shell completion nushell\` missing completion for ${binName}`
+				`Smoke check failed: \`vaelkeep shell completion nushell\` missing completion for ${binName}`
 			);
 		}
 	}
@@ -1886,7 +1886,7 @@ async function runSmokeChecks(
 		[
 			'x',
 			'-B',
-			'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
+			'DEMO_DB_SECRET=vk://default/secrets/prod/db/primary',
 			'--token-env',
 			'DEMO_AGENT_TOK',
 			'--socket-dir',
@@ -1902,7 +1902,7 @@ async function runSmokeChecks(
 		throw new Error('Smoke check failed: disallowed shell /bin/sh was not denied by AgentExec');
 	}
 
-	// Lock daemon session (`vaelguard l`) and verify passwordless `ls` fails closed, then stop daemon.
+	// Lock daemon session (`vaelkeep l`) and verify passwordless `ls` fails closed, then stop daemon.
 	await runCapture(
 		cliBin,
 		['--json', 'l', '--socket-dir', LOCAL_V2_SOCK_DIR],
@@ -1914,23 +1914,23 @@ async function runSmokeChecks(
 		{ env: buildLocalV2Env(), allowFailure: true }
 	);
 	if (lockedLs.code === 0) {
-		throw new Error('Smoke check failed: passwordless `ls` succeeded after `vaelguard l`');
+		throw new Error('Smoke check failed: passwordless `ls` succeeded after `vaelkeep l`');
 	}
 	await daemon.stop();
 
 	console.log(
-		`    ok: embedded UI (/), /health, typed secrets, local backup, VGDB1 + FIPS + x + shell + daemon + age + ${agentExecSummary}, lock & stop verified`
+		`    ok: embedded UI (/), /health, typed secrets, local backup, VKDB1 + FIPS + x + shell + daemon + age + ${agentExecSummary}, lock & stop verified`
 	);
 }
 
-export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_DEMO_ARGS')): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELKEEP_DEMO_ARGS')): Promise<void> {
 	argv = [
 		...argv,
-		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_DEMO_RESET) ? ['--reset'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_DEMO_SMOKE) ? ['--smoke'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_DEMO_SPLIT_DB) ? ['--split-db'] : []),
-		...(isTruthyEnv(process.env.VAELGUARD_DEMO_NO_BUILD) ? ['--no-build'] : [])
+		...(isTruthyEnv(process.env.VAELKEEP_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_DEMO_RESET) ? ['--reset'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_DEMO_SMOKE) ? ['--smoke'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_DEMO_SPLIT_DB) ? ['--split-db'] : []),
+		...(isTruthyEnv(process.env.VAELKEEP_DEMO_NO_BUILD) ? ['--no-build'] : [])
 	];
 	const parsed = parseFlags(argv);
 	if (parsed.flags.has('--help') || parsed.flags.has('-h')) {
@@ -1948,8 +1948,8 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		await ensureArtifactsBuilt(offline);
 	}
 
-	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
+	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelkeep');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelkeep-server');
 	if (!isFileSync(serverBin) || !isFileSync(cliBin)) {
 		throw new Error('Missing compiled binaries in target/debug/. Run without --no-build first.');
 	}
@@ -1963,7 +1963,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 	ensureDir0700(FIXTURES_DIR);
 	await checkPortFree(DEMO_HOST, DEMO_PORT);
 
-	console.log(`==> Starting vaelguard-server on ${DEMO_URL} (split-db=${splitDb})`);
+	console.log(`==> Starting vaelkeep-server on ${DEMO_URL} (split-db=${splitDb})`);
 	const server = spawnServer(splitDb);
 	let daemon: DaemonHandle | undefined;
 
@@ -1994,14 +1994,14 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		await ensureDemoMember(session);
 
 		const remoteEnv: Record<string, string | undefined> = {
-			VAELGUARD_API_KEY: keys.cliKey,
+			VAELKEEP_API_KEY: keys.cliKey,
 			DEMO_PG_HOST: 'pg-prod.internal',
 			DEMO_PG_PORT: '5432',
-			DEMO_PG_DATABASE: 'vaelguard_prod',
+			DEMO_PG_DATABASE: 'vaelkeep_prod',
 			DEMO_PG_USERNAME: 'app_rw',
 			DEMO_PG_PASSWORD_V1: 'DemoPgPass!v1',
 			DEMO_PG_PASSWORD_V2: 'DemoPgPass!v2-rotated',
-			DEMO_WIFI_SSID: 'Vaelguard-Lab',
+			DEMO_WIFI_SSID: 'Vaelkeep-Lab',
 			DEMO_WIFI_PSK: 'DemoLocalWifi!2026'
 		};
 		const remoteGlobal = ['--server', DEMO_URL];
@@ -2143,9 +2143,9 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 					'--encoding',
 					'pem',
 					'--subject',
-					'CN=api.demo.vaelguard.local',
+					'CN=api.demo.vaelkeep.local',
 					'--issuer',
-					'CN=api.demo.vaelguard.local',
+					'CN=api.demo.vaelkeep.local',
 					'--serial',
 					'01A2B3C4',
 					'--not-before',
@@ -2250,7 +2250,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 					'--username',
 					'grafana-admin',
 					'--url',
-					'https://grafana.demo.vaelguard.local',
+					'https://grafana.demo.vaelkeep.local',
 					'--notes',
 					'DEMO_LOGIN_NOTES',
 					'--title',
@@ -2386,14 +2386,14 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 			{ env: localEnv }
 		);
 
-		console.log('==> Verifying `vaelguard run` secret injection and VAELGUARD_* env scrubbing');
+		console.log('==> Verifying `vaelkeep run` secret injection and VAELKEEP_* env scrubbing');
 		writeTextFileSync(
 			path.join(FIXTURES_DIR, 'verify-run-env.vts'),
 			[
 				"import process from 'node:process';",
 				"if (process.env.DEMO_DB_PASS !== 'DemoPgPass!v2-rotated') process.exit(2);",
-				"if (Object.keys(process.env).some((k) => k.startsWith('VAELGUARD_'))) process.exit(3);",
-				"console.log('vaelguard run ok: injected DEMO_DB_PASS and scrubbed VAELGUARD_*');"
+				"if (Object.keys(process.env).some((k) => k.startsWith('VAELKEEP_'))) process.exit(3);",
+				"console.log('vaelkeep run ok: injected DEMO_DB_PASS and scrubbed VAELKEEP_*');"
 			].join('\n')
 		);
 		const runCheck = await runCapture(
@@ -2402,7 +2402,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 				...remoteGlobal,
 				'run',
 				'--env',
-				'DEMO_DB_PASS=vg://prod-infra/secrets/db/postgres#password',
+				'DEMO_DB_PASS=vk://prod-infra/secrets/db/postgres#password',
 				'--',
 				findBin('vjs'),
 				path.join(FIXTURES_DIR, 'verify-run-env.vts')

@@ -1,4 +1,4 @@
-//! Vault-style single-use response wrapping (`vgw_` tokens).
+//! Vault-style single-use response wrapping (`vkw_` tokens).
 //!
 //! `POST /api/v1/wrap` seals a caller-supplied JSON value under the active server KEK and
 //! returns a one-shot token. `POST /api/v1/unwrap` consumes that token atomically; a second
@@ -24,12 +24,12 @@ use http_body_util::BodyExt as _;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::Duration;
-use vaelguard_core::api::WireSecretText;
-use vaelguard_core::{AuditOutcome, Id, StoreError, Timestamp};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+use vaelkeep_core::api::WireSecretText;
+use vaelkeep_core::{AuditOutcome, Id, StoreError, Timestamp};
+use vaelkeep_seal::{
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VkEnvelope,
 };
-use vaelguard_store::ext::wrap::{
+use vaelkeep_store::ext::wrap::{
     DEFAULT_WRAP_TTL_SECS, MAX_WRAP_HTTP_BODY_BYTES, MAX_WRAP_PAYLOAD_BYTES, MAX_WRAP_TTL_SECS,
     MIN_WRAP_TTL_SECS, WRAP_TOKEN_PREFIX, WrappedResponse, WrappedResponseStore,
     parse_token_request_bytes, parse_wrap_request_bytes, validate_wrap_token,
@@ -95,8 +95,8 @@ fn store(state: &VaultServerState) -> WrappedResponseStore {
 
 fn created_by_kind(caller: &CallerContext) -> String {
     match caller.principal_kind {
-        vaelguard_core::ActorKind::User => "user",
-        vaelguard_core::ActorKind::ServiceAccount => "service_account",
+        vaelkeep_core::ActorKind::User => "user",
+        vaelkeep_core::ActorKind::ServiceAccount => "service_account",
         _ => "system",
     }
     .to_owned()
@@ -212,7 +212,7 @@ async fn create_wrap(
         kek_id: Some(active.kek_id.clone()),
         ..HeaderExt::default()
     };
-    let cipher = VgEnvelope::seal(
+    let cipher = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&active.kek),
         &header_ext,
@@ -311,7 +311,7 @@ async fn unwrap(
     }
     let aad = ContextAad::wrapped_response(caller.scope_id, row.id, row.row_version)
         .map_err(|_| fail_no_store(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let (_header, plaintext) = VgEnvelope::open(
+    let (_header, plaintext) = VkEnvelope::open(
         KeyMaterial::Symmetric(&active.kek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),
@@ -386,13 +386,13 @@ mod tests {
     #[test]
     fn response_dto_redacts_token_in_debug() {
         let created = WrappedCreated {
-            token: WireSecretText::from_str_slice("vgw_secret-token-value"),
+            token: WireSecretText::from_str_slice("vkw_secret-token-value"),
             wrap_id: Id::now_v7(),
             expires_at: "2026-01-01T00:00:00.000000000Z".into(),
             ttl_secs: 300,
         };
         let debug = format!("{created:?}");
-        assert!(!debug.contains("vgw_secret-token-value"));
+        assert!(!debug.contains("vkw_secret-token-value"));
     }
 
     #[test]

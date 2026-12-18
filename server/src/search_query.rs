@@ -2,8 +2,8 @@
 #![allow(missing_docs)]
 
 use crate::vault_query::{MAX_SEARCH_QUERY_BYTES, QueryParseError, iter_pairs};
-use vaelguard_access::AccessKind;
-use vaelguard_core::{
+use vaelkeep_access::AccessKind;
+use vaelkeep_core::{
     Id, SecretKey, VaultSlug, validate_plaintext_url, validate_tag_key, validate_tag_value,
 };
 

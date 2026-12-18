@@ -1,10 +1,10 @@
 //! End-to-end integration tests for Track 4B:
 //! 1. Pure-Rust TOTP MFA enrollment, confirmation, recovery code, and `POST /mfa/verify`.
 //! 2. Pure-Rust Ed25519 Passkey registration, login, and monotonic `sign_count` replay protection.
-//! 3. Scoped Agent Policies & `vgc_*` Tokens API + SSRF-hardened Agent Credential-Injection HTTP
+//! 3. Scoped Agent Policies & `vkc_*` Tokens API + SSRF-hardened Agent Credential-Injection HTTP
 //!    Proxy (`POST /api/v1/agent/proxy`) with anti-exfiltration response scrubbing.
-//! 4. `vg://` External Secret Backend Registry (`GET /api/v1/backends`) & canonical resolver
-//!    (`POST /api/v1/vg/resolve`) for both external allowlisted backends and local vaults.
+//! 4. `vk://` External Secret Backend Registry (`GET /api/v1/backends`) & canonical resolver
+//!    (`POST /api/v1/vk/resolve`) for both external allowlisted backends and local vaults.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,7 @@ use neotales_dbapi::Pool as _;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
-use vaelguard_server::{
+use vaelkeep_server::{
     AgentProxySettings, MemoryBackend, REDACTED_MARKER, Settings, app_with, passkey_signing_digest,
 };
 
@@ -265,7 +265,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .post(
             &app,
             "/api/v1/passkeys/register/begin",
-            &json!({"rp_id": "vaelguard.local"}),
+            &json!({"rp_id": "vaelkeep.local"}),
         )
         .await;
     assert_eq!(reg_begin.status(), StatusCode::OK);
@@ -274,7 +274,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .expect("challenge")
         .to_owned();
     let reg_chal = URL_SAFE_NO_PAD.decode(&reg_chal_b64).expect("decode chal");
-    let reg_digest = passkey_signing_digest("vaelguard.local", "register", &reg_chal, 0);
+    let reg_digest = passkey_signing_digest("vaelkeep.local", "register", &reg_chal, 0);
     let reg_sig = signing_key.sign(&reg_digest);
 
     let reg_finish = admin
@@ -315,7 +315,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
                 .header("x-csrf-token", csrf)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"email": "mfa@example.com", "rp_id": "vaelguard.local"}).to_string(),
+                    json!({"email": "mfa@example.com", "rp_id": "vaelkeep.local"}).to_string(),
                 ))
                 .expect("login begin"),
         )
@@ -329,7 +329,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
     let login_chal = URL_SAFE_NO_PAD
         .decode(&login_chal_b64)
         .expect("decode login chal");
-    let login_digest = passkey_signing_digest("vaelguard.local", "login", &login_chal, 1);
+    let login_digest = passkey_signing_digest("vaelkeep.local", "login", &login_chal, 1);
     let login_sig = signing_key.sign(&login_digest);
 
     let login_finish = app
@@ -376,7 +376,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
                 .header("x-csrf-token", csrf)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    json!({"email": "mfa@example.com", "rp_id": "vaelguard.local"}).to_string(),
+                    json!({"email": "mfa@example.com", "rp_id": "vaelkeep.local"}).to_string(),
                 ))
                 .expect("login begin 2"),
         )
@@ -388,7 +388,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .to_owned();
     let chal2 = URL_SAFE_NO_PAD.decode(&chal2_b64).expect("decode chal2");
     let sig2 = signing_key.sign(&passkey_signing_digest(
-        "vaelguard.local",
+        "vaelkeep.local",
         "login",
         &chal2,
         1,
@@ -576,7 +576,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() {
+async fn agent_credential_injection_proxy_and_vk_external_backends_end_to_end() {
     // 1. Spawn local echo upstream that captures Authorization header and intentionally echoes it.
     let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let captured_clone = Arc::clone(&captured_auth);
@@ -603,7 +603,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
         let _ = axum::serve(upstream_listener, upstream).await;
     });
 
-    // 2. Boot vaelguard-server with allowlisted agent proxy + external MemoryBackend.
+    // 2. Boot vaelkeep-server with allowlisted agent proxy + external MemoryBackend.
     let tmp = canonical_tempdir().expect("tempdir");
     let ext_backend = Arc::new(
         MemoryBackend::new("ext-aws").with_secret("db/prod#password", "aws-sm-super-secret-999"),
@@ -668,7 +668,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
         .expect("secret id")
         .to_owned();
 
-    // 3. Create scoped Agent Policy (`can_use = true`, `can_reveal = false`!) & `vgc_*` Token (`max_uses = 2`).
+    // 3. Create scoped Agent Policy (`can_use = true`, `can_reveal = false`!) & `vkc_*` Token (`max_uses = 2`).
     let pol_resp = admin
         .post(
             &app,
@@ -680,7 +680,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
                 "allowed_fields": ["*"],
                 "can_use": true,
                 "can_reveal": false,
-                "allowed_commands": ["/vaelguard/http-proxy/post/127.0.0.1"]
+                "allowed_commands": ["/vaelkeep/http-proxy/post/127.0.0.1"]
             }),
         )
         .await;
@@ -703,13 +703,13 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
         )
         .await;
     assert_eq!(tok_resp.status(), StatusCode::CREATED);
-    let vgc_token = body_json(tok_resp).await["token"]
+    let vkc_token = body_json(tok_resp).await["token"]
         .as_str()
         .expect("vgc token")
         .to_owned();
-    assert!(vgc_token.starts_with("vgc_"));
+    assert!(vkc_token.starts_with("vkc_"));
 
-    // 4. Call POST /api/v1/agent/proxy with vgc_* token -> injects header & scrubs echoed secret!
+    // 4. Call POST /api/v1/agent/proxy with vkc_* token -> injects header & scrubs echoed secret!
     let proxy_payload = json!({
         "vault_id": vault_id,
         "method": "POST",
@@ -729,7 +729,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
                 .method("POST")
                 .uri("/api/v1/agent/proxy")
                 .header(header::HOST, "127.0.0.1:8787")
-                .header(header::AUTHORIZATION, format!("Bearer {vgc_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {vkc_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(proxy_payload.to_string()))
                 .expect("proxy req"),
@@ -762,7 +762,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
                 .method("POST")
                 .uri("/api/v1/agent/proxy")
                 .header(header::HOST, "127.0.0.1:8787")
-                .header(header::AUTHORIZATION, format!("Bearer {vgc_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {vkc_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
@@ -787,7 +787,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
                 .method("POST")
                 .uri("/api/v1/agent/proxy")
                 .header(header::HOST, "127.0.0.1:8787")
-                .header(header::AUTHORIZATION, format!("Bearer {vgc_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {vkc_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(proxy_payload.to_string()))
                 .expect("call2"),
@@ -804,7 +804,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
                 .method("POST")
                 .uri("/api/v1/agent/proxy")
                 .header(header::HOST, "127.0.0.1:8787")
-                .header(header::AUTHORIZATION, format!("Bearer {vgc_token}"))
+                .header(header::AUTHORIZATION, format!("Bearer {vkc_token}"))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(proxy_payload.to_string()))
                 .expect("call3"),
@@ -813,7 +813,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
         .expect("call3 resp");
     assert_eq!(call3.status(), StatusCode::FORBIDDEN);
 
-    // 5. External `vg://` backends & canonical resolver (`GET /api/v1/backends`, `POST /api/v1/vg/resolve`)
+    // 5. External `vk://` backends & canonical resolver (`GET /api/v1/backends`, `POST /api/v1/vk/resolve`)
     let backends = admin.get(&app, "/api/v1/backends").await;
     assert_eq!(backends.status(), StatusCode::OK);
     let backends_json = body_json(backends).await;
@@ -832,8 +832,8 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     let ext_res = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~ext-aws/db/prod#password"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~ext-aws/db/prod#password"}),
         )
         .await;
     assert_eq!(ext_res.status(), StatusCode::OK);
@@ -844,8 +844,8 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     let local_res = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://proxy-ops/github/token"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://proxy-ops/github/token"}),
         )
         .await;
     assert_eq!(local_res.status(), StatusCode::OK);
@@ -892,7 +892,7 @@ impl neotales_vaults::Driver for StubNeotalesDriver {
 }
 
 #[tokio::test]
-async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
+async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vk_uri() {
     let mut secrets = std::collections::BTreeMap::new();
     secrets.insert(
         ("nv-ext".to_owned(), "db/password".to_owned()),
@@ -911,7 +911,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
         )
         .expect("register neotales-vaults driver");
 
-    let mut backend_reg = vaelguard_server::BackendRegistry::default();
+    let mut backend_reg = vaelkeep_server::BackendRegistry::default();
     assert_eq!(
         backend_reg
             .register_neotales_vaults(&nv_registry)
@@ -923,7 +923,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("nv-adapter.sqlite"))
         .with_key([0x88u8; 32])
-        .with_initial_vault_kek(vaelguard_core::KeyBytes::new([0x89; 32]))
+        .with_initial_vault_kek(vaelkeep_core::KeyBytes::new([0x89; 32]))
         .with_admin("nv@example.com", "CorrectHorseBatteryStaple!42")
         .with_external_backend(mounted);
     let app = app_with(settings).await.expect("boot app");
@@ -947,12 +947,12 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     })).await;
     assert_eq!(policy.status(), StatusCode::CREATED);
 
-    // 2. Raw secret resolution through `vg://~<mount>/`.
+    // 2. Raw secret resolution through `vk://~<mount>/`.
     let raw_resp = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~nv-ext/db/password"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~nv-ext/db/password"}),
         )
         .await;
     assert_eq!(raw_resp.status(), StatusCode::OK);
@@ -964,8 +964,8 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let field_resp = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~nv-ext/stripe/creds#api_key"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~nv-ext/stripe/creds#api_key"}),
         )
         .await;
     assert_eq!(field_resp.status(), StatusCode::OK);
@@ -975,8 +975,8 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let missing_field = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~nv-ext/stripe/creds#nope"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~nv-ext/stripe/creds#nope"}),
         )
         .await;
     assert_eq!(missing_field.status(), StatusCode::NOT_FOUND);
@@ -984,8 +984,8 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let missing_secret = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~nv-ext/does/not/exist"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~nv-ext/does/not/exist"}),
         )
         .await;
     assert_eq!(missing_secret.status(), StatusCode::NOT_FOUND);
@@ -994,8 +994,8 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let broken = admin
         .post(
             &app,
-            "/api/v1/vg/resolve",
-            &json!({"uri": "vg://~nv-ext/broken/upstream"}),
+            "/api/v1/vk/resolve",
+            &json!({"uri": "vk://~nv-ext/broken/upstream"}),
         )
         .await;
     assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);

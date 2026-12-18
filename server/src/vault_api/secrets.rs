@@ -18,26 +18,26 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
-use vaelguard_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
-use vaelguard_core::api::{
+use vaelkeep_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
+use vaelkeep_core::api::{
     AttachmentMetaDto, Base64Bytes, CreateSecretDto, ListSecretsResponseDto, ReorderRequest,
     RevealSecretRequestDto, RevealedSecretDto, SecretDetailDto, SecretFieldDto,
     SecretFieldUpdateDto, SecretSummaryDto, SecretTagDto, SshSignRequestDto, SshSignResponseDto,
     SyncSeqResponseDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     AuditOutcome, CanonicalSelector, CreateSecretRequest, EncryptionMode, FieldKey, FieldStorage,
     FieldTypeHint, GroupPrefix, Id, MAX_AGGREGATE_FIELDS_BYTES, MAX_FIELDS_PER_SECRET,
     MAX_PAYLOAD_BYTES, MAX_TAGS_PER_SECRET, MAX_USERNAME_BYTES, PatchField, PathSegment, ROOT_UUID,
     SecretAddressWrite, SecretKey, SecretTemplateManifest, SecretText, SlotLayer, StoreError,
     TemplateFieldDef, TemplateState, Timestamp, UpdateSecretRequest, UrlOrigin, Vault,
     VaultAttachmentMeta, VaultCapability, VaultGroup, VaultIcon, VaultIconKind, VaultSecret,
-    VaultSecretField, VaultSecretTag, VaultStore, Vgpm2Codec, Vgpm2Payload, builtin_templates,
+    VaultSecretField, VaultSecretTag, VaultStore, Vkpm2Codec, Vkpm2Payload, builtin_templates,
     parse_rfc3339_micros, slot_for_optional, validate_field_value, validate_icon_id,
-    validate_plaintext_url, validate_uuid_v7, vgpm2_tag,
+    validate_plaintext_url, validate_uuid_v7, vkpm2_tag,
 };
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind as SealKeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+use vaelkeep_seal::{
+    ContextAad, HeaderExt, KeyKind as SealKeyKind, KeyMaterial, OpenLimits, SealConfig, VkEnvelope,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -53,7 +53,7 @@ use super::common::{
     record_denied_audit, require_scope, resolve_expected_row_version, resolve_if_match_row_version,
     secret_reply,
 };
-use vaelguard_core::SecretBytes;
+use vaelkeep_core::SecretBytes;
 
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
@@ -95,7 +95,7 @@ pub(super) fn router() -> Router<VaultServerState> {
 // Shared helpers (used by fields_attachments and certs_keys)
 // ---------------------------------------------------------------------------
 
-pub(super) type DekCache = HashMap<(SlotLayer, Id), vaelguard_core::KeyBytes>;
+pub(super) type DekCache = HashMap<(SlotLayer, Id), vaelkeep_core::KeyBytes>;
 
 pub(super) async fn load_vault_live(
     state: &VaultServerState,
@@ -144,17 +144,17 @@ pub(super) async fn epoch_u32(
 pub(super) async fn dek_for(
     state: &VaultServerState,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
     layer: SlotLayer,
     key_id: Id,
-) -> Result<vaelguard_core::KeyBytes, Response> {
+) -> Result<vaelkeep_core::KeyBytes, Response> {
     get_cached_key(state, vault, kek, cache, layer, key_id).await
 }
 
 fn seal_with(
     config: &SealConfig,
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     key_id: Id,
     epoch: u32,
     aad: &ContextAad,
@@ -165,12 +165,12 @@ fn seal_with(
         dek_epoch: Some(epoch),
         ..HeaderExt::default()
     };
-    VgEnvelope::seal(config, KeyMaterial::Symmetric(dek), &ext, aad, plaintext)
+    VkEnvelope::seal(config, KeyMaterial::Symmetric(dek), &ext, aad, plaintext)
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
 }
 
 pub(super) fn seal_inner(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     key_id: Id,
     epoch: u32,
     aad: &ContextAad,
@@ -187,7 +187,7 @@ pub(super) fn seal_inner(
 }
 
 pub(super) fn seal_attachment_inner(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     key_id: Id,
     epoch: u32,
     aad: &ContextAad,
@@ -204,7 +204,7 @@ pub(super) fn seal_attachment_inner(
 }
 
 pub(super) fn seal_outer(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     key_id: Id,
     epoch: u32,
     aad: &ContextAad,
@@ -215,12 +215,12 @@ pub(super) fn seal_outer(
         dek_epoch: Some(epoch),
         ..HeaderExt::default()
     };
-    VgEnvelope::seal_outer_envelope(&SealConfig::outer_default(), dek, &ext, aad, inner)
+    VkEnvelope::seal_outer_envelope(&SealConfig::outer_default(), dek, &ext, aad, inner)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_input"))
 }
 
 pub(super) fn seal_outer_attachment(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     key_id: Id,
     epoch: u32,
     aad: &ContextAad,
@@ -231,7 +231,7 @@ pub(super) fn seal_outer_attachment(
         dek_epoch: Some(epoch),
         ..HeaderExt::default()
     };
-    VgEnvelope::seal_outer_envelope(
+    VkEnvelope::seal_outer_envelope(
         &SealConfig::outer_attachment_default(),
         dek,
         &ext,
@@ -242,12 +242,12 @@ pub(super) fn seal_outer_attachment(
 }
 
 fn open_with(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     aad: &ContextAad,
     cipher: &[u8],
     limits: &OpenLimits,
 ) -> Result<SecretBytes, Response> {
-    let (_hdr, pt) = VgEnvelope::open(
+    let (_hdr, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(dek),
         SealKeyKind::SymmetricKey,
         limits,
@@ -259,7 +259,7 @@ fn open_with(
 }
 
 pub(super) fn open_inner(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     aad: &ContextAad,
     cipher: &[u8],
 ) -> Result<SecretBytes, Response> {
@@ -267,7 +267,7 @@ pub(super) fn open_inner(
 }
 
 pub(super) fn open_outer(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     aad: &ContextAad,
     cipher: &[u8],
 ) -> Result<SecretBytes, Response> {
@@ -275,7 +275,7 @@ pub(super) fn open_outer(
 }
 
 pub(super) fn open_attachment_inner(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     aad: &ContextAad,
     cipher: &[u8],
 ) -> Result<SecretBytes, Response> {
@@ -283,7 +283,7 @@ pub(super) fn open_attachment_inner(
 }
 
 pub(super) fn open_outer_attachment(
-    dek: &vaelguard_core::KeyBytes,
+    dek: &vaelkeep_core::KeyBytes,
     aad: &ContextAad,
     cipher: &[u8],
 ) -> Result<SecretBytes, Response> {
@@ -295,9 +295,9 @@ pub(super) async fn current_inner(
     state: &VaultServerState,
     scope_id: Id,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
-) -> Result<(Id, u32, vaelguard_core::KeyBytes), Response> {
+) -> Result<(Id, u32, vaelkeep_core::KeyBytes), Response> {
     let key_id = vault.current_inner_key_id;
     let epoch = epoch_u32(state, scope_id, vault.id, key_id).await?;
     let dek = dek_for(state, vault, kek, cache, SlotLayer::VaultDek, key_id).await?;
@@ -309,9 +309,9 @@ pub(super) async fn current_outer(
     state: &VaultServerState,
     scope_id: Id,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
-) -> Result<(Id, u32, vaelguard_core::KeyBytes), Response> {
+) -> Result<(Id, u32, vaelkeep_core::KeyBytes), Response> {
     let key_id = vault
         .current_outer_key_id
         .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
@@ -325,7 +325,7 @@ pub(super) async fn decrypt_value_cell(
     state: &VaultServerState,
     scope_id: Id,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
     secret_id: Id,
     cipher: &[u8],
@@ -341,8 +341,8 @@ pub(super) async fn decrypt_value_cell(
                 ContextAad::secret_value(scope_id, vault.id, secret_id, seal_id, key_id, epoch)
                     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let pt = open_inner(&dek, &aad, cipher)?;
-            match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::VALUE) {
-                Ok(Vgpm2Payload::Value(bytes)) => Ok(bytes),
+            match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::VALUE) {
+                Ok(Vkpm2Payload::Value(bytes)) => Ok(bytes),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -381,7 +381,7 @@ pub(super) async fn decrypt_notes_cell(
     state: &VaultServerState,
     scope_id: Id,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
     secret_id: Id,
     cipher: &[u8],
@@ -397,8 +397,8 @@ pub(super) async fn decrypt_notes_cell(
                 ContextAad::secret_notes(scope_id, vault.id, secret_id, seal_id, key_id, epoch)
                     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let pt = open_inner(&dek, &aad, cipher)?;
-            match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::NOTES) {
-                Ok(Vgpm2Payload::Notes(text)) => Ok(SecretBytes::from_slice(text.as_bytes())),
+            match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::NOTES) {
+                Ok(Vkpm2Payload::Notes(text)) => Ok(SecretBytes::from_slice(text.as_bytes())),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -437,7 +437,7 @@ pub(super) async fn decrypt_field_cell(
     state: &VaultServerState,
     scope_id: Id,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
     secret_id: Id,
     field_id: Id,
@@ -455,8 +455,8 @@ pub(super) async fn decrypt_field_cell(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let pt = open_inner(&dek, &aad, cipher)?;
-            match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::FIELD) {
-                Ok(Vgpm2Payload::Field(text)) => Ok(SecretBytes::from_slice(text.as_bytes())),
+            match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::FIELD) {
+                Ok(Vkpm2Payload::Field(text)) => Ok(SecretBytes::from_slice(text.as_bytes())),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -871,7 +871,7 @@ pub(super) async fn build_field_row(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     cache: &mut DekCache,
     secret_id: Id,
     template: &SecretTemplateManifest,
@@ -889,7 +889,7 @@ pub(super) async fn build_field_row(
     }
     let def = template.field(key_str);
     if let Some(def) = def
-        && def.target != vaelguard_core::TemplateFieldTarget::Custom
+        && def.target != vaelkeep_core::TemplateFieldTarget::Custom
     {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid_field_key"));
     }
@@ -938,7 +938,7 @@ pub(super) async fn build_field_row(
                 let text = value.as_secret().as_str();
                 validate_field_text(def, dto.type_hint, text)?;
                 let plain_len = text.len();
-                let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Field(SecretText::new(text)))
+                let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Field(SecretText::new(text)))
                     .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_field_value"))?;
                 let (key_id, epoch, dek) =
                     current_inner(state, caller.scope_id, vault, kek, cache).await?;
@@ -1102,7 +1102,7 @@ pub(super) fn check_required_custom_fields(
 ) -> Result<(), Response> {
     for def in &template.fields {
         if def.required
-            && def.target == vaelguard_core::TemplateFieldTarget::Custom
+            && def.target == vaelkeep_core::TemplateFieldTarget::Custom
             && !rows.iter().any(|r| r.field_key == def.field_key)
         {
             return Err(fail(StatusCode::BAD_REQUEST, "invalid_field_value"));
@@ -1116,7 +1116,7 @@ fn derive_ssh_wire(
     passphrase: Option<&[u8]>,
 ) -> Result<(String, Vec<u8>), Response> {
     let line =
-        vaelguard_seal::derive_openssh_public_key_line(private_pem, passphrase, None, fips_mode())
+        vaelkeep_seal::derive_openssh_public_key_line(private_pem, passphrase, None, fips_mode())
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_ssh_private_key"))?;
     let mut parts = line.split(' ').filter(|p| !p.is_empty());
     let _alg = parts.next();
@@ -1199,7 +1199,7 @@ pub(super) async fn list_secrets_handler(
             && secret
                 .url_origin
                 .as_ref()
-                .map(vaelguard_core::UrlOrigin::as_str)
+                .map(vaelkeep_core::UrlOrigin::as_str)
                 != Some(origin.as_str())
         {
             continue;
@@ -1493,7 +1493,7 @@ pub(super) async fn create_secret_handler(
                 return resp;
             }
             let encoded =
-                match Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(plain))) {
+                match Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(plain))) {
                     Ok(e) => e,
                     Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
                 };
@@ -1575,7 +1575,7 @@ pub(super) async fn create_secret_handler(
                         Ok(v) => v,
                         Err(resp) => return resp,
                     };
-                let encoded = match Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new(text)))
+                let encoded = match Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new(text)))
                 {
                     Ok(e) => e,
                     Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
@@ -1684,7 +1684,7 @@ pub(super) async fn create_secret_handler(
         match derive_ssh_wire(plain_value, passphrase_bytes) {
             Ok((line, wire)) => {
                 if let Some(supplied_line) = &supplied {
-                    let matches = vaelguard_seal::openssh_public_key_matches(supplied_line, &wire)
+                    let matches = vaelkeep_seal::openssh_public_key_matches(supplied_line, &wire)
                         .unwrap_or(false);
                     if !matches {
                         return fail(StatusCode::BAD_REQUEST, "ssh_public_key_mismatch");
@@ -1800,7 +1800,7 @@ fn check_primary_value(template: &SecretTemplateManifest, plain: &[u8]) -> Resul
     let Some(def) = template
         .fields
         .iter()
-        .find(|f| f.target == vaelguard_core::TemplateFieldTarget::Value)
+        .find(|f| f.target == vaelkeep_core::TemplateFieldTarget::Value)
     else {
         return Ok(());
     };
@@ -2054,7 +2054,7 @@ pub(super) async fn update_secret_handler(
             for end in 1..=segments.len() {
                 let joined = segments[..end]
                     .iter()
-                    .map(vaelguard_core::PathSegment::as_str)
+                    .map(vaelkeep_core::PathSegment::as_str)
                     .collect::<Vec<_>>()
                     .join("/");
                 if prefixes.values().any(|p| p == &joined) {
@@ -2200,7 +2200,7 @@ pub(super) async fn update_secret_handler(
                         Ok(v) => v,
                         Err(resp) => return resp,
                     };
-                let encoded = match Vgpm2Codec::encode(&Vgpm2Payload::Value(
+                let encoded = match Vkpm2Codec::encode(&Vkpm2Payload::Value(
                     SecretBytes::from_slice(plain),
                 )) {
                     Ok(e) => e,
@@ -2254,7 +2254,7 @@ pub(super) async fn update_secret_handler(
                         Err(resp) => return resp,
                     };
                     let encoded =
-                        match Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new(text))) {
+                        match Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new(text))) {
                             Ok(e) => e,
                             Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
                         };
@@ -2546,7 +2546,7 @@ pub(super) async fn update_secret_handler(
                     Err(resp) => return resp,
                 };
                 if let Some(supplied_line) = &public_set {
-                    let matches = vaelguard_seal::openssh_public_key_matches(supplied_line, &wire)
+                    let matches = vaelkeep_seal::openssh_public_key_matches(supplied_line, &wire)
                         .unwrap_or(false);
                     if !matches {
                         return fail(StatusCode::BAD_REQUEST, "ssh_public_key_mismatch");
@@ -3530,7 +3530,7 @@ pub(super) async fn ssh_sign_handler(
         Err(resp) => return resp,
     };
     if let Some(member_state) = caller.member_state
-        && member_state != vaelguard_core::MemberState::Active
+        && member_state != vaelkeep_core::MemberState::Active
     {
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -3666,7 +3666,7 @@ pub(super) async fn ssh_sign_handler(
         }
     }
     let passphrase_ref: Option<&[u8]> = passphrase_buf.as_deref().map(|v| &**v);
-    let sign_result = vaelguard_seal::sign_ssh_message(
+    let sign_result = vaelkeep_seal::sign_ssh_message(
         &private_pem,
         passphrase_ref,
         &stored_public_key,
@@ -3799,7 +3799,7 @@ pub(super) async fn get_icon_handler(
             }
         }
         Err(StoreError::NotFound) => {
-            if vaelguard_core::icon::is_builtin_icon(&icon_id) {
+            if vaelkeep_core::icon::is_builtin_icon(&icon_id) {
                 Json(IconMetaJson {
                     id: icon_id,
                     kind: "built_in".to_owned(),
@@ -3907,10 +3907,10 @@ pub(super) async fn put_icon_handler(
     } else {
         body.to_vec()
     };
-    if raw.len() > vaelguard_core::MAX_ICON_BYTES {
+    if raw.len() > vaelkeep_core::MAX_ICON_BYTES {
         return fail(StatusCode::BAD_REQUEST, "invalid_icon");
     }
-    let normalized = match vaelguard_core::icon::validate_and_normalize_icon(&raw) {
+    let normalized = match vaelkeep_core::icon::validate_and_normalize_icon(&raw) {
         Ok(n) => n,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_icon"),
     };

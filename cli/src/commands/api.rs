@@ -5,9 +5,9 @@ use clap::ArgMatches;
 use reqwest::{Method, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use vaelguard::{error::CliError, fs_safe::read_bounded_regular_file};
-use vaelguard_client::ClientError;
-use vaelguard_core::SecretText;
+use vaelkeep::{error::CliError, fs_safe::read_bounded_regular_file};
+use vaelkeep_client::ClientError;
+use vaelkeep_core::SecretText;
 use zeroize::Zeroizing;
 
 const MAX: usize = 96 * 1024 * 1024;

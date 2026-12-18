@@ -14,10 +14,10 @@ use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Dialog, Field, Kit, SegmentedControl, Select,
     SelectAppearance,
 };
-use vaelguard_client::KeyOrCertExportFormat;
-use vaelguard_core::api::{MemberShareCreateDto, ParentIdPatch, UpdateGroupDto};
-use vaelguard_core::{FieldTypeHint, Id, SecretText, ShareDomain};
-use vaelguard_seal::{MAX_CRYPTO_FILE_BYTES, PassphraseGenConfig, PasswordGenConfig};
+use vaelkeep_client::KeyOrCertExportFormat;
+use vaelkeep_core::api::{MemberShareCreateDto, ParentIdPatch, UpdateGroupDto};
+use vaelkeep_core::{FieldTypeHint, Id, SecretText, ShareDomain};
+use vaelkeep_seal::{MAX_CRYPTO_FILE_BYTES, PassphraseGenConfig, PasswordGenConfig};
 
 use crate::backend::{PasskeyAlg, read_bounded_zeroizing};
 use crate::state::{
@@ -827,7 +827,7 @@ fn icon_picker_row(s: &DesktopApp, k: &Kit) -> El {
         let slug_owned = slug.to_owned();
         row_el = row_el.child(
             Button::new(slug)
-                .icon(super::builtin_svg_icon(slug))
+                .icon(super::builtin_svk_icon(slug))
                 .variant(if active {
                     ButtonVariant::Contrast
                 } else {
@@ -1992,11 +1992,11 @@ impl DesktopApp {
             let target_vault_id = self.backend.selected_vault_id();
             self.tokio_rt.spawn(async move {
                 let res = tokio::task::spawn_blocking(move || {
-                    vaelguard_seal::generate_key(kk, usage, &comment_owned, fips)
+                    vaelkeep_seal::generate_key(kk, usage, &comment_owned, fips)
                 })
                 .await
-                .map_err(|_| vaelguard_client::ClientError::Io("key generation task failed"))
-                .and_then(|inner| inner.map_err(vaelguard_client::ClientError::from));
+                .map_err(|_| vaelkeep_client::ClientError::Io("key generation task failed"))
+                .and_then(|inner| inner.map_err(vaelkeep_client::ClientError::from));
                 let _ = tx.send(BgTaskCompletion {
                     context_gen,
                     target_vault_id,
@@ -2010,8 +2010,8 @@ impl DesktopApp {
             return;
         }
 
-        let res = vaelguard_seal::generate_key(kk, usage, &comment, fips)
-            .map_err(vaelguard_client::ClientError::from);
+        let res = vaelkeep_seal::generate_key(kk, usage, &comment, fips)
+            .map_err(vaelkeep_client::ClientError::from);
         let rt = Arc::clone(&self.tokio_rt);
         match res {
             Ok(key_body) => {
@@ -2101,7 +2101,7 @@ impl DesktopApp {
                     read_bounded_zeroizing(&path_buf, MAX_CRYPTO_FILE_BYTES)
                 })
                 .await
-                .map_err(|_| vaelguard_client::ClientError::Io("import file read task failed"))
+                .map_err(|_| vaelkeep_client::ClientError::Io("import file read task failed"))
                 .and_then(|inner| inner);
                 let _ = tx.send(BgTaskCompletion {
                     context_gen: import_gen,

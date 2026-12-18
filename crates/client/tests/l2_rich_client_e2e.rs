@@ -1,4 +1,4 @@
-//! End-to-end integration tests for the Mark 2 rich local (`.vgdb`) client SDK.
+//! End-to-end integration tests for the Mark 2 rich local (`.vkdb`) client SDK.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -16,25 +16,25 @@ use std::time::Duration;
 use axum as _;
 use neotales_age::AgeKey;
 use sha1::{Digest as _, Sha1};
-use vaelguard_client::{
+use vaelkeep_client::{
     AgeExportTarget, AgeImportIdentity, ClipboardBackend, ClipboardDigestMode, DbProfile,
-    InMemoryClipboard, InitVgdbOptions, LocalSecretMetadataPatch, LocalVaultClient, MergeStrategy,
-    ProviderUnlockInputs, TimedClipboard, VaelguardConfig, VgdbContainerMode, build_conflict_path,
-    build_vga2_archive_from_vault, check_password_offline, decode_vga2_archive, decrypt_age_bytes,
-    encode_vga2_archive, export_vault_age, generate_litestream_config, import_vault_age,
-    list_unlock_slot_hints, load_config, merge_vga2_archive, merge_vgdb, parse_config_json,
+    InMemoryClipboard, InitVkdbOptions, LocalSecretMetadataPatch, LocalVaultClient, MergeStrategy,
+    ProviderUnlockInputs, TimedClipboard, VaelkeepConfig, VkdbContainerMode, build_conflict_path,
+    build_vka2_archive_from_vault, check_password_offline, decode_vka2_archive, decrypt_age_bytes,
+    encode_vka2_archive, export_vault_age, generate_litestream_config, import_vault_age,
+    list_unlock_slot_hints, load_config, merge_vka2_archive, merge_vkdb, parse_config_json,
     save_config, unlock_with_required_providers,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     CreateGroupDto, CreateSecretDto, SecretFieldDto, SecretTagDto, UpdateGroupDto, UpdateSecretDto,
     WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     AgentCapability, FieldTypeHint, GrantEffect, Id, LocalFactorKind, PatchField,
-    SecretAddressWrite, SecretBytes, SecretKey, SecretText, Timestamp, VaultAgentPolicy, VgUri,
+    SecretAddressWrite, SecretBytes, SecretKey, SecretText, Timestamp, VaultAgentPolicy, VkUri,
     builtin_templates, floor_micros,
 };
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -104,14 +104,14 @@ fn make_1x1_png(rgba: [u8; 4]) -> Vec<u8> {
 }
 
 async fn init_plain(path: &Path, label: &str, pass: &SecretBytes) -> LocalVaultClient {
-    LocalVaultClient::init_vgdb_with_options(
+    LocalVaultClient::init_vkdb_with_options(
         path,
         label,
         &[LocalFactorInput::Password(pass)],
         TEST_PASS_PARAMS,
-        InitVgdbOptions {
-            container: VgdbContainerMode::PlainSqlite,
-            ..InitVgdbOptions::default()
+        InitVkdbOptions {
+            container: VkdbContainerMode::PlainSqlite,
+            ..InitVkdbOptions::default()
         },
     )
     .await
@@ -119,7 +119,7 @@ async fn init_plain(path: &Path, label: &str, pass: &SecretBytes) -> LocalVaultC
 }
 
 async fn init_default(path: &Path, label: &str, pass: &SecretBytes) -> LocalVaultClient {
-    LocalVaultClient::init_vgdb(
+    LocalVaultClient::init_vkdb(
         path,
         label,
         &[LocalFactorInput::Password(pass)],
@@ -127,7 +127,7 @@ async fn init_default(path: &Path, label: &str, pass: &SecretBytes) -> LocalVaul
         false,
     )
     .await
-    .expect("init vgdb1 default")
+    .expect("init vkdb1 default")
 }
 
 fn field(name: &str, hint: FieldTypeHint, encrypted: bool, value: &str) -> SecretFieldDto {
@@ -161,7 +161,7 @@ fn hotp_counter(text: &str) -> u64 {
         .expect("hotp uri must carry a counter")
 }
 
-fn revealed_field<'a>(revealed: &'a vaelguard_client::RevealedLocalSecret, key: &str) -> &'a str {
+fn revealed_field<'a>(revealed: &'a vaelkeep_client::RevealedLocalSecret, key: &str) -> &'a str {
     revealed
         .fields
         .iter()
@@ -173,9 +173,9 @@ fn revealed_field<'a>(revealed: &'a vaelguard_client::RevealedLocalSecret, key: 
 }
 
 #[tokio::test]
-async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_policies() {
+async fn rich_local_vkdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_policies() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("rich.vgdb");
+    let db_path = dir.path().join("rich.vkdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
     let client = init_plain(&db_path, "primary-pass", &pass).await;
 
@@ -291,7 +291,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     assert_eq!(moved.parent_id, Some(other_grp.id));
     assert_eq!(moved.full_prefix.as_str(), "staging/prod");
     let by_prefix = client
-        .get_group_by_prefix(&vaelguard_core::GroupPrefix::parse("staging/prod").expect("prefix"))
+        .get_group_by_prefix(&vaelkeep_core::GroupPrefix::parse("staging/prod").expect("prefix"))
         .await
         .expect("get group by prefix");
     assert_eq!(by_prefix.id, child_grp.id);
@@ -394,8 +394,8 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .expect("compute totp again");
     assert_eq!(totp.code.as_str(), totp_again.code.as_str());
     let expected_secret: Vec<u8> = b"Hello!\xde\xad\xbe\xefHello!\xde\xad\xbe\xef".to_vec();
-    let expected = vaelguard_seal::compute_totp_fips(
-        vaelguard_seal::OtpAlgorithm::Sha256,
+    let expected = vaelkeep_seal::compute_totp_fips(
+        vaelkeep_seal::OtpAlgorithm::Sha256,
         &SecretBytes::from_slice(&expected_secret),
         1_700_000_010,
         30,
@@ -457,17 +457,17 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     let _ = current;
 
     // 7. SSH secret (PEM via seal), credit card, custom-template secret.
-    let ssh_body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
-        vaelguard_core::KeyUsage::Ssh,
+    let ssh_body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
+        vaelkeep_core::KeyUsage::Ssh,
         "t@h",
         false,
     )
     .expect("generate ssh key");
-    let vaelguard_core::KeyBodyFormat::Unified(material) = ssh_body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = ssh_body.format else {
         panic!("expected unified key material");
     };
-    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    let pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .expect("openssh pem")
         .to_string();
     let ssh_item = client
@@ -644,9 +644,9 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .expect("get renamed");
     assert_eq!(renamed.id, item.id);
     let resolved = client
-        .resolve_vg_uri(&VgUri::parse("vg://default/staging/prod/db-renamed#value").expect("uri"))
+        .resolve_vk_uri(&VkUri::parse("vk://default/staging/prod/db-renamed#value").expect("uri"))
         .await
-        .expect("resolve vg uri");
+        .expect("resolve vk uri");
     assert_eq!(resolved.expose(), b"s3cr3t-db-pw");
 
     // Trash/restore/purge a throwaway secret.
@@ -741,7 +741,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .issue_agent_token("ci-runner", &[pid], None, Some(3))
         .await
         .expect("issue token");
-    assert!(raw_tok.as_str().starts_with("vgc_"));
+    assert!(raw_tok.as_str().starts_with("vkc_"));
     client
         .verify_agent_token_precheck(&raw_tok)
         .await
@@ -757,8 +757,8 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("consume token");
     let agent_resolved = client
-        .resolve_vg_uri_for_agent(
-            &VgUri::parse("vg://default/staging/prod/db-renamed#value").expect("uri"),
+        .resolve_vk_uri_for_agent(
+            &VkUri::parse("vk://default/staging/prod/db-renamed#value").expect("uri"),
             &raw_tok,
             None,
         )
@@ -787,7 +787,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect_err("consume after revoke must fail");
     assert!(
-        matches!(denied, vaelguard_client::ClientError::Forbidden),
+        matches!(denied, vaelkeep_client::ClientError::Forbidden),
         "got {denied:?}"
     );
     let pol_row = client
@@ -807,20 +807,20 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
 #[tokio::test]
 async fn config_json_validation_atomic_save_and_permissions() {
     let dir = canonical_tempdir().expect("tempdir");
-    let cfg_path = dir.path().join("vaelguard").join("config.json");
+    let cfg_path = dir.path().join("vaelkeep").join("config.json");
 
-    let mut cfg = VaelguardConfig {
+    let mut cfg = VaelkeepConfig {
         active_db: Some("personal".to_owned()),
         active_vault: Some("default".to_owned()),
         daemon_socket_dir: None,
         clipboard_ttl_secs: 45,
         idle_lock_secs: 600,
-        ..VaelguardConfig::default()
+        ..VaelkeepConfig::default()
     };
     cfg.databases.insert(
         "personal".to_owned(),
         DbProfile {
-            path: dir.path().join("personal.vgdb"),
+            path: dir.path().join("personal.vkdb"),
             default_vault: Some("default".to_owned()),
             litestream: false,
         },
@@ -855,7 +855,7 @@ async fn config_json_validation_atomic_save_and_permissions() {
 #[tokio::test]
 async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("hardware.vgdb");
+    let db_path = dir.path().join("hardware.vkdb");
     let pass = SecretBytes::from_slice(b"hw-slot-passphrase");
 
     let client = init_default(&db_path, "pw-only", &pass).await;
@@ -906,18 +906,18 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
     .await
     .expect_err("requiring FIDO2 on a password-only slot must fail");
     assert!(
-        matches!(denied, vaelguard_client::ClientError::AuthFailed),
+        matches!(denied, vaelkeep_client::ClientError::AuthFailed),
         "got {denied:?}"
     );
 
     // Software FIDO2 provider sanity (deterministic PRF, salt-sensitive).
     let fido =
-        vaelguard_client::SoftwareFido2Provider::new(vaelguard_core::KeyBytes::new([0x77; 32]));
+        vaelkeep_client::SoftwareFido2Provider::new(vaelkeep_core::KeyBytes::new([0x77; 32]));
     let salt = [0x9Au8; 32];
-    let prf1 = vaelguard_client::Fido2PrfProvider::evaluate_prf(&fido, b"cred-a", &salt)
+    let prf1 = vaelkeep_client::Fido2PrfProvider::evaluate_prf(&fido, b"cred-a", &salt)
         .await
         .expect("prf 1");
-    let prf2 = vaelguard_client::Fido2PrfProvider::evaluate_prf(&fido, b"cred-a", &salt)
+    let prf2 = vaelkeep_client::Fido2PrfProvider::evaluate_prf(&fido, b"cred-a", &salt)
         .await
         .expect("prf 2");
     assert_eq!(prf1.expose(), prf2.expose());
@@ -927,7 +927,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
 #[tokio::test]
 async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     let dir = canonical_tempdir().expect("tempdir");
-    let src_path = dir.path().join("src.vgdb");
+    let src_path = dir.path().join("src.vkdb");
     let pass = SecretBytes::from_slice(b"archive-pass-1");
     let src = init_plain(&src_path, "p", &pass).await;
 
@@ -954,33 +954,32 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
         Some("id_ed25519.pub".to_owned()),
         Some("text/plain".to_owned()),
         0,
-        b"ssh-ed25519 AAAAC3 test@vaelguard",
+        b"ssh-ed25519 AAAAC3 test@vaelkeep",
     )
     .await
     .expect("put attachment");
 
     // SSH fixture: PEM + derived public line from seal.
-    let ssh_body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
-        vaelguard_core::KeyUsage::Ssh,
+    let ssh_body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
+        vaelkeep_core::KeyUsage::Ssh,
         "t@h",
         false,
     )
     .expect("ssh keygen");
-    let vaelguard_core::KeyBodyFormat::Unified(material) = ssh_body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = ssh_body.format else {
         panic!("expected unified key material");
     };
-    let ssh_pem =
-        vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
-            .expect("ssh pem")
-            .to_string();
+    let ssh_pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+        .expect("ssh pem")
+        .to_string();
     let ssh_pub =
-        vaelguard_seal::derive_openssh_public_key_line(ssh_pem.as_bytes(), None, None, false)
+        vaelkeep_seal::derive_openssh_public_key_line(ssh_pem.as_bytes(), None, None, false)
             .expect("derive ssh public line");
 
     // 1. X25519 armored roundtrip (classic key, not hybrid PQ).
     let x25519_id = AgeKey::generate_x25519().expect("generate age x25519 key");
-    let x_out = dir.path().join("vault-x25519.vga.age");
+    let x_out = dir.path().join("vault-x25519.vka.age");
     export_vault_age(
         &src,
         &x_out,
@@ -993,7 +992,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     assert!(raw_exported.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----"));
 
     // 2. SSH recipient roundtrip.
-    let ssh_out = dir.path().join("vault-ssh.vga");
+    let ssh_out = dir.path().join("vault-ssh.vka");
     export_vault_age(
         &src,
         &ssh_out,
@@ -1005,7 +1004,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
 
     // 3. Passphrase roundtrip.
     let age_pass = SecretText::new("portable-age-passphrase");
-    let pw_out = dir.path().join("vault-pass.vga.age");
+    let pw_out = dir.path().join("vault-pass.vka.age");
     export_vault_age(
         &src,
         &pw_out,
@@ -1029,7 +1028,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     .into_iter()
     .enumerate()
     {
-        let target_db = dir.path().join(format!("import_{idx}.vgdb"));
+        let target_db = dir.path().join(format!("import_{idx}.vkdb"));
         let dst = init_plain(&target_db, "p", &pass).await;
         let report = import_vault_age(&dst, path, &identity, MergeStrategy::KeepBoth)
             .await
@@ -1062,7 +1061,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
             .reveal_secret_attachment(imported.id, atts[0].attachment_id)
             .await
             .expect("imported attachment payload");
-        assert_eq!(att_data.expose(), b"ssh-ed25519 AAAAC3 test@vaelguard");
+        assert_eq!(att_data.expose(), b"ssh-ed25519 AAAAC3 test@vaelkeep");
         assert!(
             !dst.list_icons().await.expect("icons").is_empty(),
             "custom icon must roundtrip (merge remaps the icon id)"
@@ -1079,34 +1078,34 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     )
     .expect_err("must reject work factor > 20");
     assert!(
-        matches!(err, vaelguard_client::ClientError::Age(_)),
+        matches!(err, vaelkeep_client::ClientError::Age(_)),
         "got {err:?}"
     );
 
-    // VGA2 encode/decode roundtrip + legacy VGA1 magic rejection.
-    let archive = build_vga2_archive_from_vault(&src)
+    // VKA2 encode/decode roundtrip + legacy VKA1 magic rejection.
+    let archive = build_vka2_archive_from_vault(&src)
         .await
-        .expect("build vga2");
-    let encoded = encode_vga2_archive(&archive).expect("encode vga2");
-    let decoded = decode_vga2_archive(&encoded).expect("decode vga2");
+        .expect("build vka2");
+    let encoded = encode_vka2_archive(&archive).expect("encode vka2");
+    let decoded = decode_vka2_archive(&encoded).expect("decode vka2");
     assert_eq!(decoded.secrets.len(), archive.secrets.len());
     let err =
-        decode_vga2_archive(b"VGA1\0.....................").expect_err("VGA1 must be rejected");
+        decode_vka2_archive(b"VKA1\0.....................").expect_err("VKA1 must be rejected");
     assert!(
-        matches!(err, vaelguard_client::ClientError::Decode),
+        matches!(err, vaelkeep_client::ClientError::Decode),
         "got {err:?}"
     );
     let mut mutated = (*encoded).clone();
-    mutated[0..4].copy_from_slice(b"VGA1");
-    let err2 = decode_vga2_archive(&mutated).expect_err("mutated VGA1 magic must be rejected");
+    mutated[0..4].copy_from_slice(b"VKA1");
+    let err2 = decode_vka2_archive(&mutated).expect_err("mutated VKA1 magic must be rejected");
     assert!(
-        matches!(err2, vaelguard_client::ClientError::Decode),
+        matches!(err2, vaelkeep_client::ClientError::Decode),
         "got {err2:?}"
     );
 }
 
 #[tokio::test]
-async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_path() {
+async fn merge_vkdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_path() {
     let dir = canonical_tempdir().expect("tempdir");
     let pass = SecretBytes::from_slice(b"merge-pw-123456");
 
@@ -1125,8 +1124,8 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
         MergeStrategy::PreferLocal,
         MergeStrategy::PreferIncoming,
     ] {
-        let local_db = dir.path().join(format!("local_{strategy:?}.vgdb"));
-        let incoming_db = dir.path().join(format!("incoming_{strategy:?}.vgdb"));
+        let local_db = dir.path().join(format!("local_{strategy:?}.vkdb"));
+        let incoming_db = dir.path().join(format!("incoming_{strategy:?}.vkdb"));
         let local = init_plain(&local_db, "p", &pass).await;
         let incoming = init_plain(&incoming_db, "p", &pass).await;
 
@@ -1165,9 +1164,9 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
             .await
             .expect("create incoming unicode secret");
 
-        let report = merge_vgdb(&local, &incoming, strategy)
+        let report = merge_vkdb(&local, &incoming, strategy)
             .await
-            .expect("merge_vgdb");
+            .expect("merge_vkdb");
 
         let primary = local
             .get_secret_by_key(&SecretKey::parse("shared/login").expect("key"))
@@ -1237,22 +1236,22 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
         assert!(audits.iter().any(|a| a.action == "vault.merge"));
     }
 
-    // merge_vga2_archive from a built archive into a fresh destination.
-    let dst_db = dir.path().join("merge_archive_dst.vgdb");
-    let src_db = dir.path().join("merge_archive_src.vgdb");
+    // merge_vka2_archive from a built archive into a fresh destination.
+    let dst_db = dir.path().join("merge_archive_dst.vkdb");
+    let src_db = dir.path().join("merge_archive_src.vkdb");
     let dst = init_plain(&dst_db, "p", &pass).await;
     let src = init_plain(&src_db, "p", &pass).await;
     src.create_secret(login_by_key("from/archive", b"archive-pw"))
         .await
         .expect("create archive src secret");
-    let archive = build_vga2_archive_from_vault(&src)
+    let archive = build_vka2_archive_from_vault(&src)
         .await
         .expect("build archive");
-    let encoded = encode_vga2_archive(&archive).expect("encode archive");
-    let decoded = decode_vga2_archive(&encoded).expect("decode archive");
-    merge_vga2_archive(&dst, &decoded, MergeStrategy::KeepBoth)
+    let encoded = encode_vka2_archive(&archive).expect("encode archive");
+    let decoded = decode_vka2_archive(&encoded).expect("decode archive");
+    merge_vka2_archive(&dst, &decoded, MergeStrategy::KeepBoth)
         .await
-        .expect("merge_vga2_archive");
+        .expect("merge_vka2_archive");
     let merged = dst
         .get_secret_by_key(&SecretKey::parse("from/archive").expect("key"))
         .await
@@ -1344,7 +1343,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
             .expect("chmod 0755");
     }
 
-    let src_db = dir.path().join("src.vgdb");
+    let src_db = dir.path().join("src.vkdb");
     let src = init_plain(&src_db, "pw", &pass).await;
     let mut hotp_login = login_by_key("otp/shared", b"new-pw");
     hotp_login.fields = vec![field(
@@ -1359,7 +1358,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
         .expect("create hotp login");
     let snap_v0 = hotp_item.row_version;
 
-    let export_file = export_dir.join("vault.vga.age");
+    let export_file = export_dir.join("vault.vka.age");
     let age_pass = SecretText::new("export-pass-123");
     export_vault_age(
         &src,
@@ -1446,15 +1445,15 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
         "snapshot restore must not rewind HOTP counter"
     );
 
-    // 4. Legacy VGA1 magic rejected by the VGA2 decoder.
-    let err = decode_vga2_archive(b"VGA1\0.....................").expect_err("VGA1 must fail");
+    // 4. Legacy VKA1 magic rejected by the VKA2 decoder.
+    let err = decode_vka2_archive(b"VKA1\0.....................").expect_err("VKA1 must fail");
     assert!(
-        matches!(err, vaelguard_client::ClientError::Decode),
+        matches!(err, vaelkeep_client::ClientError::Decode),
         "got {err:?}"
     );
 
     // 5. Importing the exported archive into a fresh dst works (PreferIncoming).
-    let dst_db = dir.path().join("dst.vgdb");
+    let dst_db = dir.path().join("dst.vkdb");
     let dst = init_plain(&dst_db, "pw", &pass).await;
     import_vault_age(
         &dst,
@@ -1492,14 +1491,14 @@ async fn milestone_l4_5a_client_hardening_regressions() {
     let dir = canonical_tempdir().expect("tempdir");
     let pass = SecretBytes::from_slice(b"l4-5a-strong-passphrase-2026");
 
-    // 2. VGDB1 backup_to refuses an existing destination.
-    let db_path = dir.path().join("hardening.vgdb");
+    // 2. VKDB1 backup_to refuses an existing destination.
+    let db_path = dir.path().join("hardening.vkdb");
     let client = init_default(&db_path, "pw-only", &pass).await;
     client
         .create_secret(login_by_key("notes/hardening", b"x"))
         .await
         .expect("create secret");
-    let dest = dir.path().join("backup.vgdb");
+    let dest = dir.path().join("backup.vkdb");
     std::fs::write(&dest, b"pre-existing").expect("pre-create dest");
     let err = client
         .backup_to(&dest)
@@ -1507,9 +1506,9 @@ async fn milestone_l4_5a_client_hardening_regressions() {
         .expect_err("backup_to must refuse existing dest");
     let _ = err;
 
-    // 3. generate_litestream_config on a corrupt (.vgdb-magic, truncated) file errs.
-    let corrupt = dir.path().join("corrupt.vgdb");
-    let mut bytes = b"VGDB1\0".to_vec();
+    // 3. generate_litestream_config on a corrupt (.vkdb-magic, truncated) file errs.
+    let corrupt = dir.path().join("corrupt.vkdb");
+    let mut bytes = b"VKDB1\0".to_vec();
     bytes.extend_from_slice(b"garbage-garbage");
     std::fs::write(&corrupt, &bytes).expect("write corrupt file");
     let err = generate_litestream_config(&corrupt, "s3://bucket/prefix")

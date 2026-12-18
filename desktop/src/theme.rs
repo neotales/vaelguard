@@ -1,6 +1,6 @@
-//! Token-driven OKLCH theme engine for `vaelguard-desktop`.
+//! Token-driven OKLCH theme engine for `vaelkeep-desktop`.
 //!
-//! Provides three built-in presets (**Vaelguard Dark**, **Vaelguard Light**, and
+//! Provides three built-in presets (**Vaelkeep Dark**, **Vaelkeep Light**, and
 //! **High Contrast**) derived from perceptual OKLCH tokens through [`rune::Theme::from_json`]
 //! and [`rune_kit::Kit::from_palette_focus`], plus graceful custom JSON theme loading.
 
@@ -26,14 +26,14 @@ impl ThemePreset {
     pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::HighContrast];
 
     /// Display labels for UI theme selectors.
-    pub const LABELS: [&'static str; 3] = ["Vaelguard Dark", "Vaelguard Light", "High Contrast"];
+    pub const LABELS: [&'static str; 3] = ["Vaelkeep Dark", "Vaelkeep Light", "High Contrast"];
 
     /// Human-readable preset name.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Dark => "Vaelguard Dark",
-            Self::Light => "Vaelguard Light",
+            Self::Dark => "Vaelkeep Dark",
+            Self::Light => "Vaelkeep Light",
             Self::HighContrast => "High Contrast",
         }
     }
@@ -42,8 +42,8 @@ impl ThemePreset {
     #[must_use]
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
-            "Vaelguard Dark" => Some(Self::Dark),
-            "Vaelguard Light" => Some(Self::Light),
+            "Vaelkeep Dark" => Some(Self::Dark),
+            "Vaelkeep Light" => Some(Self::Light),
             "High Contrast" => Some(Self::HighContrast),
             _ => None,
         }
@@ -137,7 +137,7 @@ struct OklchPresetTokens {
 }
 
 const DARK_TOKENS: OklchPresetTokens = OklchPresetTokens {
-    name: "Vaelguard Dark",
+    name: "Vaelkeep Dark",
     dark: true,
     high_contrast: false,
     bg: OklchSpec {
@@ -188,7 +188,7 @@ const DARK_TOKENS: OklchPresetTokens = OklchPresetTokens {
 };
 
 const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
-    name: "Vaelguard Light",
+    name: "Vaelkeep Light",
     dark: false,
     high_contrast: false,
     bg: OklchSpec {

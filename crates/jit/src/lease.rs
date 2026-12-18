@@ -87,7 +87,7 @@ pub fn credential_hash(secret: &[u8]) -> [u8; 32] {
 pub fn generate_username() -> Result<String, JitError> {
     let mut bytes = [0u8; 12];
     getrandom::fill(&mut bytes).map_err(|_| JitError::Crypto)?;
-    Ok(format!("vg_jit_{}", hex(&bytes)))
+    Ok(format!("vk_jit_{}", hex(&bytes)))
 }
 /// Generate a CSPRNG 32-byte base64url password, without padding.
 ///

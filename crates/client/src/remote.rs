@@ -1,8 +1,8 @@
-//! Async HTTP client for `vaelguard-server` supporting both browser-session+CSRF and API key auth.
+//! Async HTTP client for `vaelkeep-server` supporting both browser-session+CSRF and API key auth.
 //!
 //! Mark 2 surface: every route lives under `/api/v1/**` (plus `GET /health`,
 //! `GET /session`, and `POST /sign-in` from the hardened auth router) and every
-//! payload is a [`vaelguard_core::api`] DTO. Security properties are unchanged
+//! payload is a [`vaelkeep_core::api`] DTO. Security properties are unchanged
 //! from Mark 1: `rustls` with webpki roots, redirects disabled, session+CSRF
 //! or Bearer API-key authentication, redacted `Debug`, zeroized credentials.
 
@@ -17,7 +17,7 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     CapabilitiesDto, CertDetailDto, CertSummaryDto, CreateApiKeyRequestDto,
     CreateApiKeyResponseDto, CreateCertDto, CreateGrantDto, CreateGroupDto, CreateKeyDto,
     CreateSecretDto, CreateVaultDto, GrantDto, GroupDto, KeyDetailDto, KeySummaryDto,
@@ -29,10 +29,10 @@ use vaelguard_core::api::{
     SecretFieldDto, SecretSummaryDto, SecretTagDto, SecretVersionSummaryDto, SshSignRequestDto,
     SshSignResponseDto, SyncSeqResponseDto, SystemStatusDto, TemplateDto, UnlockRequestDto,
     UpdateCertDto, UpdateGroupDto, UpdateKeyDto, UpdateSecretDto, UpdateVaultDto, VaultDto,
-    VaultHealthDto, VgResolveRequest, VgResolveResponse, WireSecretText,
+    VaultHealthDto, VkResolveRequest, VkResolveResponse, WireSecretText,
 };
-use vaelguard_core::{
-    Id, MemberRole, MemberState, SecretBytes, SecretText, VgUri, parse_rfc3339_micros,
+use vaelkeep_core::{
+    Id, MemberRole, MemberState, SecretBytes, SecretText, VkUri, parse_rfc3339_micros,
 };
 use zeroize::Zeroizing;
 
@@ -72,7 +72,7 @@ impl fmt::Debug for RemoteAuth {
     }
 }
 
-/// Async HTTP client for a remote `vaelguard-server` instance.
+/// Async HTTP client for a remote `vaelkeep-server` instance.
 ///
 /// Uses `reqwest` with `rustls-tls-webpki-roots` and redirects disabled by default.
 #[derive(Clone)]
@@ -277,7 +277,7 @@ pub struct MemberShareSummaryDto {
     /// Target vault UUID.
     pub vault_id: Id,
     /// Target domain (`secret`, `cert`, or `key`).
-    pub domain: vaelguard_core::ShareDomain,
+    pub domain: vaelkeep_core::ShareDomain,
     /// Target item UUID.
     pub item_id: Id,
     /// Pinned item `row_version`.
@@ -381,7 +381,7 @@ pub struct SecretVersionDetailDto {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ListAttachmentsResponseDto {
     /// Attachment manifest entries.
-    pub attachments: Vec<vaelguard_core::api::AttachmentMetaDto>,
+    pub attachments: Vec<vaelkeep_core::api::AttachmentMetaDto>,
 }
 
 #[derive(Deserialize)]
@@ -1366,7 +1366,7 @@ impl RemoteClient {
     /// leaves the server.
     ///
     /// Prerequisite: `vault_id` must name a
-    /// `vaelguard_core::EncryptionMode::ServerSealed` vault. The server
+    /// `vaelkeep_core::EncryptionMode::ServerSealed` vault. The server
     /// cannot open or sign client-sealed (`ClientE2eeDouble`) material,
     /// so callers must not expect this route to succeed for such vaults.
     ///
@@ -1393,7 +1393,7 @@ impl RemoteClient {
     /// field reveal route.)
     ///
     /// Prerequisite: `vault_id` must name a
-    /// `vaelguard_core::EncryptionMode::ServerSealed` vault; this
+    /// `vaelkeep_core::EncryptionMode::ServerSealed` vault; this
     /// enumeration is the identity half of the server-side
     /// [`Self::ssh_sign`] prerequisite and must not be relied on for
     /// `ClientE2eeDouble` vaults.
@@ -1640,7 +1640,7 @@ impl RemoteClient {
         filename: Option<&str>,
         media_type: Option<&str>,
         data: &SecretBytes,
-    ) -> Result<vaelguard_core::api::AttachmentMetaDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::AttachmentMetaDto, ClientError> {
         #[derive(Serialize)]
         struct AttachmentUpload<'a> {
             name: &'a str,
@@ -1678,7 +1678,7 @@ impl RemoteClient {
         &self,
         vault_id: Id,
         secret_id: Id,
-    ) -> Result<Vec<vaelguard_core::api::AttachmentMetaDto>, ClientError> {
+    ) -> Result<Vec<vaelkeep_core::api::AttachmentMetaDto>, ClientError> {
         let resp: ListAttachmentsResponseDto = self
             .request_json(
                 Method::GET,
@@ -1698,7 +1698,7 @@ impl RemoteClient {
         vault_id: Id,
         secret_id: Id,
         attachment_id: Id,
-    ) -> Result<vaelguard_core::api::AttachmentMetaDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::AttachmentMetaDto, ClientError> {
         self.list_secret_attachments(vault_id, secret_id)
             .await?
             .into_iter()
@@ -1802,8 +1802,8 @@ impl RemoteClient {
         let req = UpdateSecretDto {
             expected_row_version,
             icon_id: match icon_id {
-                Some(icon) => vaelguard_core::PatchField::Set(icon.to_owned()),
-                None => vaelguard_core::PatchField::Clear,
+                Some(icon) => vaelkeep_core::PatchField::Set(icon.to_owned()),
+                None => vaelkeep_core::PatchField::Clear,
             },
             ..UpdateSecretDto::default()
         };
@@ -2146,7 +2146,7 @@ impl RemoteClient {
             .to_ascii_lowercase();
         if content_type.contains("image/png") {
             let bytes = resp.bytes().await.map_err(|_| ClientError::Transport)?;
-            let normalized = vaelguard_core::validate_and_normalize_icon(&bytes)
+            let normalized = vaelkeep_core::validate_and_normalize_icon(&bytes)
                 .map_err(|_| ClientError::Decode)?;
             let mut sha_hex = String::with_capacity(64);
             for b in normalized.sha256 {
@@ -2436,8 +2436,8 @@ impl RemoteClient {
             .await
     }
 
-    /// Resolve a `vg://<vault>/<key>[#<selector>]` or
-    /// `vg://~<mount>/<key>[#<selector>]` URI via `POST /api/v1/vg/resolve`.
+    /// Resolve a `vk://<vault>/<key>[#<selector>]` or
+    /// `vk://~<mount>/<key>[#<selector>]` URI via `POST /api/v1/vk/resolve`.
     ///
     /// The server canonicalizes the selector through the pinned template
     /// before policy evaluation, so `#<alias>` forms resolve identically to
@@ -2449,12 +2449,12 @@ impl RemoteClient {
     /// # Errors
     /// Returns [`ClientError`] if the target is missing, disabled, expired,
     /// denied, or transport/decode fails.
-    pub async fn resolve_vg_uri(&self, uri: &VgUri) -> Result<SecretBytes, ClientError> {
-        let req = VgResolveRequest {
+    pub async fn resolve_vk_uri(&self, uri: &VkUri) -> Result<SecretBytes, ClientError> {
+        let req = VkResolveRequest {
             uri: uri.as_str().to_owned(),
         };
-        let resolved: VgResolveResponse = self
-            .request_json(Method::POST, "/api/v1/vg/resolve", Some(&req))
+        let resolved: VkResolveResponse = self
+            .request_json(Method::POST, "/api/v1/vk/resolve", Some(&req))
             .await?;
         if let Some(bytes) = resolved.value_bytes {
             return Ok(bytes.into_inner());
@@ -2661,9 +2661,9 @@ fn encode_path_segment(raw: &str) -> Result<String, ClientError> {
     Ok(out)
 }
 
-fn micros_now() -> Result<vaelguard_core::Timestamp, ClientError> {
-    Ok(vaelguard_core::floor_micros(
-        vaelguard_core::Timestamp::now_utc(),
+fn micros_now() -> Result<vaelkeep_core::Timestamp, ClientError> {
+    Ok(vaelkeep_core::floor_micros(
+        vaelkeep_core::Timestamp::now_utc(),
     )?)
 }
 

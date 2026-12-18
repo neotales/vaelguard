@@ -1,8 +1,8 @@
 //! DB-agnostic Rust schema definitions for the clean-slate Mark 2 vault.
 //!
-//! This module is the single source of truth for `vaelguard`'s vault DDL
+//! This module is the single source of truth for `vaelkeep`'s vault DDL
 //! across SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and
-//! Cloudflare D1 (`vaelguard-vault/mark2`, `schema_family = 'vgmk2'`,
+//! Cloudflare D1 (`vaelkeep-vault/mark2`, `schema_family = 'vkmk2'`,
 //! `schema_version = 1`). No `vault_*` table carries a hard SQL foreign key
 //! into `auth_*`, keeping single-DB and split-DB deployments identical
 //! across every provider.
@@ -14,7 +14,7 @@
 //! is the single-instance multi-vault server layout and additionally
 //! carries the member/sharing, access-policy, PKI/SSH-CA, JIT, and wrapping
 //! tables consolidated from the former additive extensions. Agent policy
-//! and token tables are shared: local `.vgdb` files carry them for the
+//! and token tables are shared: local `.vkdb` files carry them for the
 //! local daemon's `AgentExec` path as well as the server.
 
 use neotales_dbapi::Dialect;
@@ -28,7 +28,7 @@ use crate::schema::{CheckExpr, ColumnDef, OnDelete, TableBlueprint};
 /// and the server refuses `local_sqlite` databases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StoreFormat {
-    /// Strictly one vault per local SQLite database (`.vgdb` / CLI /
+    /// Strictly one vault per local SQLite database (`.vkdb` / CLI /
     /// desktop / local `ssh-agent`).
     LocalSqlite,
     /// Single-instance multi-vault server deployment (one `vault_scope`,
@@ -300,7 +300,7 @@ pub fn render_vault_schema(dialect: Dialect, format: StoreFormat) -> Option<Stri
 }
 
 /// Render the singleton `vault_meta` bootstrap `INSERT` for `dialect` and
-/// `format` (`schema_family = 'vgmk2'`, `schema_version = 1`,
+/// `format` (`schema_family = 'vkmk2'`, `schema_version = 1`,
 /// `min_reader_version = 1`).
 ///
 /// Returns `None` (fail-closed, emitting no SQL) when `dialect` is not in
@@ -317,7 +317,7 @@ pub fn render_vault_meta_seed(dialect: Dialect, format: StoreFormat) -> Option<S
     };
     Some(format!(
         "INSERT INTO {table} (singleton, schema_family, schema_version, min_reader_version, store_format, updated_at)\n\
-         VALUES (1, 'vgmk2', 1, 1, '{}', 0);",
+         VALUES (1, 'vkmk2', 1, 1, '{}', 0);",
         format.as_str()
     ))
 }
@@ -390,8 +390,8 @@ fn vault_meta_bp() -> TableBlueprint {
         .column(
             TableBlueprint::string("schema_family", 16)
                 .not_null()
-                .default_raw("'vgmk2'")
-                .check("schema_family = 'vgmk2'"),
+                .default_raw("'vkmk2'")
+                .check("schema_family = 'vkmk2'"),
         )
         .column(
             TableBlueprint::bigint("schema_version")
@@ -1758,7 +1758,7 @@ mod tests {
         let seed = render_vault_meta_seed(Dialect::Postgres, StoreFormat::LocalSqlite)
             .expect("portable dialect renders");
         assert!(seed.contains("INSERT INTO public.vault_meta"), "{seed}");
-        assert!(seed.contains("'vgmk2', 1, 1, 'local_sqlite', 0"), "{seed}");
+        assert!(seed.contains("'vkmk2', 1, 1, 'local_sqlite', 0"), "{seed}");
         let seed = render_vault_meta_seed(Dialect::Sqlite, StoreFormat::RemoteServer)
             .expect("portable dialect renders");
         assert!(seed.contains("'remote_server'"), "{seed}");

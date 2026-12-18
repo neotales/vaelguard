@@ -1,4 +1,4 @@
-//! Agent policies/tokens (`vgc_*`) and agent-scoped `vg://` resolution.
+//! Agent policies/tokens (`vkc_*`) and agent-scoped `vk://` resolution.
 //!
 //! Token verification is delegated to the store's atomic consume transaction
 //! (hash check + bound-policy evaluation + `used_count` increment + audit in
@@ -8,9 +8,9 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
-use vaelguard_core::{
+use vaelkeep_core::{
     AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult, GrantEffect, Id, KeyBytes,
-    SecretBytes, SecretText, StoreError, VaultAgentPolicy, VaultAgentToken, VaultStore, VgUri,
+    SecretBytes, SecretText, StoreError, VaultAgentPolicy, VaultAgentToken, VaultStore, VkUri,
     validate_token_prefix,
 };
 use zeroize::Zeroizing;
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 use super::{LocalVaultClient, now_micros};
 use crate::error::ClientError;
 
-/// Parse and hash a raw `vgc_*` agent token, returning `(token_prefix, sha256_hash)`.
+/// Parse and hash a raw `vkc_*` agent token, returning `(token_prefix, sha256_hash)`.
 ///
 /// # Errors
 /// Returns [`ClientError::Forbidden`] if the structure is malformed.
@@ -27,7 +27,7 @@ pub fn parse_and_hash_agent_token(
     raw_token: &SecretText,
 ) -> Result<(String, KeyBytes), ClientError> {
     let bytes = raw_token.as_bytes();
-    if bytes.len() < 18 || !bytes.starts_with(b"vgc_") || bytes[16] != b'_' {
+    if bytes.len() < 18 || !bytes.starts_with(b"vkc_") || bytes[16] != b'_' {
         return Err(ClientError::Forbidden);
     }
     let prefix = std::str::from_utf8(&bytes[..16])
@@ -57,7 +57,7 @@ impl LocalVaultClient {
         if policy.scope_id != self.scope_id || policy.vault_id != self.vault_id {
             return Err(ClientError::InvalidInput("policy scope/vault mismatch"));
         }
-        vaelguard_core::validate_agent_policy(policy)?;
+        vaelkeep_core::validate_agent_policy(policy)?;
         let now = now_micros()?;
         let audit = self.make_audit(
             Some(self.vault_id),
@@ -118,7 +118,7 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Issue a new `vgc_*` agent token bound to `1..=32` policies, returning
+    /// Issue a new `vkc_*` agent token bound to `1..=32` policies, returning
     /// the raw token once; only its prefix and SHA-256 hash are stored.
     ///
     /// # Errors
@@ -127,7 +127,7 @@ impl LocalVaultClient {
         &self,
         label: &str,
         policy_ids: &[Id],
-        expires_at: Option<vaelguard_core::Timestamp>,
+        expires_at: Option<vaelkeep_core::Timestamp>,
         max_uses: Option<u64>,
     ) -> Result<(VaultAgentToken, SecretText), ClientError> {
         let _ = self.require_mk()?;
@@ -154,13 +154,13 @@ impl LocalVaultClient {
         let secret_tail = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_raw));
 
         let mut full = Zeroizing::new(String::with_capacity(4 + 12 + 1 + 43));
-        full.push_str("vgc_");
+        full.push_str("vkc_");
         full.push_str(&prefix_tail);
         full.push('_');
         full.push_str(&secret_tail);
         let raw_token = SecretText::from_utf8(full.as_bytes())
             .map_err(|_| ClientError::InvalidInput("token utf8 failure"))?;
-        let token_prefix = format!("vgc_{prefix_tail}");
+        let token_prefix = format!("vkc_{prefix_tail}");
         let token_hash = KeyBytes::new(Sha256::digest(raw_token.as_bytes()).into());
 
         let now = now_micros()?;
@@ -341,7 +341,7 @@ impl LocalVaultClient {
             .map_err(map_deny)
     }
 
-    /// Resolve a `vg://` URI for an agent token: consume one `ReadSecret` use
+    /// Resolve a `vk://` URI for an agent token: consume one `ReadSecret` use
     /// (or `UseSecret` when `command` is supplied) against the canonical
     /// selector, enforcing bound `VaultAgentPolicy` rules (group/path/tag/
     /// allowed-field/can_use/can_reveal) inside the store transaction, then
@@ -352,16 +352,16 @@ impl LocalVaultClient {
     /// # Errors
     /// Returns [`ClientError::Forbidden`] on policy denial, or [`ClientError`]
     /// on lock/not-found/seal failure.
-    pub async fn resolve_vg_uri_for_agent(
+    pub async fn resolve_vk_uri_for_agent(
         &self,
-        uri: &VgUri,
+        uri: &VkUri,
         raw_token: &SecretText,
         command: Option<&str>,
     ) -> Result<SecretBytes, ClientError> {
         let _ = self.require_mk()?;
         let slug = match uri.authority() {
-            vaelguard_core::VgAuthority::Vault(s) => s.as_str().to_owned(),
-            vaelguard_core::VgAuthority::Mount(_) => {
+            vaelkeep_core::VkAuthority::Vault(s) => s.as_str().to_owned(),
+            vaelkeep_core::VkAuthority::Mount(_) => {
                 return Err(ClientError::Unsupported(
                     "remote mount URIs are not supported by a local vault",
                 ));
@@ -382,11 +382,11 @@ impl LocalVaultClient {
             .template_for(&secret.secret_type, secret.template_revision)
             .await?;
         let fields = self.list_secret_fields(secret.id).await?;
-        let custom_keys: Vec<vaelguard_core::FieldKey> =
+        let custom_keys: Vec<vaelkeep_core::FieldKey> =
             fields.iter().map(|f| f.field_key.clone()).collect();
-        let canonical = vaelguard_core::resolve_selector(&template, uri.selector(), &custom_keys)
+        let canonical = vaelkeep_core::resolve_selector(&template, uri.selector(), &custom_keys)
             .map_err(|_| ClientError::NotFound)?;
-        if matches!(canonical, vaelguard_core::CanonicalSelector::Attachment(_)) {
+        if matches!(canonical, vaelkeep_core::CanonicalSelector::Attachment(_)) {
             return Err(ClientError::Forbidden);
         }
         let field_name = canonical.to_string();
@@ -408,6 +408,6 @@ impl LocalVaultClient {
             return Err(ClientError::Forbidden);
         }
         // Policy allowed: decrypt the canonical target locally.
-        self.resolve_vg_uri(uri).await
+        self.resolve_vk_uri(uri).await
     }
 }

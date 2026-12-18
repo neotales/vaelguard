@@ -3,7 +3,7 @@
 
 use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update};
 use sha2::{Digest, Sha256};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, FieldKey, FieldStorage, FieldTypeHint, Id, MAX_FIELDS_PER_SECRET,
     StatefulFieldAdvanceRequest, StoreError, Timestamp, VaultAuditInput, VaultSecretField,
     VaultSecretTag, VaultSecretVersionField,
@@ -250,7 +250,7 @@ pub(crate) fn merge_sealed_stub(
 
 /// Validate incoming fields against the pinned template's reserved/alias sets.
 pub(crate) fn check_fields_against_template(
-    template: &vaelguard_core::SecretTemplateManifest,
+    template: &vaelkeep_core::SecretTemplateManifest,
     fields: &[VaultSecretField],
 ) -> Result<(), StoreError> {
     for field in fields {
@@ -259,7 +259,7 @@ pub(crate) fn check_fields_against_template(
             return Err(StoreError::Invalid);
         }
         if let Some(def) = template.field(key)
-            && def.target != vaelguard_core::TemplateFieldTarget::Custom
+            && def.target != vaelkeep_core::TemplateFieldTarget::Custom
         {
             return Err(StoreError::Invalid);
         }
@@ -681,9 +681,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         tag_key: &str,
         tag_value: Option<&str>,
     ) -> Result<Vec<Id>, StoreError> {
-        vaelguard_core::validate_tag_key(tag_key)?;
+        vaelkeep_core::validate_tag_key(tag_key)?;
         if let Some(value) = tag_value {
-            vaelguard_core::validate_tag_value(value)?;
+            vaelkeep_core::validate_tag_value(value)?;
         }
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;

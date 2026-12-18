@@ -6,7 +6,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use vaelguard_import_kdbx::{
+use vaelkeep_import_kdbx::{
     KdbxAttachment, KdbxBundle, KdbxCredentialsInput, KdbxCustomField, KdbxEntry, KdbxFieldValue,
     KdbxImportError, KdbxItemKind, KdbxMark2Tag, KdbxOtp, KdbxOtpAlgorithm, KdbxOtpKind,
     KdbxSecretType, REDACTED, SecretBytes, SecretText, convert_tags_to_mark2, export_bytes,

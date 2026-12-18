@@ -89,7 +89,7 @@ fn is_versioned_interpreter(stem: &str, base: &str) -> bool {
 
 /// Requested capability evaluated against [`VaultAgentPolicy`] rules.
 ///
-/// `UseSecret` (`vg x`) NEVER implies `ReadSecret` (`reveal`).
+/// `UseSecret` (`vk x`) NEVER implies `ReadSecret` (`reveal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentCapability {
     /// Inject secret into an allowlisted child command without revealing plaintext (`can_use`).
@@ -907,7 +907,7 @@ mod tests {
             scope_id,
             vault_id,
             label: "tok".to_owned(),
-            token_prefix: "vgc_test".to_owned(),
+            token_prefix: "vkc_test".to_owned(),
             token_hash: crate::KeyBytes::new([0u8; 32]),
             policy_ids: vec![policy_id],
             expires_at: None,

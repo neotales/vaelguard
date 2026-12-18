@@ -1,5 +1,5 @@
-//! Shared `vg://<vault>/<key>[#<selector>]` field extraction from decoded Mark 2
-//! [`Vgpm2Payload`] bodies and revealed local secrets.
+//! Shared `vk://<vault>/<key>[#<selector>]` field extraction from decoded Mark 2
+//! [`Vkpm2Payload`] bodies and revealed local secrets.
 //!
 //! Mark 2 secrets are KV items: the primary sealed `value` is the default
 //! target, and `#selector` addressing resolves through the pinned template
@@ -7,36 +7,36 @@
 //! This module only extracts from already-decoded bodies; canonical-target
 //! resolution and template alias handling live in the local client.
 
-use vaelguard_core::{
-    KeyBody, KeyBodyFormat, KeyVisibility, SecretBytes, SshPrivateKey, Vgpm2Payload,
+use vaelkeep_core::{
+    KeyBody, KeyBodyFormat, KeyVisibility, SecretBytes, SshPrivateKey, Vkpm2Payload,
 };
 
 use crate::error::ClientError;
 use crate::local::RevealedLocalSecret;
 
-/// Extract the requested field (or the primary value) from a decoded [`Vgpm2Payload`].
+/// Extract the requested field (or the primary value) from a decoded [`Vkpm2Payload`].
 ///
 /// # Errors
 /// Returns [`ClientError::NotFound`] when the requested field is absent and
 /// [`ClientError::InvalidInput`] when the payload kind cannot serve it.
-pub fn extract_vg_field_from_payload(
-    payload: Vgpm2Payload,
+pub fn extract_vk_field_from_payload(
+    payload: Vkpm2Payload,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
     match payload {
-        Vgpm2Payload::Value(bytes) => match field {
+        Vkpm2Payload::Value(bytes) => match field {
             None | Some("value") => Ok(bytes),
             Some(_) => Err(ClientError::NotFound),
         },
-        Vgpm2Payload::Notes(text) => match field {
+        Vkpm2Payload::Notes(text) => match field {
             None | Some("notes") => Ok(SecretBytes::from_slice(text.as_bytes())),
             Some(_) => Err(ClientError::NotFound),
         },
-        Vgpm2Payload::Field(text) => match field {
+        Vkpm2Payload::Field(text) => match field {
             None => Ok(SecretBytes::from_slice(text.as_bytes())),
             Some(_) => Err(ClientError::NotFound),
         },
-        Vgpm2Payload::Certificate(body) => {
+        Vkpm2Payload::Certificate(body) => {
             if field.is_some() {
                 return Err(ClientError::InvalidInput(
                     "certificate URI must not specify #field",
@@ -44,7 +44,7 @@ pub fn extract_vg_field_from_payload(
             }
             Ok(SecretBytes::from_slice(&body.leaf))
         }
-        Vgpm2Payload::Key(body) => extract_key_field(body, field),
+        Vkpm2Payload::Key(body) => extract_key_field(body, field),
     }
 }
 
@@ -113,7 +113,7 @@ fn extract_key_field(k: KeyBody, field: Option<&str>) -> Result<SecretBytes, Cli
 /// Returns [`ClientError::NotFound`] when the target is absent — never an
 /// empty fallback to the primary value.
 #[allow(dead_code)]
-pub(crate) fn extract_vg_field_from_revealed(
+pub(crate) fn extract_vk_field_from_revealed(
     revealed: &RevealedLocalSecret,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {

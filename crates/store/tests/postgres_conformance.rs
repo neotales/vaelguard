@@ -1,8 +1,8 @@
-//! Integration and conformance suite for `vaelguard-store` with PostgreSQL.
+//! Integration and conformance suite for `vaelkeep-store` with PostgreSQL.
 //!
 //! Run against a live PostgreSQL 17 instance by setting
-//! `VAELGUARD_TEST_POSTGRES_URL`, e.g.:
-//! `VAELGUARD_TEST_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:15432/vaelguard_test?sslmode=disable cargo test -p vaelguard-store --features postgres --test postgres_conformance -- --ignored`
+//! `VAELKEEP_TEST_POSTGRES_URL`, e.g.:
+//! `VAELKEEP_TEST_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:15432/vaelkeep_test?sslmode=disable cargo test -p vaelkeep-store --features postgres --test postgres_conformance -- --ignored`
 //! A loopback URL without `sslmode` gets `?sslmode=disable` appended so the
 //! ephemeral test container (plaintext loopback) is reachable.
 
@@ -12,8 +12,8 @@ mod shared;
 use std::sync::Arc;
 
 use neotales_dbapi::{Dialect, Pool as _, QueryOptions};
-use vaelguard_core::{ActorKind, AuditOutcome, Id, StoreFormat, VaultAuditInput, VaultStore};
-use vaelguard_store::postgres::{
+use vaelkeep_core::{ActorKind, AuditOutcome, Id, StoreFormat, VaultAuditInput, VaultStore};
+use vaelkeep_store::postgres::{
     OpenOptions, PostgresVaultStore, connect_postgres_url, open_url, open_with_pool,
 };
 
@@ -24,10 +24,10 @@ impl shared::ResealKekStore for PostgresVaultStore {
         scope_id: Id,
         vault_id: Id,
         old_key_id: Id,
-        replacements: &[vaelguard_store::DekEpochReseal],
-        now: vaelguard_core::Timestamp,
-        audit: Option<vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, vaelguard_core::StoreError> {
+        replacements: &[vaelkeep_store::DekEpochReseal],
+        now: vaelkeep_core::Timestamp,
+        audit: Option<vaelkeep_core::VaultAuditInput>,
+    ) -> Result<u64, vaelkeep_core::StoreError> {
         self.apply_dek_epoch_reseal_batch(scope_id, vault_id, old_key_id, replacements, now, audit)
             .await
     }
@@ -36,16 +36,16 @@ impl shared::ResealKekStore for PostgresVaultStore {
         &self,
         scope_id: Id,
         kek_id: &str,
-        plan: &vaelguard_store::ext::kek::KekRewrap,
-        wrapped: &[vaelguard_store::ext::kek::WrappedResponseRewrap],
-        now: vaelguard_core::Timestamp,
-        audit: vaelguard_core::VaultAuditInput,
-    ) -> Result<u64, vaelguard_store::ext::kek::KekRewrapError> {
+        plan: &vaelkeep_store::ext::kek::KekRewrap,
+        wrapped: &[vaelkeep_store::ext::kek::WrappedResponseRewrap],
+        now: vaelkeep_core::Timestamp,
+        audit: vaelkeep_core::VaultAuditInput,
+    ) -> Result<u64, vaelkeep_store::ext::kek::KekRewrapError> {
         self.rewrap_all_server_kek_with_wrapped(scope_id, kek_id, plan, wrapped, now, audit)
             .await
     }
 
-    async fn kek_barrier(&self) -> Result<(), vaelguard_core::StoreError> {
+    async fn kek_barrier(&self) -> Result<(), vaelkeep_core::StoreError> {
         self.kek_recovery_barrier().await
     }
 }
@@ -53,7 +53,7 @@ use vaelx_auth_core::{AuthStore, User};
 use vaelx_auth_store_postgres::{PostgresStore as AuthPostgresStore, migrate as migrate_auth};
 
 fn test_postgres_url() -> Option<String> {
-    let raw = std::env::var("VAELGUARD_TEST_POSTGRES_URL")
+    let raw = std::env::var("VAELKEEP_TEST_POSTGRES_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())?;
     let trimmed = raw.trim();
@@ -79,7 +79,7 @@ async fn reset_public_schema(url: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires live PostgreSQL 17 via VAELGUARD_TEST_POSTGRES_URL"]
+#[ignore = "requires live PostgreSQL 17 via VAELKEEP_TEST_POSTGRES_URL"]
 async fn postgres_conformance_and_concurrent_audit() {
     let Some(url) = test_postgres_url() else {
         return;

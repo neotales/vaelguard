@@ -1,10 +1,10 @@
-//! Explicit server-side `vg://` external secret backend adapter trait, registry, and
-//! anti-confused-deputy resolver (`GET /api/v1/backends`, `POST /api/v1/vg/resolve`).
+//! Explicit server-side `vk://` external secret backend adapter trait, registry, and
+//! anti-confused-deputy resolver (`GET /api/v1/backends`, `POST /api/v1/vk/resolve`).
 //!
 //! Security invariants:
 //! - Backends are configured ONLY from server-side [`crate::config::ExternalBackendSettings`] —
 //!   clients can NEVER supply arbitrary upstream URLs or backend credentials.
-//! - Canonical `vg://` URI parsing (`vaelguard_core::VgUri::parse`) and RBAC/scope
+//! - Canonical `vk://` URI parsing (`vaelkeep_core::VkUri::parse`) and RBAC/scope
 //!   authorization (`vault:reveal` + admin/vault grant check) run BEFORE any backend dispatch.
 //! - [`HttpJsonBackend`] enforces HTTPS-only non-loopback validation, zero redirects, bounded
 //!   response size, and holds bearer tokens inside [`Zeroizing`].
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
-use vaelguard_core::VaultSlug;
+use vaelkeep_core::VaultSlug;
 use zeroize::Zeroizing;
 
 use crate::config::{ExternalBackendSettings, validate_outbound_url};
@@ -27,7 +27,7 @@ use crate::config::{ExternalBackendSettings, validate_outbound_url};
 pub fn parse_http_secret_response(bytes: &[u8]) -> Result<Zeroizing<String>, BackendError> {
     #[derive(serde::Deserialize)]
     struct SecretResponse {
-        value: vaelguard_core::api::WireSecretText,
+        value: vaelkeep_core::api::WireSecretText,
     }
     if bytes.len() > 256 * 1024 {
         return Err(BackendError::Unavailable);
@@ -51,7 +51,7 @@ pub enum BackendError {
 /// Non-secret summary of a configured external backend returned by `GET /api/v1/backends`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct BackendSummaryDto {
-    /// Logical backend slug mounted under `vg://<name>/<path>`.
+    /// Logical backend slug mounted under `vk://<name>/<path>`.
     pub name: String,
     /// Adapter kind (`"memory"`, `"http_json"`, or `"neotales_vaults"`).
     pub kind: String,
@@ -63,7 +63,7 @@ pub struct BackendSummaryDto {
     pub supports_kdbx_blob: bool,
 }
 
-/// Pluggable external secret backend mounted behind `vg://<backend_name>/<secret_path>`.
+/// Pluggable external secret backend mounted behind `vk://<backend_name>/<secret_path>`.
 #[async_trait]
 pub trait ExternalSecretBackend: Send + Sync {
     /// Canonical lowercase backend slug.
@@ -106,7 +106,7 @@ struct ConfiguredRemoteBackend {
     name: String,
     kind: String,
     allow_writes: bool,
-    store: Option<Arc<dyn vaelguard_remote::RemoteStore>>,
+    store: Option<Arc<dyn vaelkeep_remote::RemoteStore>>,
 }
 
 #[async_trait]
@@ -133,11 +133,11 @@ impl ExternalSecretBackend for ConfiguredRemoteBackend {
         }
         let store = self.store.as_ref().ok_or(BackendError::Unavailable)?;
         store
-            .reveal(vaelguard_remote::RemoteKind::Secret, path)
+            .reveal(vaelkeep_remote::RemoteKind::Secret, path)
             .await
             .map_err(|e| match e {
-                vaelguard_remote::RemoteError::NotFound => BackendError::NotFound,
-                vaelguard_remote::RemoteError::Invalid => BackendError::Invalid,
+                vaelkeep_remote::RemoteError::NotFound => BackendError::NotFound,
+                vaelkeep_remote::RemoteError::Invalid => BackendError::Invalid,
                 _ => BackendError::Unavailable,
             })
     }
@@ -221,7 +221,7 @@ impl HttpJsonBackend {
             .as_deref()
             .ok_or_else(|| format!("backend '{}' requires endpoint_url", cfg.name))?;
         validate_outbound_url(raw_url, "backend endpoint_url")?;
-        vaelguard_remote::object_store::validate_url(raw_url, cfg.allow_http_loopback)
+        vaelkeep_remote::object_store::validate_url(raw_url, cfg.allow_http_loopback)
             .map_err(|_| "invalid backend endpoint".to_owned())?;
         // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
         #[allow(deprecated)]
@@ -256,7 +256,7 @@ impl ExternalSecretBackend for HttpJsonBackend {
         path: &str,
         field: Option<&str>,
     ) -> Result<Zeroizing<String>, BackendError> {
-        vaelguard_remote::validate_path(path).map_err(|_| BackendError::Invalid)?;
+        vaelkeep_remote::validate_path(path).map_err(|_| BackendError::Invalid)?;
         let mut target = url::Url::parse(&self.endpoint_base).map_err(|_| BackendError::Invalid)?;
         target
             .path_segments_mut()
@@ -300,7 +300,7 @@ impl ExternalSecretBackend for HttpJsonBackend {
 }
 
 /// Standalone adapter bridging any [`neotales_vaults::Client`] / [`neotales_vaults::Driver`]
-/// into `vaelguard`'s server-side `vg://<name>/<path>` external backend registry.
+/// into `vaelkeep`'s server-side `vk://<name>/<path>` external backend registry.
 ///
 /// Synchronous `neotales-vaults` reads execute on Tokio's blocking pool with a 10 s ceiling
 /// and a 256 KiB payload bound, and provider errors are normalized into [`BackendError`] so
@@ -321,7 +321,7 @@ impl std::fmt::Debug for NeotalesVaultsBackend {
 }
 
 impl NeotalesVaultsBackend {
-    /// Wrap an existing [`neotales_vaults::Client`] under canonical `vg://<name>/...` slug.
+    /// Wrap an existing [`neotales_vaults::Client`] under canonical `vk://<name>/...` slug.
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -434,7 +434,7 @@ impl ExternalSecretBackend for NeotalesVaultsBackend {
     }
 }
 
-/// Explicit server-side allowlist of external secret backends behind `vg://`.
+/// Explicit server-side allowlist of external secret backends behind `vk://`.
 #[derive(Clone, Default)]
 pub struct BackendRegistry {
     backends: BTreeMap<String, Arc<dyn ExternalSecretBackend>>,

@@ -9,8 +9,8 @@ use neotales_dbapi::query::prelude::{Expr, Insert, Query, Select, Update, col};
 use neotales_dbapi::{DbType, Dialect, Pool, QueryOptions, Row, TxOptions, Value};
 use serde::{Serialize, Serializer};
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, VaultSlug, validate_uuid_v7};
-use vaelguard_jit::TargetConfig;
+use vaelkeep_core::{Id, StoreError, StoreFormat, Timestamp, VaultSlug, validate_uuid_v7};
+use vaelkeep_jit::TargetConfig;
 
 trait Field: Sized {
     fn bind(&self) -> Result<Expr, StoreError>;
@@ -34,7 +34,7 @@ fn id(v: Id) -> Expr {
 }
 fn ts(v: Timestamp) -> Result<Expr, StoreError> {
     Ok(Expr::Param(Value::I64(
-        vaelguard_core::timestamp_to_unix_micros(v)?,
+        vaelkeep_core::timestamp_to_unix_micros(v)?,
     )))
 }
 fn num(v: u64) -> Result<Expr, StoreError> {
@@ -103,13 +103,13 @@ field!(
     }
 );
 fn serialize_ts<S: Serializer>(v: &Timestamp, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&vaelguard_core::format_rfc3339_micros(*v).map_err(serde::ser::Error::custom)?)
+    s.serialize_str(&vaelkeep_core::format_rfc3339_micros(*v).map_err(serde::ser::Error::custom)?)
 }
 #[allow(clippy::ref_option)]
 fn serialize_opt_ts<S: Serializer>(v: &Option<Timestamp>, s: S) -> Result<S::Ok, S::Error> {
     match v {
         Some(v) => s.serialize_some(
-            &vaelguard_core::format_rfc3339_micros(*v).map_err(serde::ser::Error::custom)?,
+            &vaelkeep_core::format_rfc3339_micros(*v).map_err(serde::ser::Error::custom)?,
         ),
         None => s.serialize_none(),
     }
@@ -692,7 +692,7 @@ mod tests {
     #[test]
     fn metadata_insert_bindings_are_native_in_seven_dialects() {
         let scope_id = Id::now_v7();
-        let now = vaelguard_core::floor_micros(Timestamp::now_utc()).unwrap();
+        let now = vaelkeep_core::floor_micros(Timestamp::now_utc()).unwrap();
         let target = JitTarget {
             id:Id::now_v7(),scope_id,name:"postgres".into(),target_kind:"postgres".into(),
             config_json:r#"{"max_ttl_secs":3600,"provider":{"kind":"postgres","config":{"endpoint_id":"appdb","database":"appdb","grant_roles":["readonly"]}}}"#.into(),
@@ -722,7 +722,7 @@ mod tests {
             endpoint_fingerprint: Some([1; 32]),
             principal_kind: "user".into(),
             principal_id: request.requester_id,
-            external_username: "vg_jit_0123456789abcdef01234567".into(),
+            external_username: "vk_jit_0123456789abcdef01234567".into(),
             lease_kind: "postgres".into(),
             ssh_ca_id: None,
             ssh_cert_serial: None,
@@ -734,7 +734,7 @@ mod tests {
             updated_at: now,
             row_version: 0,
         };
-        for dialect in vaelguard_migrations::PORTABLE_DIALECTS {
+        for dialect in vaelkeep_migrations::PORTABLE_DIALECTS {
             for insert in [
                 target.insert().unwrap(),
                 request.insert().unwrap(),

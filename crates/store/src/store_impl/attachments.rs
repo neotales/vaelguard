@@ -2,7 +2,7 @@
 //! deduplicated blobs keyed by `seal_id`).
 
 use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update};
-use vaelguard_core::{
+use vaelkeep_core::{
     AttachmentKey, ChangeEntityKind, ChangeOp, Id, MAX_ATTACHMENTS_PER_SECRET, StoreError,
     Timestamp, VaultAttachment, VaultAttachmentMeta, VaultAuditInput, VaultSecretVersionAttachment,
 };
@@ -498,5 +498,5 @@ fn meta_now_wall() -> Timestamp {
     // Attachment manifests carry no timestamp and `put_secret_attachment`
     // takes no `now`; prefer the audit timestamp when present (handled by
     // the caller), otherwise stamp wall-clock UTC.
-    vaelguard_core::floor_micros(Timestamp::now_utc()).unwrap_or_else(|_| Timestamp::now_utc())
+    vaelkeep_core::floor_micros(Timestamp::now_utc()).unwrap_or_else(|_| Timestamp::now_utc())
 }

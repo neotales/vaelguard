@@ -1,4 +1,4 @@
-//! `VG01` self-describing authenticated binary envelope (`seal`, `open`, and `parse_header`).
+//! `VK01` self-describing authenticated binary envelope (`seal`, `open`, and `parse_header`).
 
 use aes_gcm::{
     Aes256Gcm,
@@ -10,7 +10,7 @@ use hkdf::Hkdf;
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq;
-use vaelguard_core::{KeyBytes, SecretBytes};
+use vaelkeep_core::{KeyBytes, SecretBytes};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -53,7 +53,7 @@ pub enum WriteKdfConfig {
 
 /// Write-side configuration controlling **encryption on write** only.
 ///
-/// Decryption (`VgEnvelope::open`) is strictly driven by the authenticated `VG01` header.
+/// Decryption (`VkEnvelope::open`) is strictly driven by the authenticated `VK01` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealConfig {
     /// AEAD algorithm (`XChaCha20Poly1305` default).
@@ -62,7 +62,7 @@ pub struct SealConfig {
     pub kdf: WriteKdfConfig,
     /// Maximum plaintext size permitted on `seal`.
     pub max_plaintext_len: usize,
-    /// Maximum total `VG01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES + 256`).
+    /// Maximum total `VK01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES + 256`).
     pub max_envelope_bytes: usize,
     /// Enforce FIPS-approved cipher and KDF policies on `seal`.
     pub fips_only: bool,
@@ -212,7 +212,7 @@ impl SealConfig {
     }
 }
 
-/// Borrowed cryptographic input passed to [`VgEnvelope::seal`] or [`VgEnvelope::open`].
+/// Borrowed cryptographic input passed to [`VkEnvelope::seal`] or [`VkEnvelope::open`].
 pub enum KeyMaterial<'a> {
     /// 32-byte symmetric DEK or KEK (`kdf_id = 0`).
     Symmetric(&'a KeyBytes),
@@ -237,11 +237,11 @@ impl std::fmt::Debug for KeyMaterial<'_> {
     }
 }
 
-/// Self-describing `VG01` envelope operations.
-pub struct VgEnvelope;
+/// Self-describing `VK01` envelope operations.
+pub struct VkEnvelope;
 
-impl VgEnvelope {
-    /// Parse and validate an untrusted `VG01` envelope header BEFORE allocating payload buffers
+impl VkEnvelope {
+    /// Parse and validate an untrusted `VK01` envelope header BEFORE allocating payload buffers
     /// or invoking any KDF.
     ///
     /// # Errors
@@ -255,7 +255,7 @@ impl VgEnvelope {
         parse_header(bytes, key_kind, limits)
     }
 
-    /// Seal `plaintext` into a self-contained `VG01` envelope using `config` and `header_ext`.
+    /// Seal `plaintext` into a self-contained `VK01` envelope using `config` and `header_ext`.
     ///
     /// Samples fresh CSPRNG `salt` and `nonce` bytes via `getrandom::fill` (failing closed on RNG
     /// failure) and uses `AeadInOut::encrypt_inout_detached` directly into a pre-sized output buffer.
@@ -321,11 +321,11 @@ impl VgEnvelope {
         Ok(std::mem::take(&mut *out))
     }
 
-    /// Structurally validate `inner_bytes` as a `VG01` symmetric inner envelope before wrapping
+    /// Structurally validate `inner_bytes` as a `VK01` symmetric inner envelope before wrapping
     /// it under `outer_key` for double-layer `client_e2ee_double` server storage.
     ///
     /// # Errors
-    /// Returns [`SealError`] if `inner_bytes` fails pre-KDF `VG01` header validation, `config` is
+    /// Returns [`SealError`] if `inner_bytes` fails pre-KDF `VK01` header validation, `config` is
     /// not symmetric HKDF, or outer sealing fails.
     pub fn seal_outer_envelope(
         config: &SealConfig,
@@ -363,7 +363,7 @@ impl VgEnvelope {
         )
     }
 
-    /// Parse, validate, authenticate, and decrypt a `VG01` envelope using parameters from its
+    /// Parse, validate, authenticate, and decrypt a `VK01` envelope using parameters from its
     /// authenticated binary header.
     ///
     /// Executes pre-KDF structural, `KeyKind`, and `OpenLimits` validation BEFORE allocating
@@ -684,7 +684,7 @@ fn derive_hkdf_key(
     cipher: CipherId,
     context_aad: &ContextAad,
 ) -> Result<Zeroizing<[u8; 32]>, SealError> {
-    let info = build_kdf_info(b"vaelguard-hkdf-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelkeep-hkdf-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -709,7 +709,7 @@ fn derive_argon2id_key(
     argon2
         .hash_password_into_with_memory(passphrase, salt, &mut *raw_kdf, &mut *blocks)
         .map_err(|_| SealError::Corrupt)?;
-    let info = build_kdf_info(b"vaelguard-argon2id-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelkeep-argon2id-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(None, &*raw_kdf);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -730,7 +730,7 @@ fn derive_pbkdf2_key(
         Pbkdf2Hash::Sha256 => pbkdf2_hmac::<Sha256>(passphrase, salt, iterations, &mut *raw_kdf),
         Pbkdf2Hash::Sha512 => pbkdf2_hmac::<Sha512>(passphrase, salt, iterations, &mut *raw_kdf),
     }
-    let info = build_kdf_info(b"vaelguard-pbkdf2-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelkeep-pbkdf2-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(None, &*raw_kdf);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -747,7 +747,7 @@ fn derive_x25519_key(
     context_aad: &ContextAad,
 ) -> Result<Zeroizing<[u8; 32]>, SealError> {
     let ctx_len = u32::try_from(context_aad.as_bytes().len()).map_err(|_| SealError::Oversized)?;
-    let domain = b"vaelguard-x25519-v1\0";
+    let domain = b"vaelkeep-x25519-v1\0";
     let mut info =
         Vec::with_capacity(domain.len() + 1 + 32 + 32 + 4 + context_aad.as_bytes().len());
     info.extend_from_slice(domain);

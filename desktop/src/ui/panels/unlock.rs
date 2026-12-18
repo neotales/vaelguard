@@ -1,4 +1,4 @@
-//! Local-first multi-`.vgdb`, shared `vaelguard-daemon`, and multi-factor unlock/init panel.
+//! Local-first multi-`.vkdb`, shared `vaelkeep-daemon`, and multi-factor unlock/init panel.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,12 +8,12 @@ use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Field, Kit, SegmentedControl,
 };
-use vaelguard_client::{
-    ClientError, InitVgdbOptions, LocalVaultClient, ProviderUnlockInputs, VgdbContainerMode,
+use vaelkeep_client::{
+    ClientError, InitVkdbOptions, LocalVaultClient, ProviderUnlockInputs, VkdbContainerMode,
     unlock_with_required_providers_with_options,
 };
-use vaelguard_core::{Id, SecretBytes};
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_core::{Id, SecretBytes};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
 
 use crate::state::{
     ActiveModal, BgTaskCompletion, BgTaskOutcome, DesktopApp, DestructiveAction, PendingEditorNav,
@@ -76,9 +76,9 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
     let fips_strict = s.local_fips_mode || s.local_require_fips_unlock || s.backend.is_fips_mode();
     let container_label = s.backend.detected_container().map(|probe| {
         if probe.fips_mode {
-            "Detected Container: VGDB1 (FIPS)"
-        } else if probe.is_vgdb1 {
-            "Detected Container: VGDB1"
+            "Detected Container: VKDB1 (FIPS)"
+        } else if probe.is_vkdb1 {
+            "Detected Container: VKDB1"
         } else {
             "Detected Container: Legacy Plaintext SQLite"
         }
@@ -133,7 +133,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("Shared Local Daemon (vaelguard-daemon)")
+                            text("Shared Local Daemon (vaelkeep-daemon)")
                                 .font(k.ty.ui_medium)
                                 .color(c.text_base)
                                 .grow(1.0),
@@ -170,7 +170,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .child(
                             TextInput::new(&s.daemon_runtime_dir_edit)
                                 .label("Daemon Runtime Dir (optional)")
-                                .placeholder("Default $XDG_RUNTIME_DIR/vaelguard")
+                                .placeholder("Default $XDG_RUNTIME_DIR/vaelkeep")
                                 .width(None)
                                 .on_edit(|s: &mut DesktopApp| &mut s.daemon_runtime_dir_edit)
                                 .build(k)
@@ -213,7 +213,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                 )
                 .child(
                     TextInput::new(&s.local_db_path_edit)
-                        .label(".vgdb Path")
+                        .label(".vkdb Path")
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.local_db_path_edit)
                         .build(k)
@@ -226,7 +226,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .control_size(ControlSize::Regular)
                         .on_press(|s: &mut DesktopApp| s.attach_db_profile())
                         .build(k)
-                        .key("attach-vgdb-btn"),
+                        .key("attach-vkdb-btn"),
                 ),
         )
         .child(build_db_profiles_section(s, k))
@@ -444,7 +444,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .key("unlock-local-btn"),
                 )
                 .child(
-                    Button::new("Initialize .vgdb (default vault)")
+                    Button::new("Initialize .vkdb (default vault)")
                         .variant(ButtonVariant::Outline)
                         .disabled(s.bg_busy_label.is_some())
                         .on_press(|s: &mut DesktopApp| s.init_or_unlock_local(true))
@@ -471,12 +471,12 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
             .fill(c.layer_01)
             .border(1.0, c.border_base)
             .child(
-                text("Legacy Plaintext SQLite Database Open — Upgrade to VGDB1")
+                text("Legacy Plaintext SQLite Database Open — Upgrade to VKDB1")
                     .font(k.ty.ui_medium)
                     .color(c.text_base),
             )
             .child(
-                text("Enter your unlock factor(s) above and seal this database into a whole-file encrypted VGDB1 container.")
+                text("Enter your unlock factor(s) above and seal this database into a whole-file encrypted VKDB1 container.")
                     .font(k.ty.small)
                     .color(c.text_muted),
             );
@@ -505,11 +505,11 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .key("upgrade-to-fips-checkbox"),
                 )
                 .child(
-                    Button::new("Seal / Upgrade Legacy DB to VGDB1")
+                    Button::new("Seal / Upgrade Legacy DB to VKDB1")
                         .variant(ButtonVariant::Contrast)
-                        .on_press(|s: &mut DesktopApp| s.seal_legacy_vgdb())
+                        .on_press(|s: &mut DesktopApp| s.seal_legacy_vkdb())
                         .build(k)
-                        .key("seal-legacy-vgdb-btn"),
+                        .key("seal-legacy-vkdb-btn"),
                 ),
         );
         panel = panel.child(upgrade_card);
@@ -573,11 +573,11 @@ impl DesktopApp {
         let litestream = self.local_litestream_managed;
         match self
             .backend
-            .attach_vgdb(&alias, &path, Some("default"), litestream)
+            .attach_vkdb(&alias, &path, Some("default"), litestream)
         {
             Ok(()) => {
                 self.sync_domain_state();
-                self.set_info(format!("Attached .vgdb profile '{alias}'."));
+                self.set_info(format!("Attached .vkdb profile '{alias}'."));
             }
             Err(e) => self.set_error(e),
         }
@@ -590,7 +590,7 @@ impl DesktopApp {
         }
         self.wipe_session_and_caches(None);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.switch_vgdb_profile(alias)) {
+        match rt.block_on(self.backend.switch_vkdb_profile(alias)) {
             Ok(path) => {
                 self.local_db_path_edit
                     .replace_text(path.display().to_string());
@@ -599,11 +599,11 @@ impl DesktopApp {
                 self.sync_custom_icon_pixels();
                 if self.backend.is_local_unlocked() {
                     self.pane = RightPaneView::Detail;
-                    self.set_info(format!("Switched to active daemon .vgdb '{alias}'."));
+                    self.set_info(format!("Switched to active daemon .vkdb '{alias}'."));
                 } else {
                     self.pane = RightPaneView::LocalUnlock;
                     self.set_info(format!(
-                        "Selected .vgdb '{alias}'; enter factors to unlock."
+                        "Selected .vkdb '{alias}'; enter factors to unlock."
                     ));
                 }
             }
@@ -625,7 +625,7 @@ impl DesktopApp {
                     self.pane = RightPaneView::Detail;
                 }
                 self.set_info(format!(
-                    "Connected to vaelguard-daemon ({} unlocked DB(s)).",
+                    "Connected to vaelkeep-daemon ({} unlocked DB(s)).",
                     ping.unlocked_dbs.len()
                 ));
             }
@@ -639,7 +639,7 @@ impl DesktopApp {
         }
         let db_path = PathBuf::from(self.local_db_path_edit.text.trim());
         if db_path.as_os_str().is_empty() {
-            self.set_error("SQLite/.vgdb database path is required.");
+            self.set_error("SQLite/.vkdb database path is required.");
             return;
         }
         let alias = self.db_alias_edit.text.trim().to_owned();
@@ -662,7 +662,7 @@ impl DesktopApp {
         let fido2_cred_id = if fido2_cred_trimmed.is_empty() {
             None
         } else {
-            let Some(bytes) = vaelguard_client::providers::decode_hex_bytes(&fido2_cred_trimmed)
+            let Some(bytes) = vaelkeep_client::providers::decode_hex_bytes(&fido2_cred_trimmed)
             else {
                 self.set_error("FIDO2 credential ID must be valid even-length hex.");
                 return;
@@ -688,11 +688,11 @@ impl DesktopApp {
         }
 
         let container = if create_fips {
-            VgdbContainerMode::Vgdb1Fips
+            VkdbContainerMode::Vkdb1Fips
         } else if litestream {
-            VgdbContainerMode::PlainSqlite
+            VkdbContainerMode::PlainSqlite
         } else {
-            VgdbContainerMode::Vgdb1Default
+            VkdbContainerMode::Vkdb1Default
         };
 
         if let Some(waker) = self.waker.clone()
@@ -707,9 +707,9 @@ impl DesktopApp {
             self.bg_task_rx = Some(rx);
             self.bg_busy_label = Some(
                 if create_new {
-                    "Initializing local .vgdb…"
+                    "Initializing local .vkdb…"
                 } else {
-                    "Unlocking local .vgdb…"
+                    "Unlocking local .vkdb…"
                 }
                 .to_owned(),
             );
@@ -740,15 +740,15 @@ impl DesktopApp {
                         "at least one unlock factor (passphrase, keyfile, or recovery key) is required",
                     ))
                 } else if create_new {
-                    LocalVaultClient::init_vgdb_with_options(
+                    LocalVaultClient::init_vkdb_with_options(
                         &db_path_bg,
                         &slot_lbl_bg,
                         &factors,
                         LocalPasswordParams::default(),
-                        InitVgdbOptions {
+                        InitVkdbOptions {
                             container,
                             litestream_managed: litestream,
-                            ..InitVgdbOptions::default()
+                            ..InitVkdbOptions::default()
                         },
                     )
                     .await
@@ -793,7 +793,7 @@ impl DesktopApp {
         let res = rt.block_on(async {
             if create_new {
                 self.backend
-                    .init_vgdb_with_factors_and_options(
+                    .init_vkdb_with_factors_and_options(
                         (!alias.is_empty()).then_some(alias.as_str()),
                         &db_path,
                         &slot_label,
@@ -839,27 +839,27 @@ impl DesktopApp {
                 self.pane = RightPaneView::Detail;
                 self.set_info(if create_new {
                     if self.backend.is_fips_mode() {
-                        "FIPS VGDB1 vault initialized with 'default' vault and unlocked."
+                        "FIPS VKDB1 vault initialized with 'default' vault and unlocked."
                     } else {
-                        "Local .vgdb initialized with 'default' vault and unlocked."
+                        "Local .vkdb initialized with 'default' vault and unlocked."
                     }
                 } else if self.backend.is_fips_mode() {
-                    "FIPS VGDB1 vault unlocked."
+                    "FIPS VKDB1 vault unlocked."
                 } else {
-                    "Local .vgdb vault unlocked."
+                    "Local .vkdb vault unlocked."
                 });
             }
             Err(e) => self.set_error(e),
         }
     }
 
-    pub(crate) fn seal_legacy_vgdb(&mut self) {
+    pub(crate) fn seal_legacy_vkdb(&mut self) {
         let db_path = if !self.local_db_path_edit.text.trim().is_empty() {
             PathBuf::from(self.local_db_path_edit.text.trim())
         } else if let Some(p) = self.backend.local_db_path() {
             p.to_path_buf()
         } else {
-            self.set_error("SQLite/.vgdb database path is required.");
+            self.set_error("SQLite/.vkdb database path is required.");
             return;
         };
         let passphrase = (!self.local_passphrase_edit.text.is_empty())
@@ -895,7 +895,7 @@ impl DesktopApp {
         }
 
         let rt = Arc::clone(&self.tokio_rt);
-        let res = rt.block_on(self.backend.seal_plaintext_vgdb_with_options(
+        let res = rt.block_on(self.backend.seal_plaintext_vkdb_with_options(
             &db_path,
             None,
             passphrase.as_ref(),
@@ -911,9 +911,9 @@ impl DesktopApp {
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
                 self.set_info(if self.backend.is_fips_mode() {
-                    "Legacy SQLite database sealed into FIPS VGDB1 container."
+                    "Legacy SQLite database sealed into FIPS VKDB1 container."
                 } else {
-                    "Legacy SQLite database sealed into VGDB1 container."
+                    "Legacy SQLite database sealed into VKDB1 container."
                 });
             }
             Err(e) => self.set_error(e),

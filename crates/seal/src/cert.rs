@@ -16,7 +16,7 @@ use sec1::EcPrivateKey;
 use sha2::{Digest, Sha256};
 use spki::SubjectPublicKeyInfoRef;
 use subtle::ConstantTimeEq;
-use vaelguard_core::{CertEncoding, Timestamp, floor_micros};
+use vaelkeep_core::{CertEncoding, Timestamp, floor_micros};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer as _};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;

@@ -14,17 +14,17 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, Timestamp};
-use vaelguard_jit::{
+use vaelkeep_core::{Id, KeyBytes, Timestamp};
+use vaelkeep_jit::{
     JitError, SecretText, TargetConfig, TargetProvider,
     cloud::{AwsCredentials, CloudHttpRequest, CloudHttpResponse, CloudTokenExchanger},
     db::{DbExecutor, DbStatement},
 };
-use vaelguard_server::{
+use vaelkeep_server::{
     BuiltApp, Settings, app_with_handles,
     jit_service::{CloudCredentialSource, CloudSourceCredentials},
 };
-use vaelguard_store::ext::jit::{JitLease, JitStore};
+use vaelkeep_store::ext::jit::{JitLease, JitStore};
 use zeroize::Zeroizing;
 
 const PASSWORD: &str = "jit-offline-fixture-passphrase-123";
@@ -722,7 +722,7 @@ async fn automatic_cleanup_rechecks_eligibility_and_manual_cleanup_reloads_stale
         .set_db_executor(db.clone())
         .unwrap();
     let store = built.vault_state.ext.jit_store();
-    let now = vaelguard_core::floor_micros(Timestamp::now_utc()).unwrap();
+    let now = vaelkeep_core::floor_micros(Timestamp::now_utc()).unwrap();
     let created = now - time::Duration::seconds(40);
     let pending = JitLease {
         id: Id::now_v7(),
@@ -732,7 +732,7 @@ async fn automatic_cleanup_rechecks_eligibility_and_manual_cleanup_reloads_stale
         endpoint_fingerprint: None,
         principal_kind: "user".into(),
         principal_id: Id::now_v7(),
-        external_username: vaelguard_jit::generate_username().unwrap(),
+        external_username: vaelkeep_jit::generate_username().unwrap(),
         lease_kind: "postgres".into(),
         ssh_ca_id: None,
         ssh_cert_serial: None,
@@ -779,12 +779,12 @@ impl CloudCredentialSource for Sources {
         if matches!(c.provider(), TargetProvider::AwsSts(_)) {
             Ok(CloudSourceCredentials::Aws(AwsCredentials {
                 access_key_id: SecretText::new(Zeroizing::new("OFFLINEFIXTURE".into())),
-                secret_access_key: vaelguard_jit::generate_password()?,
+                secret_access_key: vaelkeep_jit::generate_password()?,
                 session_token: None,
             }))
         } else {
             Ok(CloudSourceCredentials::Token(
-                vaelguard_jit::generate_password()?,
+                vaelkeep_jit::generate_password()?,
             ))
         }
     }
@@ -916,7 +916,7 @@ async fn vm_real_user_certificate_linked_to_lease_revoked_in_krl_and_locked_reap
         json!({"name":"jitrole","cert_type":"user","ttl_secs":120,"max_ttl_secs":300,"allowed_principals":["fixture"],"force_command":"uptime"}),StatusCode::CREATED).await;
     let config = json!({"max_ttl_secs":300,"provider":{"kind":"ssh_vm","config":{"ca_id":"jitca","role_id":"jitrole","principals":["fixture"],"force_command":"uptime"}}});
     let t = target(&mut admin, "virtualmachine", config, false).await;
-    let subject = vaelguard_pki::create_ssh_ca(vaelguard_pki::CaAlgorithm::Ed25519, false).unwrap();
+    let subject = vaelkeep_pki::create_ssh_ca(vaelkeep_pki::CaAlgorithm::Ed25519, false).unwrap();
     let body = json!({"ttl_secs":60,"public_key":subject.public_key_line,"principals":["fixture"]});
     let url = format!("/api/v1/jit/targets/{}/issue", t["id"].as_str().unwrap());
     let issued = admin
@@ -935,7 +935,7 @@ async fn vm_real_user_certificate_linked_to_lease_revoked_in_krl_and_locked_reap
         .get(tenant, lease_id)
         .await
         .unwrap();
-    let ca_row: vaelguard_store::ext::pki::SshCa = built
+    let ca_row: vaelkeep_store::ext::pki::SshCa = built
         .vault_state
         .ext
         .pki()

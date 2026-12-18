@@ -23,11 +23,11 @@ use neotales_dbapi::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use vaelguard_core::api::VaultHealthDto;
-use vaelguard_core::{InstanceFlavor, KeyBytes, format_rfc3339_micros};
-use vaelguard_store::SqlDialect;
-use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
-use vaelguard_store::sqlite::OpenError as VaultOpenError;
+use vaelkeep_core::api::VaultHealthDto;
+use vaelkeep_core::{InstanceFlavor, KeyBytes, format_rfc3339_micros};
+use vaelkeep_store::SqlDialect;
+use vaelkeep_store::postgres::OpenError as PostgresVaultOpenError;
+use vaelkeep_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
     FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
@@ -186,7 +186,7 @@ impl Settings {
         let litestream_managed = std::env::var(LITESTREAM_VARIABLE)
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         let (vaelspire_client_secret, vaelspire_client_secret_invalid) =
-            match std::env::var_os("VAELGUARD_VAELSPIRE_CLIENT_SECRET") {
+            match std::env::var_os("VAELKEEP_VAELSPIRE_CLIENT_SECRET") {
                 None => (None, false),
                 Some(value) => match value.into_string() {
                     Err(_) => (None, true),
@@ -237,7 +237,7 @@ impl Settings {
     fn apply_flavor_env(&mut self) {
         // Fail closed on invalid values (tracked and surfaced as
         // `StartupError::Key` at startup) instead of silently falling back.
-        match std::env::var("VAELGUARD_INSTANCE_FLAVOR") {
+        match std::env::var("VAELKEEP_INSTANCE_FLAVOR") {
             Ok(val) if !val.trim().is_empty() => match InstanceFlavor::parse(val.trim()) {
                 Ok(flavor) => {
                     self.instance_flavor = flavor;
@@ -250,7 +250,7 @@ impl Settings {
                 self.instance_flavor_env_invalid = true;
             }
         }
-        match std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED") {
+        match std::env::var("VAELKEEP_CERT_KEY_UI_ENABLED") {
             Ok(val) if !val.trim().is_empty() => match val.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" => self.cert_key_ui_enabled = Some(true),
                 "false" | "0" => self.cert_key_ui_enabled = Some(false),
@@ -263,13 +263,13 @@ impl Settings {
         }
     }
 
-    /// Whether `VAELGUARD_INSTANCE_FLAVOR` was present but invalid.
+    /// Whether `VAELKEEP_INSTANCE_FLAVOR` was present but invalid.
     #[must_use]
     pub(crate) const fn instance_flavor_env_invalid(&self) -> bool {
         self.instance_flavor_env_invalid
     }
 
-    /// Whether `VAELGUARD_CERT_KEY_UI_ENABLED` was present but invalid.
+    /// Whether `VAELKEEP_CERT_KEY_UI_ENABLED` was present but invalid.
     #[must_use]
     pub(crate) const fn cert_key_ui_env_invalid(&self) -> bool {
         self.cert_key_ui_env_invalid
@@ -375,7 +375,7 @@ impl Settings {
         self
     }
 
-    /// Register an in-process external `vg://` secret backend adapter.
+    /// Register an in-process external `vk://` secret backend adapter.
     #[must_use]
     pub fn with_external_backend(mut self, backend: Arc<dyn ExternalSecretBackend>) -> Self {
         self.extra_backends.push(backend);
@@ -428,7 +428,7 @@ impl Settings {
         self
     }
 
-    /// Use a separate SQLite file for `vault_*` tables with SQLite auth (`VAELGUARD_VAULT_DB`).
+    /// Use a separate SQLite file for `vault_*` tables with SQLite auth (`VAELKEEP_VAULT_DB`).
     #[must_use]
     pub fn with_vault_database(mut self, path: impl Into<PathBuf>) -> Self {
         self.vault_database = Some(path.into());
@@ -437,7 +437,7 @@ impl Settings {
 
     /// Use a separate PostgreSQL, MySQL, MariaDB, MSSQL, or libSQL vault URL.
     ///
-    /// Corresponds to `VAELGUARD_VAULT_DATABASE_URL` and takes precedence over a SQLite
+    /// Corresponds to `VAELKEEP_VAULT_DATABASE_URL` and takes precedence over a SQLite
     /// vault path. D1 URLs are validated but require a Workers runtime, not this server.
     #[must_use]
     pub fn with_vault_database_url(mut self, url: impl Into<String>) -> Self {
@@ -445,7 +445,7 @@ impl Settings {
         self
     }
 
-    /// Enable or disable Litestream-managed WAL checkpoints (`VAELGUARD_LITESTREAM`).
+    /// Enable or disable Litestream-managed WAL checkpoints (`VAELKEEP_LITESTREAM`).
     #[must_use]
     pub fn with_litestream_managed(mut self, enabled: bool) -> Self {
         self.litestream_managed = enabled;
@@ -459,7 +459,7 @@ impl Settings {
         self
     }
 
-    /// Use `key` as the digest key instead of `VAELGUARD_AUTH_KEY` or `auth.key`.
+    /// Use `key` as the digest key instead of `VAELKEEP_AUTH_KEY` or `auth.key`.
     #[must_use]
     pub fn with_key(mut self, mut key: [u8; KEY_LEN]) -> Self {
         self.key = Some(DigestKey::from_bytes(key));
@@ -644,7 +644,7 @@ impl fmt::Display for StartupError {
             Self::Auth(_) => "an auth workflow failed during startup",
             Self::Key(message) => message,
             Self::MissingAdmin => {
-                "VAELGUARD_ADMIN_EMAIL and VAELGUARD_ADMIN_PASSWORD are required before the first user exists"
+                "VAELKEEP_ADMIN_EMAIL and VAELKEEP_ADMIN_PASSWORD are required before the first user exists"
             }
             Self::Query => "a startup query failed",
             Self::Task => "the password hasher task failed",

@@ -1,4 +1,4 @@
-//! Slim top header bar (`vaelguard`, mode switch, status/DB/FIPS badges, compact Tools menu,
+//! Slim top header bar (`vaelkeep`, mode switch, status/DB/FIPS badges, compact Tools menu,
 //! Theme selector, and Lock/Unlock).
 
 use super::controls::{Button, inset_well};
@@ -90,7 +90,7 @@ fn vault_control(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let names: Vec<&str> = vaults.iter().map(|v| v.name.as_str()).collect();
     // Parallel to the option list. Dispatch is by index, never by label text,
     // so two vaults with the same name cannot collapse onto the first match.
-    let choices: Vec<vaelguard_core::Id> = vaults.iter().map(|v| v.id).collect();
+    let choices: Vec<vaelkeep_core::Id> = vaults.iter().map(|v| v.id).collect();
     let labels: Vec<String> = vaults
         .iter()
         .enumerate()
@@ -267,7 +267,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 }),
         )
         .item(
-            MenuItem::new("Import / Export (KeePass, age, .vgdb)")
+            MenuItem::new("Import / Export (KeePass, age, .vkdb)")
                 .key("import-export-merge-btn")
                 .on_select(|s: &mut DesktopApp| {
                     s.open_dropdown = OpenDropdown::None;
@@ -380,7 +380,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
     let mut bar = row()
         .key("header-bar")
         .role("toolbar")
-        .label("Vaelguard Toolbar")
+        .label("Vaelkeep Toolbar")
         .w_full()
         .h(50.0)
         .px(14.0)
@@ -388,7 +388,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .center_y()
         .fill(c.layer_01)
         .child(
-            text("vaelguard")
+            text("vaelkeep")
                 .key("app-title")
                 .role("heading")
                 .level(1)

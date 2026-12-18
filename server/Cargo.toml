@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-server"
+name = "vaelkeep-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,22 +8,22 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Vaelguard API server: multi-DB vault, auth, audit, TLS, and proxy."
+description = "Vaelkeep API server: multi-DB vault, auth, audit, TLS, and proxy."
 
 [[bin]]
-name = "vaelguard-server"
+name = "vaelkeep-server"
 path = "src/main.rs"
 
 [features]
 embed-ui = ["dep:include_dir"]
 
 [dependencies]
-vaelguard-jit.workspace = true
-vaelguard-pki.workspace = true
+vaelkeep-jit.workspace = true
+vaelkeep-pki.workspace = true
 hex = "0.4"
-vaelguard-access.workspace = true
-vaelguard-remote.workspace = true
-vaelguard-migrations = { path = "../crates/migrations", features = ["server"] }
+vaelkeep-access.workspace = true
+vaelkeep-remote.workspace = true
+vaelkeep-migrations = { path = "../crates/migrations", features = ["server"] }
 argon2 = "0.6"
 async-trait = "0.1.92"
 axum = "0.8.9"
@@ -72,9 +72,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 url.workspace = true
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
-vaelguard-core = { path = "../crates/core" }
-vaelguard-seal = { path = "../crates/seal" }
-vaelguard-store = { path = "../crates/store", features = ["sqlite", "postgres"] }
+vaelkeep-core = { path = "../crates/core" }
+vaelkeep-seal = { path = "../crates/seal" }
+vaelkeep-store = { path = "../crates/store", features = ["sqlite", "postgres"] }
 vaelx-audit.workspace = true
 vaelx-audit-core.workspace = true
 vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite", "postgres", "mysql", "mariadb", "mssql", "libsql"] }

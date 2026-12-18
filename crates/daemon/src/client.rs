@@ -1,4 +1,4 @@
-//! Hardened async IPC client for connecting to `daemon.sock` (human/GUI/CLI) and `agent.sock` (`vgc_*`).
+//! Hardened async IPC client for connecting to `daemon.sock` (human/GUI/CLI) and `agent.sock` (`vkc_*`).
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-use vaelguard_core::{Id, KeyBytes, SecretText};
+use vaelkeep_core::{Id, KeyBytes, SecretText};
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
@@ -34,16 +34,16 @@ enum ClientRole {
     Agent,
 }
 
-/// Async IPC client for `vaelguard-daemon` (`daemon.sock` or `agent.sock`).
+/// Async IPC client for `vaelkeep-daemon` (`daemon.sock` or `agent.sock`).
 ///
 /// Verifies `peer_cred().uid() == current_unix_uid()` on Unix before sending any credential,
-/// `daemon.token`, or `vgc_*` token over the wire.
+/// `daemon.token`, or `vkc_*` token over the wire.
 ///
 /// # Security Boundary (Windows Named Pipes)
 ///
 /// On Windows, [`crate::DaemonServer`] binds local Named Pipes with `reject_remote_clients(true)` and
 /// authenticates human channel requests with the per-instance 32-byte `daemon.token` (and agent
-/// channel requests with `vgc_*` tokens). Because `vaelguard-daemon` operates under
+/// channel requests with `vkc_*` tokens). Because `vaelkeep-daemon` operates under
 /// `#![forbid(unsafe_code)]`, this forms a single-user local security boundary; multi-user
 /// SID/DACL enforcement requires a dedicated audited Win32 FFI wrapper.
 pub struct DaemonClient {
@@ -273,7 +273,7 @@ impl DaemonClient {
     }
 
     /// Set, refresh, or revoke (`0`) an ssh-agent lease on an unlocked local
-    /// `.vgdb` (or all unlocked `.vgdb`s with `None`) (`human.sock` only).
+    /// `.vkdb` (or all unlocked `.vkdb`s with `None`) (`human.sock` only).
     ///
     /// # Errors
     /// Returns [`DaemonError`] on framing/IO error or server-side failure.
@@ -385,7 +385,7 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         410 => DaemonError::KeyRevoked,
         423 => DaemonError::Locked(static_msg),
         451 => DaemonError::FipsDisallowed(static_msg),
-        501 => DaemonError::Client(vaelguard_client::ClientError::Unsupported(static_msg)),
+        501 => DaemonError::Client(vaelkeep_client::ClientError::Unsupported(static_msg)),
         502 => DaemonError::Protocol(static_msg),
         503 => DaemonError::Unavailable(static_msg),
         _ => DaemonError::Io(static_msg),

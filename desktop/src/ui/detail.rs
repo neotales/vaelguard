@@ -14,11 +14,11 @@ use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit, SegmentedControl, Select,
     SelectAppearance,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CreateCertDto, SecretFieldDto, SecretTagDto, UpdateCertDto, UpdateKeyDto,
     WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     BUILTIN_ICONS, EncryptionMode, FieldTypeHint, Id, PathSegment, SecretAddressWrite, SecretKey,
     ShareDomain,
 };
@@ -36,7 +36,7 @@ fn section_heading(k: &Kit, label: &str) -> El {
         .color(k.c.text_base)
 }
 
-fn sorted_groups(s: &DesktopApp) -> Vec<vaelguard_core::api::GroupDto> {
+fn sorted_groups(s: &DesktopApp) -> Vec<vaelkeep_core::api::GroupDto> {
     let mut groups = s.backend.groups().to_vec();
     groups.sort_by_key(|g| (g.sort_order, g.id));
     groups
@@ -721,7 +721,7 @@ fn build_custom_fields_section(s: &DesktopApp, k: &Kit) -> El {
     )
 }
 
-fn build_otp_section(s: &DesktopApp, k: &Kit, detail: &vaelguard_core::api::SecretDetailDto) -> El {
+fn build_otp_section(s: &DesktopApp, k: &Kit, detail: &vaelkeep_core::api::SecretDetailDto) -> El {
     let c = &k.c;
     let has_totp = detail
         .fields
@@ -1076,7 +1076,7 @@ fn build_icon_section(_s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> El
         let active = active_icon == Some(slug);
         grid = grid.child(
             Button::new(slug)
-                .icon(super::builtin_svg_icon(slug))
+                .icon(super::builtin_svk_icon(slug))
                 .variant(if active {
                     ButtonVariant::Contrast
                 } else {
@@ -1884,7 +1884,7 @@ impl DesktopApp {
             self.set_error("Custom field name is required.");
             return;
         }
-        if vaelguard_core::FieldKey::parse(&name).is_err() {
+        if vaelkeep_core::FieldKey::parse(&name).is_err() {
             self.set_error(format!(
                 "Invalid field key '{name}': must match [a-z][a-z0-9_]{{0,63}}."
             ));
@@ -2133,7 +2133,7 @@ impl DesktopApp {
         };
         let encoding = preview
             .cert_encoding
-            .unwrap_or(vaelguard_core::CertEncoding::Pem);
+            .unwrap_or(vaelkeep_core::CertEncoding::Pem);
         let chain: Vec<Base64Bytes> = preview
             .cert_chain_pems
             .iter()

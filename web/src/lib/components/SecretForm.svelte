@@ -16,7 +16,7 @@
 	import * as Select from '#lib/components/ui/select/index.js';
 	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import {
-		buildVgUri,
+		buildVkUri,
 		humanize,
 		isMandatorySealedTypeHint,
 		parseTagPair,
@@ -245,10 +245,10 @@
 			: leafKey.trim()
 	);
 	const effectiveKey = $derived(viewMode === 'tree' ? treeFullKey : fullKey.trim());
-	const vgPreview = $derived.by(() => {
+	const vkPreview = $derived.by(() => {
 		if (effectiveKey === '') return null;
 		try {
-			return buildVgUri(vaultSlug, effectiveKey);
+			return buildVkUri(vaultSlug, effectiveKey);
 		} catch {
 			return null;
 		}
@@ -755,11 +755,11 @@
 				</div>
 			{/if}
 
-			{#if vgPreview || effectiveKey !== ''}
+			{#if vkPreview || effectiveKey !== ''}
 				<div class="flex flex-col gap-1.5 sm:col-span-2" aria-label="Item address">
 					<span class="text-xs font-medium">Address</span>
-					{#if vgPreview}
-						<code class="font-mono text-xs break-all">{vgPreview}</code>
+					{#if vkPreview}
+						<code class="font-mono text-xs break-all">{vkPreview}</code>
 					{:else}
 						<span class="text-xs text-muted-foreground">The address is not valid yet.</span>
 					{/if}

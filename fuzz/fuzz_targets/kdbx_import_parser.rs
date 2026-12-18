@@ -6,7 +6,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_import_kdbx::{KdbxCredentialsInput, REDACTED, import_bytes, server_limits};
+use vaelkeep_import_kdbx::{KdbxCredentialsInput, REDACTED, import_bytes, server_limits};
 
 fuzz_target!(|data: &[u8]| {
     let creds = KdbxCredentialsInput::password_only(b"fuzz");

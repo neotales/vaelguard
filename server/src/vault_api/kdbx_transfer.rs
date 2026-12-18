@@ -16,15 +16,15 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::Deserialize;
-use vaelguard_access::AccessCapability;
-use vaelguard_core::api::{
+use vaelkeep_access::AccessCapability;
+use vaelkeep_core::api::{
     CreateSecretDto, SecretFieldDto, SecretTagDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     CanonicalSelector, EncryptionMode, FieldKey, FieldStorage, FieldTypeHint, Id, SecretBytes,
     SecretKey, VaultCapability, VaultStore, format_rfc3339_micros,
 };
-use vaelguard_remote::{
+use vaelkeep_remote::{
     KdbxBundle, KdbxCredentialsInput, KdbxCustomField, KdbxEntry, KdbxFieldValue, MAX_OBJECT_BYTES,
     SecretBytes as RemoteSecretBytes, SecretText as RemoteSecretText,
 };
@@ -186,7 +186,7 @@ async fn prepare_import(
             };
             let (hint, encrypted) = match template.field(&norm) {
                 Some(def) => {
-                    if def.target != vaelguard_core::TemplateFieldTarget::Custom {
+                    if def.target != vaelkeep_core::TemplateFieldTarget::Custom {
                         return Err(unsupported_entry());
                     }
                     (def.type_hint, def.storage == FieldStorage::Sealed)
@@ -295,7 +295,7 @@ pub(super) async fn import_handler(
     let bundle = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || {
-            vaelguard_remote::import_bytes(&data, &credentials, &vaelguard_remote::server_limits())
+            vaelkeep_remote::import_bytes(&data, &credentials, &vaelkeep_remote::server_limits())
         }),
     )
     .await
@@ -378,7 +378,7 @@ pub(super) async fn export_handler(
         Ok(s) => s,
         Err(err) => return map_store_error(err),
     };
-    let mut bundle = KdbxBundle::new("Vaelguard export");
+    let mut bundle = KdbxBundle::new("Vaelkeep export");
     let mut cache: super::secrets::DekCache = std::collections::HashMap::new();
     let mut total: usize = 0;
     for secret in &secrets {
@@ -588,7 +588,7 @@ pub(super) async fn export_handler(
         entry.custom_fields = custom_fields;
         entry.tags = tags
             .iter()
-            .map(vaelguard_core::VaultSecretTag::as_pair)
+            .map(vaelkeep_core::VaultSecretTag::as_pair)
             .collect();
         entry.expires_unix = secret.expires_at.map(time::OffsetDateTime::unix_timestamp);
         let path = key_string_for(secret, &prefixes);
@@ -601,7 +601,7 @@ pub(super) async fn export_handler(
     let output = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::task::spawn_blocking(move || {
-            vaelguard_remote::export_bytes(&bundle, &credentials).map(Zeroizing::new)
+            vaelkeep_remote::export_bytes(&bundle, &credentials).map(Zeroizing::new)
         }),
     )
     .await

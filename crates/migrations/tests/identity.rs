@@ -3,17 +3,17 @@
 //! neotales-migration redacts raw SQL in `Migration`'s `Debug`; its
 //! representation still pins every dialect's version, name, checksum,
 //! fingerprint, and managed-object list. Explicit SQL digests below
-//! separately catch SQL drift. Bootstrap and audit-sink modules are
-//! unchanged by Mark 2 and keep their pre-Mark-2 digests.
+//! separately catch SQL drift. The audit-sink module does not embed the
+//! product name and keeps its pre-rename digest.
 
 #![cfg(all(feature = "server", feature = "sqlite", feature = "postgres"))]
 
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
-use vaelguard_migrations::{
+use vaelkeep_migrations::{
     MIN_READER_VERSION, SCHEMA_FAMILY, SUPPORTED_SCHEMA_VERSION, StoreFormat,
-    VAULT_MIGRATION_LEDGER, drivers, vaelguard_audit_sink_module, vaelguard_bootstrap_module,
-    vaelguard_vault_module,
+    VAULT_MIGRATION_LEDGER, drivers, vaelkeep_audit_sink_module, vaelkeep_bootstrap_module,
+    vaelkeep_vault_module,
 };
 
 fn digest(value: &impl std::fmt::Debug) -> String {
@@ -36,23 +36,23 @@ fn digest_bytes(value: &[u8]) -> String {
 fn portable_modules_preserve_sql_and_metadata() {
     for (module, expected) in [
         (
-            vaelguard_bootstrap_module().expect("bootstrap"),
-            "0ddde60f487e67d72bbe90db0e55ca585489ad152d2fe0ba26ab7c5818807fa3",
+            vaelkeep_bootstrap_module().expect("bootstrap"),
+            "647f44bce7a960ea8f8240500c3c2a3503db370d6f4e0e97891169d5ab24970e",
         ),
         (
-            vaelguard_vault_module().expect("vault"),
-            "1dbde4ee8865be1bc8a9e50cad026088c9e0b11797c30e8f163d65ead6ba9264",
+            vaelkeep_vault_module().expect("vault"),
+            "5d2a140999f194482ce50a844cd42fab43fac8f8a43d8ce86ab07ef930c4a806",
         ),
         (
-            vaelguard_audit_sink_module().expect("audit"),
+            vaelkeep_audit_sink_module().expect("audit"),
             "b54b7739274ad16165e456e571f97f13ce7eb646466341dad54a2555942d867d",
         ),
     ] {
         assert_eq!(digest(&module), expected, "{}", module.name());
     }
     assert_eq!(
-        vaelguard_vault_module().expect("vault").name(),
-        "vaelguard_vault_mark2"
+        vaelkeep_vault_module().expect("vault").name(),
+        "vaelkeep_vault_mark2"
     );
 }
 
@@ -60,7 +60,7 @@ fn portable_modules_preserve_sql_and_metadata() {
 fn driver_migrations_preserve_sql_and_metadata() {
     assert_eq!(SUPPORTED_SCHEMA_VERSION, 1);
     assert_eq!(MIN_READER_VERSION, 1);
-    assert_eq!(SCHEMA_FAMILY, "vgmk2");
+    assert_eq!(SCHEMA_FAMILY, "vkmk2");
     assert_eq!(VAULT_MIGRATION_LEDGER, "vault_schema_history");
     for format in StoreFormat::ALL {
         let sqlite = drivers::sqlite::vault_migrations(format).expect("sqlite");
@@ -81,7 +81,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("sqlite")
                 .as_slice()[0]
         ),
-        "a8bd71c0583582ee4fb05e071715a3a8d6c3773ccfd3d558fff827a9a3b624a4"
+        "89720d517c878cfabf46758863c0907023ee1c9b18bc1f3aca8fff3119d0181e"
     );
     assert_eq!(
         digest(
@@ -89,7 +89,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("sqlite")
                 .as_slice()[0]
         ),
-        "5fb5a3a475977f683e3042523c2b63fb5da1cc807b71410a4c3ad97215837f27"
+        "d66166d7c394113a2950858f786f3d1b2c87b4d92647acd037ebd7108b38a751"
     );
     assert_eq!(
         digest(
@@ -97,7 +97,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("postgres")
                 .as_slice()[0]
         ),
-        "5d7764dd2a5336962d2e1cdaf26bb4b9d0cda01ec1d04e09932666c40b094036"
+        "0074ef75702555ed38b5ccbcd17bb53b7d5f1fd4cb459401511b2bfb4e520601"
     );
     assert_eq!(
         digest(
@@ -105,6 +105,6 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("postgres")
                 .as_slice()[0]
         ),
-        "7601b9724f50716e664ba9a44eafd41ba4b56721885161cc08c682d0f67f0671"
+        "68a834a1d69676f11c25b35297c1d0354b9fe3cbce0e2fa475d7879f4beb9de1"
     );
 }

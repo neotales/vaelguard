@@ -1,11 +1,11 @@
-//! End-to-end PostgreSQL integration test for `vaelguard-server` (Mark 2).
+//! End-to-end PostgreSQL integration test for `vaelkeep-server` (Mark 2).
 //!
-//! Exercises Laravel Rust + `vaelx-auth-store-postgres` + `vaelguard-store`
+//! Exercises Laravel Rust + `vaelx-auth-store-postgres` + `vaelkeep-store`
 //! boot, sign-in, system unlock, capabilities/`scope_id`, vault creation,
-//! `CreateSecretDto` create/reveal, `POST /api/v1/vg/resolve`, SSH signing,
+//! `CreateSecretDto` create/reveal, `POST /api/v1/vk/resolve`, SSH signing,
 //! expiring member shares, API keys, search, audit, and lock in BOTH
 //! single-DB (`shared`) and split-DB (`separate`) PostgreSQL modes when
-//! `VAELGUARD_TEST_POSTGRES_URL` is set. Without the env var the tests
+//! `VAELKEEP_TEST_POSTGRES_URL` is set. Without the env var the tests
 //! return immediately, so default `cargo test` passes without Docker.
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
@@ -21,9 +21,9 @@ use http_body_util::BodyExt as _;
 use neotales_dbapi::{Pool as _, QueryOptions};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
-use vaelguard_server::{BuiltApp, Settings, app_with_handles};
-use vaelguard_store::postgres::{OpenOptions, connect_postgres_url};
+use vaelkeep_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelkeep_server::{BuiltApp, Settings, app_with_handles};
+use vaelkeep_store::postgres::{OpenOptions, connect_postgres_url};
 
 const PASSWORD: &str = "CorrectHorseBatteryStaple!42";
 
@@ -160,7 +160,7 @@ fn wire_value(value: &Value) -> Vec<u8> {
 }
 
 fn test_postgres_url() -> Option<String> {
-    std::env::var("VAELGUARD_TEST_POSTGRES_URL")
+    std::env::var("VAELKEEP_TEST_POSTGRES_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
 }
@@ -178,17 +178,17 @@ async fn reset_public_schema(url: &str) {
 }
 
 fn ssh_private_pem() -> String {
-    let body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
+    let body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
         CoreKeyUsage::Ssh,
         "pg@host",
         false,
     )
     .unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key")
     };
-    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .unwrap()
         .to_string()
 }
@@ -321,12 +321,12 @@ async fn mark2_vault_smoke(admin: &mut Client, built: &BuiltApp, slug: &str, exp
         .await;
     assert_eq!(wire_value(&revealed["value"]), b"s3cr3t-pg-password");
 
-    // vg:// resolve canonicalizes #password to the primary value.
+    // vk:// resolve canonicalizes #password to the primary value.
     let resolved = admin
         .ok(
             Method::POST,
-            "/api/v1/vg/resolve",
-            Some(json!({"uri":format!("vg://{slug}/db/primary#password")})),
+            "/api/v1/vk/resolve",
+            Some(json!({"uri":format!("vk://{slug}/db/primary#password")})),
             StatusCode::OK,
         )
         .await;
@@ -389,7 +389,7 @@ async fn mark2_vault_smoke(admin: &mut Client, built: &BuiltApp, slug: &str, exp
 async fn server_end_to_end_on_postgres_shared_db() {
     let Some(url) = test_postgres_url() else {
         eprintln!(
-            "skipping server_end_to_end_on_postgres_shared_db: VAELGUARD_TEST_POSTGRES_URL is unset"
+            "skipping server_end_to_end_on_postgres_shared_db: VAELKEEP_TEST_POSTGRES_URL is unset"
         );
         return;
     };
@@ -482,7 +482,7 @@ async fn server_end_to_end_on_postgres_shared_db() {
         )
         .await;
     let token = issued["token"].as_str().unwrap().to_owned();
-    assert!(token.starts_with("vgs_"), "{issued}");
+    assert!(token.starts_with("vks_"), "{issued}");
     let mut recipient = Client::new(built.router.clone());
     recipient.login("pg-recipient@example.com", PASSWORD).await;
     let redeemed = recipient
@@ -509,7 +509,7 @@ async fn server_end_to_end_on_postgres_shared_db() {
         )
         .await;
     let raw_key = issued_key["key"].as_str().unwrap().to_owned();
-    assert!(raw_key.starts_with("vg_"), "{issued_key}");
+    assert!(raw_key.starts_with("vk_"), "{issued_key}");
     assert_eq!(
         issued_key["api_key"]["scope_id"],
         built.vault_state.scope_id.to_string()
@@ -555,16 +555,16 @@ async fn server_end_to_end_on_postgres_shared_db() {
 async fn server_end_to_end_on_postgres_separate_db() {
     let Some(auth_url) = test_postgres_url() else {
         eprintln!(
-            "skipping server_end_to_end_on_postgres_separate_db: VAELGUARD_TEST_POSTGRES_URL is unset"
+            "skipping server_end_to_end_on_postgres_separate_db: VAELKEEP_TEST_POSTGRES_URL is unset"
         );
         return;
     };
-    let Some(vault_url) = std::env::var("VAELGUARD_TEST_POSTGRES_VAULT_URL")
+    let Some(vault_url) = std::env::var("VAELKEEP_TEST_POSTGRES_VAULT_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
     else {
         eprintln!(
-            "skipping server_end_to_end_on_postgres_separate_db: VAELGUARD_TEST_POSTGRES_VAULT_URL is unset"
+            "skipping server_end_to_end_on_postgres_separate_db: VAELKEEP_TEST_POSTGRES_VAULT_URL is unset"
         );
         return;
     };

@@ -8,10 +8,10 @@
 #![allow(clippy::missing_panics_doc)]
 
 use neotales_dbapi::{DbError, DbType, ErrorKind, Parameter, Row, Value};
-use vaelguard_core::{Id, StoreError, Timestamp, timestamp_to_unix_micros};
+use vaelkeep_core::{Id, StoreError, Timestamp, timestamp_to_unix_micros};
 
-/// Non-null slot identifier for an optional parent/group (see [`vaelguard_core::slot_for_optional`]).
-pub use vaelguard_core::{ROOT_UUID, slot_for_optional};
+/// Non-null slot identifier for an optional parent/group (see [`vaelkeep_core::slot_for_optional`]).
+pub use vaelkeep_core::{ROOT_UUID, slot_for_optional};
 
 /// Map driver-neutral [`DbError`] to sanitized [`StoreError`] without retaining driver strings.
 #[must_use]

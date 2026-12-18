@@ -1,10 +1,10 @@
-//! Fuzz bounded X.509 PEM/DER and OpenSSH certificate inspector and SPKI matcher in `vaelguard-seal`.
+//! Fuzz bounded X.509 PEM/DER and OpenSSH certificate inspector and SPKI matcher in `vaelkeep-seal`.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::CertEncoding;
-use vaelguard_seal::{
+use vaelkeep_core::CertEncoding;
+use vaelkeep_seal::{
     decode_cert_pem_to_der, detect_cert_encoding, extract_leaf_spki_der, extract_pem_cert_chain,
     parse_cert_metadata, spki_matches_private_key_der,
 };

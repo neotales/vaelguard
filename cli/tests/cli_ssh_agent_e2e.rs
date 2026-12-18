@@ -1,7 +1,7 @@
-//! End-to-end CLI tests for `vaelguard ssh-agent` against a live in-process
-//! daemon (`DaemonServer`) and a live in-process Axum `vaelguard-server`.
+//! End-to-end CLI tests for `vaelkeep ssh-agent` against a live in-process
+//! daemon (`DaemonServer`) and a live in-process Axum `vaelkeep-server`.
 //!
-//! Covers leased local `.vgdb` sources (only `ssh` secrets are served —
+//! Covers leased local `.vkdb` sources (only `ssh` secrets are served —
 //! never `login` secrets or top-level `vault_key` rows) and a remote
 //! `ServerSealed` vault attached over `/api/v1`, including real Ed25519
 //! signature verification of the ssh-agent wire response.
@@ -25,13 +25,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
 use tokio::net::TcpListener;
-use vaelguard_client::{InMemoryClipboard, LocalVaultClient, RemoteClient};
-use vaelguard_core::api::{
+use vaelkeep_client::{InMemoryClipboard, LocalVaultClient, RemoteClient};
+use vaelkeep_core::api::{
     CreateApiKeyRequestDto, CreateSecretDto, CreateVaultDto, WireSecretBytes,
 };
-use vaelguard_core::{KeyBodyFormat, KeyBytes, KeyKind, KeyUsage, SecretBytes, SecretText};
-use vaelguard_daemon::{DaemonConfig, DaemonServer};
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_core::{KeyBodyFormat, KeyBytes, KeyKind, KeyUsage, SecretBytes, SecretText};
+use vaelkeep_daemon::{DaemonConfig, DaemonServer};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -44,8 +44,8 @@ const SSH_AGENTC_SIGN_REQUEST: u8 = 13;
 const SSH_AGENT_SIGN_RESPONSE: u8 = 14;
 const SSH_AGENT_FAILURE: u8 = 5;
 
-fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelguard")
+fn vk_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vaelkeep")
 }
 
 fn run_cli(
@@ -55,16 +55,16 @@ fn run_cli(
     envs: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> Output {
-    let mut cmd = Command::new(vg_bin());
+    let mut cmd = Command::new(vk_bin());
     cmd.args(args);
-    cmd.env("VAELGUARD_CONFIG_DIR", cfg_dir);
-    cmd.env("VAELGUARD_DATA_DIR", data_dir);
-    cmd.env_remove("VAELGUARD_SERVER");
-    cmd.env_remove("VAELGUARD_API_KEY");
-    cmd.env_remove("VAELGUARD_LOCAL_DB");
-    cmd.env_remove("VAELGUARD_VAULT");
-    cmd.env_remove("VAELGUARD_RUNTIME_DIR");
-    cmd.env_remove("VAELGUARD_FIPS");
+    cmd.env("VAELKEEP_CONFIG_DIR", cfg_dir);
+    cmd.env("VAELKEEP_DATA_DIR", data_dir);
+    cmd.env_remove("VAELKEEP_SERVER");
+    cmd.env_remove("VAELKEEP_API_KEY");
+    cmd.env_remove("VAELKEEP_LOCAL_DB");
+    cmd.env_remove("VAELKEEP_VAULT");
+    cmd.env_remove("VAELKEEP_RUNTIME_DIR");
+    cmd.env_remove("VAELKEEP_FIPS");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -72,16 +72,16 @@ fn run_cli(
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn vaelguard");
+        let mut child = cmd.spawn().expect("spawn vaelkeep");
         child
             .stdin
             .as_mut()
             .expect("stdin")
             .write_all(input)
             .expect("write stdin");
-        child.wait_with_output().expect("wait vaelguard")
+        child.wait_with_output().expect("wait vaelkeep")
     } else {
-        cmd.output().expect("run vaelguard")
+        cmd.output().expect("run vaelkeep")
     }
 }
 
@@ -98,14 +98,14 @@ fn assert_ok(out: &Output, ctx: &str) {
 /// Generate an OpenSSH Ed25519 private PEM + public line via the seal crate.
 fn ssh_pair(tag: &str) -> (String, String) {
     let body =
-        vaelguard_seal::generate_key(KeyKind::Ed25519, KeyUsage::Ssh, tag, false).expect("keygen");
+        vaelkeep_seal::generate_key(KeyKind::Ed25519, KeyUsage::Ssh, tag, false).expect("keygen");
     let KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key material");
     };
-    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    let pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .expect("openssh pem")
         .to_string();
-    let line = vaelguard_seal::derive_openssh_public_key_line(pem.as_bytes(), None, None, false)
+    let line = vaelkeep_seal::derive_openssh_public_key_line(pem.as_bytes(), None, None, false)
         .expect("derive public line");
     (pem, line)
 }
@@ -243,7 +243,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let rt_dir = dir.path().join("rt");
-    let db_path = dir.path().join("agent.vgdb");
+    let db_path = dir.path().join("agent.vkdb");
     let pw_str = "cli-ssh-agent-passphrase-1";
     let pw = SecretBytes::from_slice(pw_str.as_bytes());
 
@@ -252,14 +252,14 @@ fn cli_ssh_agent_local_and_remote_e2e() {
     let (remote_pem, remote_line) = ssh_pair("remote@test");
     let remote_wire = wire_blob_from_line(&remote_line);
 
-    // Build a local .vgdb: one ssh secret, one login secret, and one
+    // Build a local .vkdb: one ssh secret, one login secret, and one
     // top-level vault_key (neither of the latter two may ever be served).
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     rt.block_on(async {
-        let client = LocalVaultClient::init_vgdb(
+        let client = LocalVaultClient::init_vkdb(
             &db_path,
             "slot1",
             &[LocalFactorInput::Password(&pw)],
@@ -289,7 +289,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
                 "top-ssh-key",
                 KeyKind::Ed25519,
                 KeyUsage::Ssh,
-                "top@vaelguard",
+                "top@vaelkeep",
             )
             .await
             .expect("create top-level vault_key");
@@ -320,7 +320,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
         run_cli(&cfg_dir, &data_dir, &full, &[("PW", pw_str)], None)
     };
 
-    // Unlock the local .vgdb into the daemon via the CLI.
+    // Unlock the local .vkdb into the daemon via the CLI.
     let out = run_cli(
         &cfg_dir,
         &data_dir,
@@ -417,7 +417,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
     verify_sign_response(&payload, &local_wire, data);
 
     // ------------------------------------------------------------------
-    // Live in-process Axum vaelguard-server (ServerSealed vault).
+    // Live in-process Axum vaelkeep-server (ServerSealed vault).
     // ------------------------------------------------------------------
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -428,14 +428,14 @@ fn cli_ssh_agent_local_and_remote_e2e() {
         let port = listener.local_addr().unwrap().port();
         let base_url = format!("http://127.0.0.1:{port}");
         let host = format!("127.0.0.1:{port}");
-        let settings = vaelguard_server::Settings::new(dir.path().join("server.sqlite"))
-            .with_instance_flavor(vaelguard_core::InstanceFlavor::Business)
+        let settings = vaelkeep_server::Settings::new(dir.path().join("server.sqlite"))
+            .with_instance_flavor(vaelkeep_core::InstanceFlavor::Business)
             .with_key([0x77; 32])
             .with_admin("owner@example.com", "OwnerPassword#2026!")
             .with_initial_vault_kek(KeyBytes::new([62; 32]))
             .with_allowed_hosts([host])
             .with_allowed_origins([base_url.clone()]);
-        let router = vaelguard_server::app_with(settings).await.unwrap();
+        let router = vaelkeep_server::app_with(settings).await.unwrap();
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
@@ -467,7 +467,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
                 slug: "ssh-remote".into(),
                 name: "SSH Remote".into(),
                 description: None,
-                vault_kind: Some(vaelguard_core::VaultKind::Shared),
+                vault_kind: Some(vaelkeep_core::VaultKind::Shared),
                 encryption_mode: None,
                 current_inner_key_id: None,
                 initial_slots: Vec::new(),
@@ -476,7 +476,7 @@ fn cli_ssh_agent_local_and_remote_e2e() {
             .unwrap();
         assert_eq!(
             vault.encryption_mode,
-            vaelguard_core::EncryptionMode::ServerSealed,
+            vaelkeep_core::EncryptionMode::ServerSealed,
             "remote vault must be ServerSealed"
         );
         remote

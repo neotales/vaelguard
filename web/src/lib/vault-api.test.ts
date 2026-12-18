@@ -18,7 +18,7 @@ import {
 	getCapabilities,
 	revealSecret,
 	revealSecretField,
-	resolveVgUri,
+	resolveVkUri,
 	redeemMemberShare,
 	setSecretTags,
 	sshSignSecret,
@@ -233,14 +233,14 @@ void test('revealed secret and field wraps move values into wipeable buffers', (
 void test('member share creation wrap redacts the one-time token', () => {
 	const dto = {
 		share_id: 'share-1',
-		token: 'vgs_secret-token-value',
+		token: 'vks_secret-token-value',
 		expires_at: '2026-01-08T00:00:00Z',
 		max_views: 3,
 		pinned_row_version: 7,
 		projection: ['value']
 	};
 	const created = wrapCreatedMemberShare(dto);
-	assert.equal(created.token.toUtf8(), 'vgs_secret-token-value');
+	assert.equal(created.token.toUtf8(), 'vks_secret-token-value');
 	assert.equal(dto.token, '');
 	created.token.wipe();
 	assert.equal(created.token.isWiped, true);
@@ -341,9 +341,9 @@ void test('client: delete, tags, ssh-sign, share redeem and resolve keep secrets
 				value: encodeBytesToBase64(new TextEncoder().encode('shared-value'))
 			});
 		}
-		if (url.endsWith('/vg/resolve')) {
+		if (url.endsWith('/vk/resolve')) {
 			return jsonResponse({
-				uri: 'vg://prod/a%20b',
+				uri: 'vk://prod/a%20b',
 				canonical_target: 'value',
 				secret_id: 's1',
 				vault_id: 'vault-1',
@@ -358,7 +358,7 @@ void test('client: delete, tags, ssh-sign, share redeem and resolve keep secrets
 			return jsonResponse(
 				{
 					share_id: 'share-1',
-					token: 'vgs_once',
+					token: 'vks_once',
 					expires_at: '2026-01-08T00:00:00Z',
 					max_views: null,
 					pinned_row_version: 4,
@@ -396,19 +396,19 @@ void test('client: delete, tags, ssh-sign, share redeem and resolve keep secrets
 		pinned_row_version: 4,
 		projection: ['value']
 	});
-	assert.equal(created.token.toUtf8(), 'vgs_once');
+	assert.equal(created.token.toUtf8(), 'vks_once');
 	created.token.wipe();
 
-	const redeemed = await redeemMemberShare(SecretBuffer.fromUtf8('vgs_once'));
+	const redeemed = await redeemMemberShare(SecretBuffer.fromUtf8('vks_once'));
 	assert.equal(calls[5].url, '/api/v1/member-shares/redeem');
-	assert.equal(calls[5].url.includes('vgs_once'), false);
-	assert.deepEqual(bodyJson(calls[5].init), { token: 'vgs_once' });
+	assert.equal(calls[5].url.includes('vks_once'), false);
+	assert.deepEqual(bodyJson(calls[5].init), { token: 'vks_once' });
 	assert.equal(redeemed.value?.toUtf8(), 'shared-value');
 	redeemed.value?.wipe();
 
-	const resolved = await resolveVgUri('vg://prod/a%20b');
-	assert.equal(calls[6].url, '/api/v1/vg/resolve');
-	assert.deepEqual(bodyJson(calls[6].init), { uri: 'vg://prod/a%20b' });
+	const resolved = await resolveVkUri('vk://prod/a%20b');
+	assert.equal(calls[6].url, '/api/v1/vk/resolve');
+	assert.deepEqual(bodyJson(calls[6].init), { uri: 'vk://prod/a%20b' });
 	assert.equal(resolved.value?.toUtf8(), 'resolved');
 	resolved.value?.wipe();
 

@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use vaelguard_core::SecretBytes;
-use vaelguard_seal::{
+use vaelkeep_core::SecretBytes;
+use vaelkeep_seal::{
     BreachResult, MAX_HIBP_RANGE_BODY_BYTES, check_password_offline as seal_check_offline,
     ensure_breach_check_allowed, parse_hibp_range_response, sha1_prefix_and_suffix,
 };
@@ -85,13 +85,13 @@ pub async fn check_password_online_hibp_for_mode(
 pub(crate) async fn check_password_online_hibp_with_base(
     client: &reqwest::Client,
     base_url: &str,
-    split: &vaelguard_seal::BreachHashSplit,
+    split: &vaelkeep_seal::BreachHashSplit,
 ) -> Result<BreachResult, ClientError> {
     let url = format!("{base_url}{}", split.prefix());
     let mut resp = client
         .get(&url)
         .header("Add-Padding", "true")
-        .header("User-Agent", "vaelguard-client")
+        .header("User-Agent", "vaelkeep-client")
         .send()
         .await
         .map_err(|e| {

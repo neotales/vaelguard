@@ -1,6 +1,6 @@
 //! Scope-isolated named policy persistence over indexed dbapi parameters.
 //!
-//! Server-only: every operation rejects [`vaelguard_core::StoreFormat::LocalSqlite`]
+//! Server-only: every operation rejects [`vaelkeep_core::StoreFormat::LocalSqlite`]
 //! with [`StoreError::Unsupported`].
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
@@ -12,10 +12,10 @@ use neotales_dbapi::{
     Dialect, IsolationLevel, Parameter, Pool, QueryOptions, Row, RowLimit, TxOptions,
 };
 use std::sync::Arc;
-use vaelguard_access::{
+use vaelkeep_access::{
     AccessPolicyBindingRecord, AccessPolicyRecord, PolicyDocument, PrincipalKind,
 };
-use vaelguard_core::{ActorKind, Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
+use vaelkeep_core::{ActorKind, Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 
 /// Extension pool. Never uses the identity pool for split database deployments.
 #[derive(Clone)]
@@ -63,7 +63,7 @@ async fn lock_policy_set(tx: &mut dyn neotales_dbapi::Transaction<'_>) -> Result
 async fn check_admin(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
     scope_id: Id,
-    principal: &vaelguard_access::PrincipalContext,
+    principal: &vaelkeep_access::PrincipalContext,
     after_change: bool,
 ) -> Result<(), StoreError> {
     if principal.scope_id != scope_id {
@@ -85,16 +85,16 @@ async fn check_admin(
         .map_err(map_db_error)?;
     let policies = ps.iter().map(policy_row).collect::<Result<Vec<_>, _>>()?;
     let bindings = bs.iter().map(binding_row).collect::<Result<Vec<_>, _>>()?;
-    let request = vaelguard_access::AccessRequest {
+    let request = vaelkeep_access::AccessRequest {
         targets: vec!["*".into()],
         entry_id: None,
         path: None,
-        kind: vaelguard_access::AccessKind::Secret,
-        capability: vaelguard_access::AccessCapability::Admin,
+        kind: vaelkeep_access::AccessKind::Secret,
+        capability: vaelkeep_access::AccessCapability::Admin,
         scope_id: Some(scope_id),
         ..Default::default()
     };
-    let decision = vaelguard_access::evaluate(
+    let decision = vaelkeep_access::evaluate(
         &policies
             .iter()
             .map(AccessPolicyRecord::evaluation_policy)
@@ -105,9 +105,9 @@ async fn check_admin(
             .collect::<Vec<_>>(),
         principal,
         &request,
-        vaelguard_access::EmptyPolicy::DeferToLegacyGrant,
+        vaelkeep_access::EmptyPolicy::DeferToLegacyGrant,
     );
-    if decision.defer_legacy || decision.effect == vaelguard_access::Effect::Allow {
+    if decision.defer_legacy || decision.effect == vaelkeep_access::Effect::Allow {
         Ok(())
     } else if after_change {
         // Explicit conflict: the proposed policy set would lock out this admin.
@@ -260,7 +260,7 @@ impl AccessStore {
         &self,
         p: &AccessPolicyRecord,
         binding: Option<&AccessPolicyBindingRecord>,
-        principal: &vaelguard_access::PrincipalContext,
+        principal: &vaelkeep_access::PrincipalContext,
     ) -> Result<(), StoreError> {
         super::ensure_remote_server(self.store_format)?;
         validate_policy(p)?;
@@ -288,12 +288,12 @@ impl AccessStore {
             )
             .await
             .map_err(map_db_error)?;
-        let request = vaelguard_access::AccessRequest {
+        let request = vaelkeep_access::AccessRequest {
             targets: vec!["*".into()],
             entry_id: None,
             path: None,
-            kind: vaelguard_access::AccessKind::Secret,
-            capability: vaelguard_access::AccessCapability::Admin,
+            kind: vaelkeep_access::AccessKind::Secret,
+            capability: vaelkeep_access::AccessCapability::Admin,
             scope_id: Some(p.scope_id),
             ..Default::default()
         };
@@ -324,15 +324,15 @@ impl AccessStore {
                     .collect(),
             )
         };
-        if vaelguard_access::evaluate(
+        if vaelkeep_access::evaluate(
             &policies,
             &bindings,
             principal,
             &request,
-            vaelguard_access::EmptyPolicy::Deny,
+            vaelkeep_access::EmptyPolicy::Deny,
         )
         .effect
-            != vaelguard_access::Effect::Allow
+            != vaelkeep_access::Effect::Allow
         {
             return Err(StoreError::Denied);
         }
@@ -429,7 +429,7 @@ impl AccessStore {
         &self,
         p: &AccessPolicyRecord,
         expected: u64,
-        principal: &vaelguard_access::PrincipalContext,
+        principal: &vaelkeep_access::PrincipalContext,
     ) -> Result<(), StoreError> {
         super::ensure_remote_server(self.store_format)?;
         validate_policy(p)?;
@@ -465,7 +465,7 @@ impl AccessStore {
         policy: Id,
         expected: u64,
         now: Timestamp,
-        principal: &vaelguard_access::PrincipalContext,
+        principal: &vaelkeep_access::PrincipalContext,
     ) -> Result<(), StoreError> {
         super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
@@ -488,7 +488,7 @@ impl AccessStore {
     pub async fn create_binding(
         &self,
         b: &AccessPolicyBindingRecord,
-        principal: &vaelguard_access::PrincipalContext,
+        principal: &vaelkeep_access::PrincipalContext,
     ) -> Result<(), StoreError> {
         super::ensure_remote_server(self.store_format)?;
         validate_binding(b)?;
@@ -524,7 +524,7 @@ impl AccessStore {
         binding: Id,
         expected: u64,
         now: Timestamp,
-        principal: &vaelguard_access::PrincipalContext,
+        principal: &vaelkeep_access::PrincipalContext,
     ) -> Result<(), StoreError> {
         super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;

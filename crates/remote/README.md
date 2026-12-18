@@ -1,4 +1,4 @@
-# vaelguard-remote
+# vaelkeep-remote
 
 Remote secret adapters and KDBX persistence for the server. This library does
 not authorize callers: HTTP integrations must apply named policies before
@@ -14,12 +14,12 @@ calling `RemoteStore`, and filter list results per item.
 
 ## Mark 2 addressing
 
-Mounts are addressed as `vg://~<mount>/<key>[#<selector>]` with the validated
-Mark 2 types from `vaelguard-core` (`SecretKey`, `FieldKey`, `VgSelector`,
-`MountSlug`, `VgUri`). Mark 2 methods take an explicit `scope_id`
-(`vaelguard_core::Id`); the reserved root scope fails closed.
+Mounts are addressed as `vk://~<mount>/<key>[#<selector>]` with the validated
+Mark 2 types from `vaelkeep-core` (`SecretKey`, `FieldKey`, `VkSelector`,
+`MountSlug`, `VkUri`). Mark 2 methods take an explicit `scope_id`
+(`vaelkeep_core::Id`); the reserved root scope fails closed.
 
-`RemoteStore::selector_capabilities()` / `supports_selector(&VgSelector)`
+`RemoteStore::selector_capabilities()` / `supports_selector(&VkSelector)`
 declare what an adapter resolves. Flat external adapters advertise
 `RemoteSelectorCapabilities::external_value_only()`: `#value`, `#password`,
 and no selector resolve, while `#username`, `#url`, `#notes`, custom fields,
@@ -34,9 +34,9 @@ an empty-string or notes fallback). `ItemMeta` carries the validated
 `key=value` tags.
 
 Errors are closed categories. Remote values use zeroizing buffers, and metadata
-contains no value. KDBX helpers are re-exported from `vaelguard-import-kdbx`.
+contains no value. KDBX helpers are re-exported from `vaelkeep-import-kdbx`.
 See [server configuration and route contracts](../../docs/remote-stores.md).
 
 ```sh
-CARGO_BUILD_JOBS=2 cargo test -p vaelguard-remote --locked
+CARGO_BUILD_JOBS=2 cargo test -p vaelkeep-remote --locked
 ```

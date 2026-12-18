@@ -85,7 +85,7 @@
 	<Card.Root>
 		<Card.Header>
 			<DragonsGateMark class="size-8 text-primary" />
-			<Card.Title class="text-lg">Sign in to Vaelguard</Card.Title>
+			<Card.Title class="text-lg">Sign in to Vaelkeep</Card.Title>
 		</Card.Header>
 		<Card.Content>
 			{#if mode === 'vaelspire' || mode === 'hybrid'}

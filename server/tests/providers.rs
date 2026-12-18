@@ -1,10 +1,9 @@
 //! Provider dispatch, portable migrations, and opt-in live MySQL lifecycle coverage.
 
-use vaelguard_server::schema::{
-    PORTABLE_DIALECTS, vaelguard_audit_sink_module, vaelguard_bootstrap_module,
-    vaelguard_vault_module,
+use vaelkeep_server::schema::{
+    PORTABLE_DIALECTS, vaelkeep_audit_sink_module, vaelkeep_bootstrap_module, vaelkeep_vault_module,
 };
-use vaelguard_server::{Settings, StartupError, app_with};
+use vaelkeep_server::{Settings, StartupError, app_with};
 
 const D1_ERROR: &str = "Cloudflare D1 (d1://) requires a Workers wasm32 runtime; neotales-dbapi-d1 fails closed on interactive server Pool transactions";
 
@@ -12,18 +11,18 @@ const D1_ERROR: &str = "Cloudflare D1 (d1://) requires a Workers wasm32 runtime;
 /// validated first, then fail closed with this runtime provider gate.
 const PROVIDER_GATE_ERROR: &str = "SQLite and PostgreSQL are enabled in Mark 2 runtime pending MySQL/MariaDB/MSSQL/libSQL conformance & auth CI clearance";
 
-const UNSUPPORTED_AUTH_SCHEME_ERROR: &str = "unsupported VAELGUARD_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://; omit URL for SQLite; Workers-only: d1://)";
+const UNSUPPORTED_AUTH_SCHEME_ERROR: &str = "unsupported VAELKEEP_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://; omit URL for SQLite; Workers-only: d1://)";
 
-const UNSUPPORTED_VAULT_SCHEME_ERROR: &str = "unsupported VAELGUARD_VAULT_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://, SQLite path; gated: mysql://, mariadb://, mssql://, sqlserver://, libsql://; Workers-only: d1://)";
+const UNSUPPORTED_VAULT_SCHEME_ERROR: &str = "unsupported VAELKEEP_VAULT_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://, SQLite path; gated: mysql://, mariadb://, mssql://, sqlserver://, libsql://; Workers-only: d1://)";
 
 #[test]
 fn migration_modules_cover_all_seven_dialects() {
     assert_eq!(PORTABLE_DIALECTS.len(), 7);
     for module in [
-        vaelguard_vault_module().expect("vault module"),
-        vaelguard_bootstrap_module().expect("bootstrap module"),
-        vaelguard_audit_sink_module().expect("audit module"),
-        vaelguard_migrations::ext::wrap::vaelguard_vault_ext_wrap().expect("wrap module"),
+        vaelkeep_vault_module().expect("vault module"),
+        vaelkeep_bootstrap_module().expect("bootstrap module"),
+        vaelkeep_audit_sink_module().expect("audit module"),
+        vaelkeep_migrations::ext::wrap::vaelkeep_vault_ext_wrap().expect("wrap module"),
     ] {
         for dialect in PORTABLE_DIALECTS {
             assert!(module.supports_dialect(dialect), "{dialect:?}");
@@ -147,11 +146,11 @@ async fn d1_split_vault_is_rejected_before_auth_connects() {
 
 #[tokio::test]
 async fn mysql_live_full_vault_lifecycle() {
-    let Some(url) = std::env::var("VAELGUARD_TEST_MYSQL_URL")
+    let Some(url) = std::env::var("VAELKEEP_TEST_MYSQL_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
     else {
-        eprintln!("skipping mysql_live_full_vault_lifecycle: VAELGUARD_TEST_MYSQL_URL is unset");
+        eprintln!("skipping mysql_live_full_vault_lifecycle: VAELKEEP_TEST_MYSQL_URL is unset");
         return;
     };
     // Locked Decision 1: a syntactically valid MySQL auth URL is validated,

@@ -5,11 +5,11 @@
 use std::path::Path;
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{
+use vaelkeep_core::{
     encode_agent_allowed_fields, encode_canonical_permissions, format_rfc3339_micros,
     parse_agent_allowed_fields, parse_canonical_permissions, parse_rfc3339_micros,
 };
-use vaelguard_store::sqlite::validate_sqlite_open_path;
+use vaelkeep_store::sqlite::validate_sqlite_open_path;
 
 fuzz_target!(|data: &[u8]| {
     // 1. Validate raw OsStr bytes on Unix (non-UTF-8 paths must never bypass checks).

@@ -22,5 +22,5 @@ fuzz_target!(|data: &[u8]| {
             headers.append(name, value);
         }
     }
-    vaelguard_server::vaelspire::fuzz_parsers(data, &headers);
+    vaelkeep_server::vaelspire::fuzz_parsers(data, &headers);
 });

@@ -1,3 +1,3 @@
-/** The embedded build is a static site served by vaelguard-server. */
+/** The embedded build is a static site served by vaelkeep-server. */
 export const ssr = false;
 export const prerender = false;

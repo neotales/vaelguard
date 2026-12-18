@@ -1,7 +1,7 @@
 //! Standalone Mark 2 certificates (`vault_cert`) and keys (`vault_key`).
 //!
 //! These are fixed top-level domains (never secret templates): certificates seal a
-//! `VGPM2` tag-4 `CertificateBody`, private keys seal a tag-5 `KeyBody`. Public key
+//! `VKPM2` tag-4 `CertificateBody`, private keys seal a tag-5 `KeyBody`. Public key
 //! summaries never carry private material; private reveal requires `vault:reveal`
 //! scope plus `RevealField` and fails closed with `410` once revoked.
 #![allow(clippy::manual_let_else)]
@@ -17,20 +17,20 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use sha2::{Digest, Sha256};
-use vaelguard_access::{AccessCapability, AccessKind};
-use vaelguard_core::UnifiedKeyMaterial;
-use vaelguard_core::api::{
+use vaelkeep_access::{AccessCapability, AccessKind};
+use vaelkeep_core::UnifiedKeyMaterial;
+use vaelkeep_core::api::{
     Base64Bytes, CertDetailDto, CertSummaryDto, CreateCertDto, CreateKeyDto, KeyDetailDto,
     KeySummaryDto, ListCertsResponseDto, ListKeysResponseDto, SyncSeqResponseDto, UpdateCertDto,
     UpdateKeyDto, WireSecretBytes,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     AuditOutcome, CertEncoding, CertificateBody, EncryptionMode, Id, KeyBody, KeyBodyFormat,
     KeyUsage, KeyVisibility, SecretBytes, SlotLayer, StoreError, Timestamp, Vault, VaultCapability,
-    VaultCert, VaultKey, Vgpm2Codec, Vgpm2Payload, parse_rfc3339_micros, validate_domain_name,
-    validate_uuid_v7, vgpm2_tag,
+    VaultCert, VaultKey, Vkpm2Codec, Vkpm2Payload, parse_rfc3339_micros, validate_domain_name,
+    validate_uuid_v7, vkpm2_tag,
 };
-use vaelguard_seal::ContextAad;
+use vaelkeep_seal::ContextAad;
 use zeroize::Zeroizing;
 
 use crate::pki_ssh_signer::fips_mode;
@@ -48,7 +48,7 @@ use super::secrets::{
     DekCache, current_inner, current_outer, dek_for, epoch_u32, load_vault_live, open_inner,
     open_outer, resource_cap_allowed, seal_inner, seal_outer,
 };
-use vaelguard_core::KeyBytes;
+use vaelkeep_core::KeyBytes;
 
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
@@ -107,7 +107,7 @@ fn opt_ts(raw: Option<&str>, code: &'static str) -> Result<Option<Timestamp>, Re
     }
 }
 
-fn cert_summary(cert: &vaelguard_core::VaultCertMeta) -> Result<CertSummaryDto, Response> {
+fn cert_summary(cert: &vaelkeep_core::VaultCertMeta) -> Result<CertSummaryDto, Response> {
     Ok(CertSummaryDto {
         id: cert.id,
         vault_id: cert.vault_id,
@@ -136,7 +136,7 @@ fn cert_summary(cert: &vaelguard_core::VaultCertMeta) -> Result<CertSummaryDto, 
     })
 }
 
-fn key_summary(key: &vaelguard_core::VaultKeyMeta) -> Result<KeySummaryDto, Response> {
+fn key_summary(key: &vaelkeep_core::VaultKeyMeta) -> Result<KeySummaryDto, Response> {
     Ok(KeySummaryDto {
         id: key.id,
         vault_id: key.vault_id,
@@ -250,8 +250,8 @@ async fn decrypt_cert_body(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let pt = open_inner(&dek, &aad, &cert.cert_cipher)?;
-            match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::CERTIFICATE) {
-                Ok(Vgpm2Payload::Certificate(body)) => Ok(body),
+            match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::CERTIFICATE) {
+                Ok(Vkpm2Payload::Certificate(body)) => Ok(body),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -282,8 +282,8 @@ async fn decrypt_cert_body(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let inner = open_outer(&dek, &aad, &cert.cert_cipher)?;
-            match Vgpm2Codec::decode_expected(inner.expose(), vgpm2_tag::CERTIFICATE) {
-                Ok(Vgpm2Payload::Certificate(body)) => Ok(body),
+            match Vkpm2Codec::decode_expected(inner.expose(), vkpm2_tag::CERTIFICATE) {
+                Ok(Vkpm2Payload::Certificate(body)) => Ok(body),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -362,7 +362,7 @@ async fn seal_cert_ss(
     cert_id: Id,
     body: CertificateBody,
 ) -> Result<(Vec<u8>, Id, Id), Response> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Certificate(body))
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Certificate(body))
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_cert"))?;
     let (key_id, epoch, dek) = current_inner(state, caller.scope_id, vault, kek, cache).await?;
     let seal_id = Id::now_v7();
@@ -429,8 +429,8 @@ async fn decrypt_key_body(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let pt = open_inner(&dek, &aad, cipher)?;
-            match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::KEY) {
-                Ok(Vgpm2Payload::Key(body)) => Ok(body),
+            match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::KEY) {
+                Ok(Vkpm2Payload::Key(body)) => Ok(body),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -460,8 +460,8 @@ async fn decrypt_key_body(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let inner = open_outer(&dek, &aad, cipher)?;
-            match Vgpm2Codec::decode_expected(inner.expose(), vgpm2_tag::KEY) {
-                Ok(Vgpm2Payload::Key(body)) => Ok(body),
+            match Vkpm2Codec::decode_expected(inner.expose(), vkpm2_tag::KEY) {
+                Ok(Vkpm2Payload::Key(body)) => Ok(body),
                 _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")),
             }
         }
@@ -477,7 +477,7 @@ async fn seal_key_ss(
     key_id_item: Id,
     body: KeyBody,
 ) -> Result<(Vec<u8>, Id, Id), Response> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(body))
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(body))
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key"))?;
     let (kid, epoch, dek) = current_inner(state, caller.scope_id, vault, kek, cache).await?;
     let seal_id = Id::now_v7();
@@ -535,7 +535,7 @@ fn build_private_key_body(
     // validated Unified body with SSH wire public key.
     let fips = fips_mode();
     let material = parse_ssh_private_material(private_bytes, fips)?;
-    let line = vaelguard_seal::format_openssh_public_key(&material)
+    let line = vaelkeep_seal::format_openssh_public_key(&material)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key"))?;
     let b64_token = line
         .split(' ')
@@ -565,16 +565,16 @@ fn build_private_key_body(
 fn parse_ssh_private_material(bytes: &[u8], fips: bool) -> Result<UnifiedKeyMaterial, Response> {
     let text = String::from_utf8_lossy(bytes);
     if text.contains("BEGIN OPENSSH PRIVATE KEY") {
-        return vaelguard_seal::decrypt_openssh_private_key(bytes, None, fips)
+        return vaelkeep_seal::decrypt_openssh_private_key(bytes, None, fips)
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key"));
     }
     if let Ok(material) = (|| {
-        let der = vaelguard_seal::decode_plain_private_key_pem(bytes, fips)?;
-        vaelguard_seal::unified_key_from_pkcs8_der(&der, KeyUsage::Ssh, "", fips)
+        let der = vaelkeep_seal::decode_plain_private_key_pem(bytes, fips)?;
+        vaelkeep_seal::unified_key_from_pkcs8_der(&der, KeyUsage::Ssh, "", fips)
     })() {
         return Ok(material);
     }
-    vaelguard_seal::unified_key_from_pkcs8_der(bytes, KeyUsage::Ssh, "", fips)
+    vaelkeep_seal::unified_key_from_pkcs8_der(bytes, KeyUsage::Ssh, "", fips)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key"))
 }
 
@@ -2111,9 +2111,9 @@ pub(super) async fn reveal_key_handler(
                         return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                     };
                     if body.key_usage == KeyUsage::Ssh {
-                        match vaelguard_seal::encrypt_openssh_private_key(u, None, fips_mode()) {
+                        match vaelkeep_seal::encrypt_openssh_private_key(u, None, fips_mode()) {
                             Ok(pem) => pem.as_bytes().to_vec(),
-                            Err(_) => match vaelguard_seal::encode_pkcs8_plain_pem(
+                            Err(_) => match vaelkeep_seal::encode_pkcs8_plain_pem(
                                 priv_bytes.expose(),
                                 fips_mode(),
                             ) {

@@ -13,7 +13,7 @@ import { fileURLToPath, URL } from 'node:url';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const target = process.env.CARGO_TARGET_DIR ?? join(repo, 'target');
-const home = await mkdtemp({ prefix: 'vaelguard-live-e2e-' });
+const home = await mkdtemp({ prefix: 'vaelkeep-live-e2e-' });
 const password = 'DisposableWebPassword123!';
 let server;
 let browser;
@@ -52,7 +52,7 @@ try {
 	// Always rebuild: include_dir must embed the current web/build, not stale assets.
 	const build = spawn(
 		'cargo',
-		['build', '-p', 'vaelguard-server', '--features', 'embed-ui', '--locked'],
+		['build', '-p', 'vaelkeep-server', '--features', 'embed-ui', '--locked'],
 		{
 			cwd: repo,
 			env: { ...process.env, CARGO_BUILD_JOBS: '1', CARGO_TARGET_DIR: target },
@@ -75,17 +75,17 @@ try {
 	);
 	// Do not inherit another vault, auth provider, or host configuration.
 	const env = Object.fromEntries(
-		Object.entries(process.env).filter(([key]) => !key.startsWith('VAELGUARD_'))
+		Object.entries(process.env).filter(([key]) => !key.startsWith('VAELKEEP_'))
 	);
-	server = spawn(join(target, 'debug/vaelguard-server'), [], {
+	server = spawn(join(target, 'debug/vaelkeep-server'), [], {
 		cwd: home,
 		env: {
 			...env,
-			VAELGUARD_CONFIG: config,
-			VAELGUARD_AUTH_KEY: '43'.repeat(32),
-			VAELGUARD_VAULT_KEK: '44'.repeat(32),
-			VAELGUARD_ADMIN_EMAIL: 'admin@web.test',
-			VAELGUARD_ADMIN_PASSWORD: password
+			VAELKEEP_CONFIG: config,
+			VAELKEEP_AUTH_KEY: '43'.repeat(32),
+			VAELKEEP_VAULT_KEK: '44'.repeat(32),
+			VAELKEEP_ADMIN_EMAIL: 'admin@web.test',
+			VAELKEEP_ADMIN_PASSWORD: password
 		},
 		stdio: ['ignore', 'pipe', 'pipe']
 	});

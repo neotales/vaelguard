@@ -24,11 +24,11 @@ use neotales_dbapi::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use vaelguard_core::api::VaultHealthDto;
-use vaelguard_core::{KeyBytes, format_rfc3339_micros};
-use vaelguard_store::SqlDialect;
-use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
-use vaelguard_store::sqlite::OpenError as VaultOpenError;
+use vaelkeep_core::api::VaultHealthDto;
+use vaelkeep_core::{KeyBytes, format_rfc3339_micros};
+use vaelkeep_store::SqlDialect;
+use vaelkeep_store::postgres::OpenError as PostgresVaultOpenError;
+use vaelkeep_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
     FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
@@ -73,7 +73,7 @@ async fn acquire_configured_sqlite(
 }
 
 /// Ensure the SQLite store has a tenant and, once, a bootstrapped administrator inside a
-/// single `BEGIN IMMEDIATE` transaction over `vg_system_bootstrap`.
+/// single `BEGIN IMMEDIATE` transaction over `vk_system_bootstrap`.
 pub(crate) async fn bootstrap_sqlite(
     pool: &dyn SqlitePool,
     settings: &Settings,
@@ -99,7 +99,7 @@ pub(crate) async fn bootstrap_sqlite(
 }
 
 /// Ensure a networked SQL store (PostgreSQL, MySQL, MariaDB, or MSSQL) has a tenant and, once,
-/// a bootstrapped administrator inside a serialized transaction over `vg_system_bootstrap`.
+/// a bootstrapped administrator inside a serialized transaction over `vk_system_bootstrap`.
 pub(crate) async fn bootstrap_network_db(
     pool: &dyn DbPool,
     dialect: SqlDialect,
@@ -113,7 +113,7 @@ pub(crate) async fn bootstrap_network_db(
     let mysql_lock_held = if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
         let row = conn
             .fetch_first_async(
-                "SELECT GET_LOCK('vaelguard:bootstrap', 10) AS ok",
+                "SELECT GET_LOCK('vaelkeep:bootstrap', 10) AS ok",
                 QueryOptions::new().indexed([]),
             )
             .await
@@ -133,7 +133,7 @@ pub(crate) async fn bootstrap_network_db(
         match dialect {
             SqlDialect::Postgres => {
                 // Fixed domain lock key serializing bootstrap across concurrent server starts.
-                let lock_param = Parameter::new(DbType::I64, Value::I64(0x5647_424F_4F54_0001_i64))
+                let lock_param = Parameter::new(DbType::I64, Value::I64(0x564B_424F_4F54_0001_i64))
                     .expect("i64 lock parameter");
                 let _ = tx
                     .fetch_first_async(
@@ -147,7 +147,7 @@ pub(crate) async fn bootstrap_network_db(
                 // DBAPI rejects multi-statement batches; this fixed lock batch stays native.
                 let row = tx
                     .fetch_first_async(
-                        "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+                        "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelkeep:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
                         QueryOptions::new(),
                     )
                     .await
@@ -181,7 +181,7 @@ pub(crate) async fn bootstrap_network_db(
     if mysql_lock_held {
         let release = conn
             .fetch_first_async(
-                "SELECT RELEASE_LOCK('vaelguard:bootstrap') AS ok",
+                "SELECT RELEASE_LOCK('vaelkeep:bootstrap') AS ok",
                 QueryOptions::new().indexed([]),
             )
             .await
@@ -211,7 +211,7 @@ fn require_mysql_lock_result(row: Option<Row>, step: &'static str) -> Result<(),
 }
 
 /// Ensure the PostgreSQL store has a tenant and, once, a bootstrapped administrator inside a
-/// single advisory-locked transaction over `vg_system_bootstrap`.
+/// single advisory-locked transaction over `vk_system_bootstrap`.
 pub(crate) async fn bootstrap_postgres(
     pool: &dyn DbPool,
     settings: &Settings,
@@ -284,7 +284,7 @@ async fn bootstrap_tx<'session>(
 async fn bootstrap_row_tx<'session>(
     conn: &mut (dyn DbTransaction<'session> + 'session),
 ) -> Result<Option<Id>, StartupError> {
-    conn.from("vg_system_bootstrap")
+    conn.from("vk_system_bootstrap")
         .select("user_id")
         .where_eq("singleton", 1_i64)
         .first()
@@ -305,7 +305,7 @@ async fn write_bootstrap_row_tx<'session>(
         return Ok(());
     }
     let now_str = format_rfc3339_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
-    conn.insert_into("vg_system_bootstrap")
+    conn.insert_into("vk_system_bootstrap")
         .set("singleton", 1_i64)
         .set("user_id", id_parameter(user).value().clone())
         .set("completed_at", now_str)

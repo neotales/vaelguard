@@ -24,7 +24,7 @@
 //! # Example
 //!
 //! ```
-//! use vaelguard_import_kdbx::{KdbxCredentialsInput, REDACTED, server_limits};
+//! use vaelkeep_import_kdbx::{KdbxCredentialsInput, REDACTED, server_limits};
 //! use zeroize::Zeroizing;
 //!
 //! let creds = KdbxCredentialsInput::password_only(b"example-not-a-credential");

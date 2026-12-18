@@ -8,7 +8,7 @@ use base64::Engine as _;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use vaelguard_server::{Settings, app_with_handles};
+use vaelkeep_server::{Settings, app_with_handles};
 
 async fn body_json(resp: axum::response::Response) -> Value {
     let bytes = resp

@@ -60,7 +60,7 @@ jobs:
       - name: Audit root workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)
         run: |
           # neotales-dbapi-d1 -> worker 0.9.0 pulls chrono 0.4.45
-          # on wasm32 (RUSTSEC-2026-0543, unmaintained); vaelguard uses time.
+          # on wasm32 (RUSTSEC-2026-0543, unmaintained); vaelkeep uses time.
           cargo audit -f Cargo.lock -D warnings --ignore RUSTSEC-2026-0543
 
       - name: Audit fuzz workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)

@@ -1,12 +1,12 @@
-//! Self-describing `VG01` authenticated binary envelope, double-layer E2EE AAD builders,
-//! pre-KDF `DoS` bounds, and composite local unlock combiner for `vaelguard`.
+//! Self-describing `VK01` authenticated binary envelope, double-layer E2EE AAD builders,
+//! pre-KDF `DoS` bounds, and composite local unlock combiner for `vaelkeep`.
 //!
 //! # Example
 //! ```
-//! use vaelguard_core::{Id, KeyBytes};
-//! use vaelguard_seal::{
+//! use vaelkeep_core::{Id, KeyBytes};
+//! use vaelkeep_seal::{
 //!     ContextAad, CoreCustodyPolicy, CustodyPolicy, HeaderExt, KeyKind, KeyMaterial,
-//!     OpenLimits, SealConfig, SlotIntent, VgEnvelope,
+//!     OpenLimits, SealConfig, SlotIntent, VkEnvelope,
 //! };
 //!
 //! let dek = KeyBytes::new([0x42; 32]);
@@ -25,7 +25,7 @@
 //!     .validate_slot_intent(scope_id, vault_id, SlotIntent::OrgEscrowQuorum)
 //!     .is_err());
 //! let aad = ContextAad::secret_value(scope_id, vault_id, item_id, seal_id, key_id, 1).unwrap();
-//! let sealed = VgEnvelope::seal(
+//! let sealed = VkEnvelope::seal(
 //!     &SealConfig::symmetric_default(),
 //!     KeyMaterial::Symmetric(&dek),
 //!     &HeaderExt::default(),
@@ -33,7 +33,7 @@
 //!     b"plaintext",
 //! )
 //! .unwrap();
-//! let (_hdr, pt) = VgEnvelope::open(
+//! let (_hdr, pt) = VkEnvelope::open(
 //!     KeyMaterial::Symmetric(&dek),
 //!     KeyKind::SymmetricKey,
 //!     &OpenLimits::standard(),
@@ -59,7 +59,7 @@ pub mod otp;
 pub mod pkcs12;
 pub mod pwgen;
 pub mod unlock;
-pub mod vgdb1;
+pub mod vkdb1;
 
 pub use aad::{ContextAad, build_full_aad};
 #[cfg(any(test, feature = "fuzzing"))]
@@ -78,15 +78,15 @@ pub use custody::{
     CoreCustodyPolicy, CustodyDecision, CustodyError, CustodyPolicy, KeySlotMetadata,
     KeySlotProvider, SlotIntent,
 };
-pub use envelope::{KeyMaterial, SealConfig, VgEnvelope, WriteKdfConfig};
+pub use envelope::{KeyMaterial, SealConfig, VkEnvelope, WriteKdfConfig};
 pub use error::SealError;
 pub use header::{
     AEAD_TAG_LEN, CipherId, FIXED_HEADER_LEN, HeaderExt, KdfId, KdfParams, KeyKind,
     MAX_ATTACHMENT_ENVELOPE_BYTES, MAX_ATTACHMENT_PLAINTEXT_BYTES, MAX_DECODED_INNER_BYTES,
     MAX_DECODED_OUTER_BYTES, MAX_ENVELOPE_BYTES, MAX_HEADER_EXT_BYTES, MAX_KDF_PARAMS_BYTES,
     MIN_ENVELOPE_BYTES, OpenLimits, ParsedHeader, Pbkdf2Hash, TLV_CRITICAL_BIT, TLV_DEK_EPOCH,
-    TLV_DEK_ID, TLV_KEK_ID, TLV_KEY_HINT, TLV_RECIPIENT_KEY_ID, TLV_SLOT_ID, VG01_FORMAT_VER,
-    VG01_MAGIC, parse_header,
+    TLV_DEK_ID, TLV_KEK_ID, TLV_KEY_HINT, TLV_RECIPIENT_KEY_ID, TLV_SLOT_ID, VK01_FORMAT_VER,
+    VK01_MAGIC, parse_header,
 };
 pub use keygen::{
     convert_unified_public_key_for_usage, decode_plain_private_key_pem, encode_pkcs8_plain_pem,
@@ -122,13 +122,13 @@ pub use unlock::{
     seal_local_mk_with_manifest, seal_local_mk_with_manifest_fips, unlock_local_mk,
     yubikey_domain_challenge,
 };
-pub use vgdb1::{
-    DEFAULT_VGDB1_CHUNK_SIZE, MAX_VGDB1_CHUNK_SIZE, MAX_VGDB1_HEADER_BYTES,
-    MAX_VGDB1_PLAINTEXT_BYTES, MAX_VGDB1_SLOTS, MIN_VGDB1_CHUNK_SIZE, MIN_VGDB1_HEADER_BYTES,
-    MIN_VGDB1_SLOTS, SQLITE3_MAGIC, VGDB1_FIXED_HEADER_LEN, VGDB1_FLAG_FIPS_MODE,
-    VGDB1_FORMAT_VERSION, VGDB1_HEADER_MAC_LEN, VGDB1_MAGIC, VGDB1_SLOT_STATUS_ACTIVE,
-    Vgdb1CipherSuite, Vgdb1FactorHint, Vgdb1Header, Vgdb1HeaderSummary, Vgdb1KdfPolicy,
-    Vgdb1SealParams, Vgdb1UnlockSlot, is_sqlite3_magic, is_vgdb1_magic, open_vgdb1_container,
-    seal_vgdb1_container, seal_vgdb1_container_with_salt, validate_slot_label,
-    verify_vgdb1_header_only,
+pub use vkdb1::{
+    DEFAULT_VKDB1_CHUNK_SIZE, MAX_VKDB1_CHUNK_SIZE, MAX_VKDB1_HEADER_BYTES,
+    MAX_VKDB1_PLAINTEXT_BYTES, MAX_VKDB1_SLOTS, MIN_VKDB1_CHUNK_SIZE, MIN_VKDB1_HEADER_BYTES,
+    MIN_VKDB1_SLOTS, SQLITE3_MAGIC, VKDB1_FIXED_HEADER_LEN, VKDB1_FLAG_FIPS_MODE,
+    VKDB1_FORMAT_VERSION, VKDB1_HEADER_MAC_LEN, VKDB1_MAGIC, VKDB1_SLOT_STATUS_ACTIVE,
+    Vkdb1CipherSuite, Vkdb1FactorHint, Vkdb1Header, Vkdb1HeaderSummary, Vkdb1KdfPolicy,
+    Vkdb1SealParams, Vkdb1UnlockSlot, is_sqlite3_magic, is_vkdb1_magic, open_vkdb1_container,
+    seal_vkdb1_container, seal_vkdb1_container_with_salt, validate_slot_label,
+    verify_vkdb1_header_only,
 };

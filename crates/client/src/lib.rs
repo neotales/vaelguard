@@ -1,17 +1,17 @@
-//! Unified `vaelguard` Client SDK.
+//! Unified `vaelkeep` Client SDK.
 //!
 //! Supports:
-//! - [`RemoteClient`]: async HTTP client for `vaelguard-server` using session+CSRF or Bearer API key auth.
+//! - [`RemoteClient`]: async HTTP client for `vaelkeep-server` using session+CSRF or Bearer API key auth.
 //! - [`LocalVaultClient`]: standalone 1-file SQLite singleton-vault client
-//!   (`StoreFormat::LocalSqlite`, exactly one vault per `.vgdb`) with composite
+//!   (`StoreFormat::LocalSqlite`, exactly one vault per `.vkdb`) with composite
 //!   multi-factor unlock (`1..=8` AND-combined factors), rich local CRUD (groups,
 //!   KV tags, icons, attachments, custom fields, passkeys, TOTP/HOTP, agent policies), `VACUUM INTO`
 //!   backups, and [`generate_litestream_config`].
-//! - [`config`]: non-secret XDG `config.json` and multi-`.vgdb` profile management.
+//! - [`config`]: non-secret XDG `config.json` and multi-`.vkdb` profile management.
 //! - [`providers`]: hardware (`YubiKeyProvider`, `Fido2PrfProvider`) and OS keyring (`OsKeyringProvider`)
 //!   factor providers + two-phase discovery/unlock.
-//! - [`archive`]: `age` encrypted `VGA2` portable vault archive export/import.
-//! - [`merge`]: non-destructive `.vgdb` and `VGA2` merge engine.
+//! - [`archive`]: `age` encrypted `VKA2` portable vault archive export/import.
+//! - [`merge`]: non-destructive `.vkdb` and `VKA2` merge engine.
 //! - [`clipboard`]: timed keyed-BLAKE3-verified clipboard manager.
 //! - [`hibp`]: offline SHA-1 hashlist and strictly opt-in online HIBP k-anonymity range checks.
 //! - [`sync_vault`]: bidirectional local ↔ remote vault sync with non-destructive conflict copies.
@@ -31,14 +31,14 @@ pub mod remote;
 pub mod shell_trust;
 pub mod sync;
 mod uri_extract;
-pub mod vgdb1_io;
+pub mod vkdb1_io;
 
 pub use archive::{
     AgeExportTarget, AgeImportIdentity, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ITEMS,
-    MAX_ARCHIVE_RECORD_BYTES, MAX_SCRYPT_WORK_FACTOR, VGA2_MAGIC, VGA2_VERSION, Vga2Archive,
-    Vga2AttachmentRecord, Vga2CertRecord, Vga2FieldRecord, Vga2GroupRecord, Vga2IconRecord,
-    Vga2KeyRecord, Vga2SecretRecord, Vga2Tag, Vga2TemplateRecord, Vga2VaultHeader,
-    build_vga2_archive_from_vault, decode_vga2_archive, decrypt_age_bytes, encode_vga2_archive,
+    MAX_ARCHIVE_RECORD_BYTES, MAX_SCRYPT_WORK_FACTOR, VKA2_MAGIC, VKA2_VERSION, Vka2Archive,
+    Vka2AttachmentRecord, Vka2CertRecord, Vka2FieldRecord, Vka2GroupRecord, Vka2IconRecord,
+    Vka2KeyRecord, Vka2SecretRecord, Vka2Tag, Vka2TemplateRecord, Vka2VaultHeader,
+    build_vka2_archive_from_vault, decode_vka2_archive, decrypt_age_bytes, encode_vka2_archive,
     encrypt_age_bytes, export_vault_age, import_vault_age,
 };
 pub use clipboard::{
@@ -47,7 +47,7 @@ pub use clipboard::{
 pub use config::{
     DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS, DbProfile, MAX_CLIPBOARD_TTL_SECS,
     MAX_CONFIG_BYTES, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS, MIN_IDLE_LOCK_SECS,
-    VaelguardConfig, default_config_path, default_vgdb_path, ensure_secure_dir_0700, load_config,
+    VaelkeepConfig, default_config_path, default_vkdb_path, ensure_secure_dir_0700, load_config,
     parse_config_json, save_config, validate_config, validate_config_path,
 };
 pub use dotenv::{
@@ -61,13 +61,13 @@ pub use hibp::{
 };
 pub use local::agent::parse_and_hash_agent_token;
 pub use local::{
-    AttachmentMetaSummary, ImportBundleOutcome, ImportPassphraseSource, InitVgdbOptions,
+    AttachmentMetaSummary, ImportBundleOutcome, ImportPassphraseSource, InitVkdbOptions,
     KeyOrCertExportFormat, LocalSecretMetadataPatch, LocalSshIdentity, LocalVaultClient,
-    RevealedLocalField, RevealedLocalSecret, VgdbContainerMode, generate_litestream_config,
+    RevealedLocalField, RevealedLocalSecret, VkdbContainerMode, generate_litestream_config,
 };
 pub use merge::{
-    MergeReport, MergeStrategy, build_conflict_key, build_conflict_path, merge_vga2_archive,
-    merge_vgdb, merge_vgdb_with_options,
+    MergeReport, MergeStrategy, build_conflict_key, build_conflict_path, merge_vka2_archive,
+    merge_vkdb, merge_vkdb_with_options,
 };
 pub use providers::{
     FactorHintInfo, Fido2PrfProvider, Fido2TokenCliProvider, InMemoryKeyringProvider,
@@ -93,7 +93,7 @@ pub use shell_trust::{
     save_shell_trust_store, validate_shell_env_var, validate_shell_trust_store,
 };
 pub use sync::{SyncConflict, SyncReport, sync_vault};
-pub use uri_extract::extract_vg_field_from_payload;
-pub use vgdb1_io::{
-    DetectedContainer, read_vgdb1_header_unverified, sidecar_lock_path, sniff_container_format,
+pub use uri_extract::extract_vk_field_from_payload;
+pub use vkdb1_io::{
+    DetectedContainer, read_vkdb1_header_unverified, sidecar_lock_path, sniff_container_format,
 };

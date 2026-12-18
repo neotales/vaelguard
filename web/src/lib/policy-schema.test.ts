@@ -26,8 +26,8 @@ void test('policy contract: valid Mark 2 targets, kinds, capabilities and rule f
 			'jit:pool-1',
 			'ssh-ca:ca-1',
 			`vault:${uuid7}`,
-			'vg://home/caf%C3%A9#password',
-			'vg://~team-shared/prod/api/stripe-key#attachment:crt.pem'
+			'vk://home/caf%C3%A9#password',
+			'vk://~team-shared/prod/api/stripe-key#attachment:crt.pem'
 		],
 		entry_ids: ['café'],
 		path_patterns: ['db/**'],
@@ -87,11 +87,11 @@ void test('policy contract: rejects malformed values and duplicates', () => {
 	for (const changes of [
 		{ targets: ['slug:-bad'] },
 		{ targets: ['vault:018f0123-4567-489a-8abc-0123456789ab'] },
-		{ targets: ['vg://home/keys/path#Password'] },
-		{ targets: ['vg://home/caf%c3%a9'] },
-		{ targets: ['vg://home/a%41b'] },
-		{ targets: ['vg://home/a b'] },
-		{ targets: ['vg://home/a?x=1'] },
+		{ targets: ['vk://home/keys/path#Password'] },
+		{ targets: ['vk://home/caf%c3%a9'] },
+		{ targets: ['vk://home/a%41b'] },
+		{ targets: ['vk://home/a b'] },
+		{ targets: ['vk://home/a?x=1'] },
 		{ targets: ['*', '*'] },
 		{ kinds: ['cert', 'certificate'] },
 		{ kinds: ['invalid'] },

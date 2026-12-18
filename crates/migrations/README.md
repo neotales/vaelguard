@@ -1,6 +1,6 @@
-# vaelguard-migrations
+# vaelkeep-migrations
 
-The single owner of vaelguard's Rust schema definitions and migrations.
+The single owner of vaelkeep's Rust schema definitions and migrations.
 Default features are empty: portable vault and bootstrap schema rendering
 does not require a database driver or a store.
 
@@ -11,25 +11,25 @@ does not require a database driver or a store.
 
 Upstream `vaelx-laravel-dbapi` 0.1.0 compiles without implicitly enabling
 drivers. Server applications must explicitly enable their chosen upstream
-drivers, as the vaelguard server already does.
+drivers, as the vaelkeep server already does.
 
-[`vaelguard-store`](../store/README.md) and the server re-export these definitions
+[`vaelkeep-store`](../store/README.md) and the server re-export these definitions
 for compatibility. The store's `sqlite` and `postgres` features enable the matching
 migration drivers.
 The Mark 2 vault ledger is the `"vault"` module in `vault_schema_history`,
 kept separate from the auth (`auth_schema_history`) and server migration
 ledgers so single-DB and split-DB deployments behave identically.
 
-## Mark 2 vault schema (`vaelguard-vault/mark2`)
+## Mark 2 vault schema (`vaelkeep-vault/mark2`)
 
-Mark 2 is a clean slate (no upgrade path from pre-Mark-2 `vaelguard-vault/v1`):
+Mark 2 is a clean slate (no upgrade path from pre-Mark-2 `vaelkeep-vault/v1`):
 
-- Module identity `vaelguard_vault_mark2` / `vaelguard-vault/mark2`;
-  `vault_meta.schema_family = 'vgmk2'`, `schema_version = 1`, and
+- Module identity `vaelkeep_vault_mark2` / `vaelkeep-vault/mark2`;
+  `vault_meta.schema_family = 'vkmk2'`, `schema_version = 1`, and
   `min_reader_version = 1`.
 - Each dialect driver exposes a single version-`1` migration named
   `vault_schema_mark2` for the chosen format; there is no upgrade path from
-  pre-Mark-2 (`vaelguard-vault/v1`) schemas.
+  pre-Mark-2 (`vaelkeep-vault/v1`) schemas.
 - Two store formats, persisted verbatim in `vault_meta.store_format`:
   - `StoreFormat::LocalSqlite` (`local_sqlite`): one vault/scope per database
     file, enforced by `singleton` columns; server-only tables are omitted.

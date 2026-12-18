@@ -2,9 +2,9 @@
 //!
 //! Every vault-scoped query and mutation takes an explicit `(scope_id, vault_id)` pair.
 //! Core deployments hold exactly one `vault_scope` row (flavor `user`, `family`, or
-//! `business`); `vaelguard-ee` reuses the same tables across multiple org tenants through
-//! a `ScopeResolver` in `vaelguard-access` and a scoped session factory in
-//! `vaelguard-store`, without patching Core table layouts. `local/sqlite` deployments
+//! `business`); `vaelkeep-ee` reuses the same tables across multiple org tenants through
+//! a `ScopeResolver` in `vaelkeep-access` and a scoped session factory in
+//! `vaelkeep-store`, without patching Core table layouts. `local/sqlite` deployments
 //! additionally enforce the schema-level singleton constraint (one scope, one vault) at
 //! the SQL engine level and never expose multi-vault management operations.
 
@@ -313,7 +313,7 @@ pub struct StatefulFieldAdvanceRequest {
     pub plain_value: Option<String>,
     /// Replacement `SHA-256(plain_value)` index key (`plain` storage).
     pub plain_digest: Option<[u8; 32]>,
-    /// Replacement sealed value bytes (`sealed` storage, `VGPM2` tag `3`).
+    /// Replacement sealed value bytes (`sealed` storage, `VKPM2` tag `3`).
     pub sealed_value: Option<Vec<u8>>,
     /// Replacement seal identifier (`sealed` storage).
     pub seal_id: Option<Id>,
@@ -431,9 +431,9 @@ pub struct AgentTokenConsumeRequest {
     pub vault_id: Id,
     /// Target secret identifier.
     pub secret_id: Id,
-    /// Public 16-char `vgc_*` lookup prefix.
+    /// Public 16-char `vkc_*` lookup prefix.
     pub token_prefix: String,
-    /// SHA-256 digest of the presented `vgc_*` token (redacted via [`KeyBytes`]).
+    /// SHA-256 digest of the presented `vkc_*` token (redacted via [`KeyBytes`]).
     pub presented_token_hash: KeyBytes,
     /// Requested capability (`UseSecret` NEVER implies `ReadSecret`).
     pub capability: AgentCapability,
@@ -500,7 +500,7 @@ impl From<&VaultAuditInput> for AuditEvent {
 
 /// Core extension seam: receives typed redacted scoped audit events.
 ///
-/// `vaelguard-ee` composes additional cross-tenant audit streams behind this trait
+/// `vaelkeep-ee` composes additional cross-tenant audit streams behind this trait
 /// at binary startup; Core never depends on EE and a missing/failing sink fails closed
 /// where the caller requires durable audit.
 #[async_trait]
@@ -515,7 +515,7 @@ pub trait AuditSink: Send + Sync {
 /// Explicitly authorized encrypted export payload handed to [`PortalPublisher`].
 ///
 /// The payload is an already-encrypted copy published for the isolated Guest Portal
-/// (`vaelguard-ee`); it carries no Core cookies, bearer tokens, DEKs, or route access.
+/// (`vaelkeep-ee`); it carries no Core cookies, bearer tokens, DEKs, or route access.
 #[derive(Debug, Clone)]
 pub struct PortalPublishEnvelope {
     /// Origin `vault_scope.id`.
@@ -545,7 +545,7 @@ pub struct PortalPublishReceipt {
 
 /// Core extension seam: ingests explicitly authorized encrypted exports for the Guest Portal.
 ///
-/// Core ships no portal routes and never mounts guest access; `vaelguard-ee` implements
+/// Core ships no portal routes and never mounts guest access; `vaelkeep-ee` implements
 /// this trait against its separate portal contract with zero callback permissions into Core.
 #[async_trait]
 pub trait PortalPublisher: Send + Sync {
@@ -560,7 +560,7 @@ pub trait PortalPublisher: Send + Sync {
     ) -> Result<PortalPublishReceipt, StoreError>;
 }
 
-/// Async persistence port implemented by the database drivers in `vaelguard-store`.
+/// Async persistence port implemented by the database drivers in `vaelkeep-store`.
 ///
 /// Vault-scoped operations always take explicit `(scope_id, vault_id)`. Mutating
 /// vault-scoped operations return the new per-vault `sync_seq` unless documented
@@ -2040,7 +2040,7 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Verify a `vgc_*` agent token hash and active status (`revoked_at`, `expires_at`,
+    /// Verify a `vkc_*` agent token hash and active status (`revoked_at`, `expires_at`,
     /// `max_uses`) without evaluating item policies or consuming a token use.
     async fn verify_agent_token_status(
         &self,
@@ -2114,7 +2114,7 @@ pub trait VaultStore: Send + Sync {
     }
 }
 
-/// Repository alias trait for `vaelguard-store` / `vaelguard-ee` composition.
+/// Repository alias trait for `vaelkeep-store` / `vaelkeep-ee` composition.
 ///
 /// Every [`VaultStore`] automatically implements `VaultRepository`; enterprise code
 /// routes per-tenant pools behind this trait without patching Core table layouts.

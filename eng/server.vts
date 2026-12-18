@@ -9,13 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { resolveScriptArgv } from './lib.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const help = `Usage: VAELGUARD_SERVER_ARGS="COMMAND [OPTIONS]" vjs eng/server.vts
+const help = `Usage: VAELKEEP_SERVER_ARGS="COMMAND [OPTIONS]" vjs eng/server.vts
 
 Commands: up, down, logs, status, build, dev, help
 Options: --db sqlite|postgres|mysql|mariadb, --port PORT,
          --env-file PATH, --build (up), --volumes (down)
 
-VaelJS v0.0.0-alpha.15 accepts KEY=VALUE prefixes before the script (use VAELGUARD_SERVER_ARGS or vael.jsonc tasks).
+VaelJS v0.0.0-alpha.15 accepts KEY=VALUE prefixes before the script (use VAELKEEP_SERVER_ARGS or vael.jsonc tasks).
 `;
 
 function hex(length: number): string {
@@ -36,15 +36,15 @@ function createEnv(file: string, db: string): void {
 	const dbPass = hex(24);
 	const rootPass = hex(24);
 	const url = db === 'sqlite' ? '' :
-		`${db === 'postgres' ? 'postgres' : 'mysql'}://vaelguard:${dbPass}@${db}:${db === 'postgres' ? 5432 : 3306}/vaelguard`;
+		`${db === 'postgres' ? 'postgres' : 'mysql'}://vaelkeep:${dbPass}@${db}:${db === 'postgres' ? 5432 : 3306}/vaelkeep`;
 	const content = [
-		`VAELGUARD_DB_KIND=${db}`,
-		`VAELGUARD_AUTH_KEY=${hex(32)}`,
-		'VAELGUARD_ADMIN_EMAIL=admin@vaelguard.local',
-		`VAELGUARD_ADMIN_PASSWORD=${pass}`,
-		`VAELGUARD_DB_PASSWORD=${dbPass}`,
-		`VAELGUARD_DB_ROOT_PASSWORD=${rootPass}`,
-		`VAELGUARD_DATABASE_URL=${url}`,
+		`VAELKEEP_DB_KIND=${db}`,
+		`VAELKEEP_AUTH_KEY=${hex(32)}`,
+		'VAELKEEP_ADMIN_EMAIL=admin@vaelkeep.local',
+		`VAELKEEP_ADMIN_PASSWORD=${pass}`,
+		`VAELKEEP_DB_PASSWORD=${dbPass}`,
+		`VAELKEEP_DB_ROOT_PASSWORD=${rootPass}`,
+		`VAELKEEP_DATABASE_URL=${url}`,
 		''
 	].join('\n');
 	try {
@@ -55,7 +55,7 @@ function createEnv(file: string, db: string): void {
 	}
 	if (process.platform !== 'win32') chmodSync(file, 0o600);
 	console.log(`Created ${file} (keep it private and back it up).`);
-	console.log(`Initial administrator: admin@vaelguard.local\nInitial password: ${pass}`);
+	console.log(`Initial administrator: admin@vaelkeep.local\nInitial password: ${pass}`);
 }
 
 function readEnv(file: string): Record<string, string> {
@@ -117,7 +117,7 @@ async function health(port: number): Promise<boolean> {
 }
 
 async function main(): Promise<void> {
-	const args = resolveScriptArgv('VAELGUARD_SERVER_ARGS');
+	const args = resolveScriptArgv('VAELKEEP_SERVER_ARGS');
 	const action = args.shift() ?? 'help';
 	const values: Record<string, string> = {};
 	const flags = new Set<string>();
@@ -138,8 +138,8 @@ async function main(): Promise<void> {
 		console.log(`Healthy: http://127.0.0.1:${port}/health`);
 		return;
 	}
-	if (action === 'build') return command('docker', ['build', '-t', 'vaelguard-server:local', '.']);
-	const file = path.resolve(root, values['--env-file'] ?? (action === 'dev' ? '.vaelguard/dev.env' : '.vaelguard/server.env'));
+	if (action === 'build') return command('docker', ['build', '-t', 'vaelkeep-server:local', '.']);
+	const file = path.resolve(root, values['--env-file'] ?? (action === 'dev' ? '.vaelkeep/dev.env' : '.vaelkeep/server.env'));
 	if (action === 'up' || action === 'dev') createEnv(file, db);
 	try { lstatSync(file); } catch (error) {
 		if (isNotFoundError(error)) throw new Error(`Missing ${file}; run up first`);
@@ -150,22 +150,22 @@ async function main(): Promise<void> {
 		throw new Error('Env file must be a regular file inaccessible to group and others');
 	}
 	const env = readEnv(file);
-	if (!env.VAELGUARD_AUTH_KEY || !env.VAELGUARD_ADMIN_EMAIL || !env.VAELGUARD_ADMIN_PASSWORD) {
+	if (!env.VAELKEEP_AUTH_KEY || !env.VAELKEEP_ADMIN_EMAIL || !env.VAELKEEP_ADMIN_PASSWORD) {
 		throw new Error('Env file is incomplete; restore it from a backup or create a new one');
 	}
-	if (env.VAELGUARD_DB_KIND !== db) throw new Error('Database does not match the existing env file; use a separate env file');
+	if (env.VAELKEEP_DB_KIND !== db) throw new Error('Database does not match the existing env file; use a separate env file');
 	const config = path.join(path.dirname(file), `server-${port}.toml`);
 	if (action === 'up') ensureConfig(config, port);
-	const composeEnv = { VAELGUARD_PORT: portText, VAELGUARD_ENV_FILE: file, VAELGUARD_CONFIG_FILE: config };
+	const composeEnv = { VAELKEEP_PORT: portText, VAELKEEP_ENV_FILE: file, VAELKEEP_CONFIG_FILE: config };
 	const base = ['compose', '--env-file', file, ...(db === 'sqlite' ? [] : ['--profile', db])];
-	const service = db === 'sqlite' ? 'vaelguard' : `vaelguard-${db}`;
+	const service = db === 'sqlite' ? 'vaelkeep' : `vaelkeep-${db}`;
 	if (action === 'up') {
 		await command('docker', [...base, 'up', '-d', ...(flags.has('--build') ? ['--build'] : []), service], composeEnv);
 		for (let attempt = 0; attempt < 90; attempt++) {
 			if (await health(port)) {
 				console.log(`Server ready: http://127.0.0.1:${port}/`);
 				console.log('Sign in via the web UI and create an API key, then:');
-				console.log(`  VAELGUARD_API_KEY='<your-api-key>' vaelguard --server http://127.0.0.1:${port} vault list`);
+				console.log(`  VAELKEEP_API_KEY='<your-api-key>' vaelkeep --server http://127.0.0.1:${port} vault list`);
 				return;
 			}
 			await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -178,19 +178,19 @@ async function main(): Promise<void> {
 		if (port !== 8787) throw new Error('dev currently requires port 8787 (host/origin allowlists need TOML configuration)');
 		if (db !== 'sqlite') {
 			await command('docker', [...base, 'up', '-d', '--wait', db], composeEnv);
-			env.VAELGUARD_DATABASE_URL = env.VAELGUARD_DATABASE_URL.replace(`@${db}:`, '@127.0.0.1:');
-			const hostPort = process.env.VAELGUARD_DB_PORT;
+			env.VAELKEEP_DATABASE_URL = env.VAELKEEP_DATABASE_URL.replace(`@${db}:`, '@127.0.0.1:');
+			const hostPort = process.env.VAELKEEP_DB_PORT;
 			if (hostPort) {
 				const number = Number(hostPort);
-				if (!/^\d+$/.test(hostPort) || number < 1 || number > 65535) throw new Error('Invalid VAELGUARD_DB_PORT');
-				env.VAELGUARD_DATABASE_URL = env.VAELGUARD_DATABASE_URL.replace(
+				if (!/^\d+$/.test(hostPort) || number < 1 || number > 65535) throw new Error('Invalid VAELKEEP_DB_PORT');
+				env.VAELKEEP_DATABASE_URL = env.VAELKEEP_DATABASE_URL.replace(
 					`@127.0.0.1:${db === 'postgres' ? 5432 : 3306}/`, `@127.0.0.1:${hostPort}/`
 				);
 			}
 		}
-		const dir = path.join(root, '.vaelguard');
+		const dir = path.join(root, '.vaelkeep');
 		mkdirSync(dir, { recursive: true });
-		await command('cargo', ['run', '--locked', '--manifest-path', path.join(root, 'Cargo.toml'), '-p', 'vaelguard-server'], { ...env, VAELGUARD_LISTEN: `127.0.0.1:${port}` }, dir);
+		await command('cargo', ['run', '--locked', '--manifest-path', path.join(root, 'Cargo.toml'), '-p', 'vaelkeep-server'], { ...env, VAELKEEP_LISTEN: `127.0.0.1:${port}` }, dir);
 		return;
 	}
 	throw new Error(`Unknown command: ${action}`);

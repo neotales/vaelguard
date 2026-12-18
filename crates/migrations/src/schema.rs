@@ -3,14 +3,14 @@
 //!
 //! Upstream schema 0.1.2 ships `IndexColumn::prefix` and
 //! `PartialIndexFallback::DropPredicateNonUnique`. This local renderer owns
-//! the clean-slate Mark 2 (`vaelguard-vault/mark2`) vault DDL. See
+//! the clean-slate Mark 2 (`vaelkeep-vault/mark2`) vault DDL. See
 //! `tests/upstream_schema.rs`.
 
 use std::fmt::Write as _;
 
 use neotales_dbapi::Dialect;
 
-/// All seven SQL dialects targeted by `vaelguard` Rust-style migrations.
+/// All seven SQL dialects targeted by `vaelkeep` Rust-style migrations.
 pub const PORTABLE_DIALECTS: [Dialect; 7] = [
     Dialect::Sqlite,
     Dialect::Postgres,

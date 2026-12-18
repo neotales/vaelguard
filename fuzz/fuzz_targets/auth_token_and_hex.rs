@@ -13,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
             .header(header::AUTHORIZATION, value.clone())
             .body(Body::empty())
             .expect("a request with a valid authorization header");
-        if let Some(key) = vaelguard_server::presented_key(&auth_request) {
+        if let Some(key) = vaelkeep_server::presented_key(&auth_request) {
             let raw = value.to_str().expect("presented_key requires valid utf-8");
             assert!(raw.starts_with("Bearer ") || raw.starts_with("bearer "));
             assert!(!key.is_empty());
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
             .header("x-api-key", value.clone())
             .body(Body::empty())
             .expect("a request with a valid x-api-key header");
-        if let Some(key) = vaelguard_server::presented_key(&api_key_request) {
+        if let Some(key) = vaelkeep_server::presented_key(&api_key_request) {
             let raw = value.to_str().expect("presented_key requires valid utf-8");
             assert!(!key.is_empty());
             assert!(
@@ -43,19 +43,19 @@ fuzz_target!(|data: &[u8]| {
             .header("x-api-key", value)
             .body(Body::empty())
             .expect("a request with both headers");
-        assert!(vaelguard_server::presented_key(&dual_request).is_none());
+        assert!(vaelkeep_server::presented_key(&dual_request).is_none());
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
-        let decoded = vaelguard_server::decode_hex(text);
+        let decoded = vaelkeep_server::decode_hex(text);
         let valid_hex = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
         assert_eq!(decoded.is_some(), valid_hex);
         if let Some(key) = decoded {
-            assert_eq!(key.as_bytes().len(), vaelguard_server::KEY_LEN);
+            assert_eq!(key.as_bytes().len(), vaelkeep_server::KEY_LEN);
             assert_eq!(format!("{key:?}"), "DigestKey([redacted])");
         }
 
-        if let Ok(normalized) = vaelguard_server::normalized_email(text) {
+        if let Ok(normalized) = vaelkeep_server::normalized_email(text) {
             assert!(normalized.len() <= 254);
             assert!(
                 !normalized
@@ -67,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(!domain.is_empty());
             assert!(!domain.contains('@'));
             assert_eq!(
-                vaelguard_server::normalized_email(&normalized),
+                vaelkeep_server::normalized_email(&normalized),
                 Ok(normalized.clone())
             );
         }

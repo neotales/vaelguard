@@ -1,4 +1,4 @@
-//! Unified CSPRNG key generation for all 11 [`vaelguard_core::KeyKind`] variants.
+//! Unified CSPRNG key generation for all 11 [`vaelkeep_core::KeyKind`] variants.
 
 use std::fmt;
 
@@ -21,7 +21,7 @@ use rsa::{
 use sec1::{EcParameters, EcPrivateKey};
 use spki::{AlgorithmIdentifier, SubjectPublicKeyInfoRef};
 use subtle::ConstantTimeEq as _;
-use vaelguard_core::{
+use vaelkeep_core::{
     KeyBody, KeyBodyFormat, KeyKind, KeyUsage, KeyVisibility, SecretBytes, UnifiedKeyMaterial,
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};

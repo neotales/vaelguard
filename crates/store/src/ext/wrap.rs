@@ -1,7 +1,7 @@
 //! Scope-scoped, single-use wrapped-response persistence.
 //!
-//! Only a SHA-256 digest of the raw `vgw_` token is stored. The payload is an opaque `VG01`
-//! ciphertext bound by [`ContextAad::wrapped_response`](vaelguard_seal::ContextAad::wrapped_response)
+//! Only a SHA-256 digest of the raw `vkw_` token is stored. The payload is an opaque `VK01`
+//! ciphertext bound by [`ContextAad::wrapped_response`](vaelkeep_seal::ContextAad::wrapped_response)
 //! to the scope, wrap row, and the row revision observed before consumption. Consuming a row
 //! is one conditional write inside the extension write transaction; a replay sees
 //! `consumed_at` set and is indistinguishable from an unknown or expired token.
@@ -15,12 +15,12 @@ use neotales_dbapi::{Dialect, Executor as _, Parameter, Pool, QueryOptions, Row,
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
+use vaelkeep_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 use zeroize::Zeroizing;
 
 /// Raw wrapped-response token prefix.
-pub const WRAP_TOKEN_PREFIX: &str = "vgw_";
-/// Exact encoded token length: `"vgw_"` plus unpadded base64url of 32 CSPRNG bytes.
+pub const WRAP_TOKEN_PREFIX: &str = "vkw_";
+/// Exact encoded token length: `"vkw_"` plus unpadded base64url of 32 CSPRNG bytes.
 pub const WRAP_TOKEN_LEN: usize = 47;
 /// Maximum HTTP body accepted by wrap, unwrap, and lookup.
 pub const MAX_WRAP_HTTP_BODY_BYTES: usize = 64 * 1024;
@@ -45,7 +45,7 @@ pub struct WrappedResponse {
     pub id: Id,
     /// Scope boundary.
     pub scope_id: Id,
-    /// SHA-256 of the raw `vgw_` token.
+    /// SHA-256 of the raw `vkw_` token.
     pub token_digest: [u8; 32],
     /// Active server KEK identifier used by the envelope header.
     pub kek_id: String,
@@ -179,7 +179,7 @@ fn validate(row: &WrappedResponse) -> Result<(), StoreError> {
         || row.consumed_at.is_some()
         || row.row_version != 0
         || !(MIN_ENVELOPE_BYTES..=MAX_WRAP_CIPHER_BYTES).contains(&row.payload_cipher.len())
-        || !row.payload_cipher.starts_with(b"VG01")
+        || !row.payload_cipher.starts_with(b"VK01")
     {
         return Err(StoreError::Invalid);
     }
@@ -219,7 +219,7 @@ fn row_to_consumed(row: &Row) -> Result<ConsumedWrappedResponse, StoreError> {
     })
 }
 
-/// Strict structural validation for a raw `vgw_` token (prefix, length, alphabet).
+/// Strict structural validation for a raw `vkw_` token (prefix, length, alphabet).
 #[must_use]
 pub fn validate_wrap_token(token: &str) -> bool {
     let Some(rest) = token.as_bytes().strip_prefix(WRAP_TOKEN_PREFIX.as_bytes()) else {
@@ -387,7 +387,7 @@ impl WrappedResponseStore {
         let mut session = self.write_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         crate::tx_helpers::lock_vault_meta(&mut tx).await?;
-        let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
+        let now = vaelkeep_core::floor_micros(Timestamp::now_utc())?;
         let now_p = ts_p(now)?;
         let row = tx
             .fetch_first_async(
@@ -468,8 +468,8 @@ mod tests {
             "A".repeat(WRAP_TOKEN_LEN - WRAP_TOKEN_PREFIX.len())
         );
         assert!(validate_wrap_token(&token));
-        assert!(!validate_wrap_token("vgw_short"));
-        assert!(!validate_wrap_token(&token.replace("vgw_", "vgt_")));
+        assert!(!validate_wrap_token("vkw_short"));
+        assert!(!validate_wrap_token(&token.replace("vkw_", "vgt_")));
         assert!(!validate_wrap_token(&format!("{token}=")));
         assert!(!validate_wrap_token(&format!("{token}?")));
     }

@@ -56,7 +56,7 @@ const docs: Record<string, string> = {
 	rules: 'Rules in evaluation order.',
 	effect: 'Whether matching requests are allowed or denied.',
 	targets:
-		'Vault, backend, PKI, JIT, SSH CA, slug, or vg URI targets. An empty array matches nothing.',
+		'Vault, backend, PKI, JIT, SSH CA, slug, or vk URI targets. An empty array matches nothing.',
 	entry_ids: 'Exact entry identifiers. An empty array imposes no constraint.',
 	path_patterns:
 		'Exact paths or suffix wildcards /* and /**. An empty array imposes no constraint.',
@@ -85,7 +85,7 @@ const properties = {
 	targets: arraySchema(docs.targets, 32, {
 		type: 'string',
 		description:
-			'A wildcard, slug, backend, pki, jit or ssh-ca slug, vault UUIDv7, or canonical vg URI.'
+			'A wildcard, slug, backend, pki, jit or ssh-ca slug, vault UUIDv7, or canonical vk URI.'
 	}),
 	entry_ids: arraySchema(docs.entry_ids, 64, {
 		type: 'string',
@@ -126,7 +126,7 @@ const properties = {
 const ruleKeys = Object.keys(properties);
 export const POLICY_JSON_SCHEMA = {
 	$schema: 'https://json-schema.org/draft/2020-12/schema',
-	title: 'Vaelguard access policy',
+	title: 'Vaelkeep access policy',
 	description: 'Versioned access policy document.',
 	type: 'object',
 	additionalProperties: false,
@@ -363,7 +363,7 @@ function isUnreservedByte(byte: number): boolean {
 	);
 }
 /** Canonical wire segment check: literal unreserved bytes or uppercase `%XX` only. */
-function vgSegmentValid(raw: string): boolean {
+function vkSegmentValid(raw: string): boolean {
 	if (raw.length === 0) return false;
 	const bytes = new TextEncoder().encode(raw);
 	for (let i = 0; i < bytes.length; i++) {
@@ -380,9 +380,9 @@ function vgSegmentValid(raw: string): boolean {
 	}
 	return true;
 }
-function vgUriValid(value: string): boolean {
+function vkUriValid(value: string): boolean {
 	if (value.includes('?') || byteLength(value) > 3220 || control.test(value)) return false;
-	const match = /^vg:\/\/([^/#]+)\/([^#]*)(?:#(.*))?$/su.exec(value);
+	const match = /^vk:\/\/([^/#]+)\/([^#]*)(?:#(.*))?$/su.exec(value);
 	if (!match) return false;
 	const authority = match[1].startsWith('~') ? match[1].slice(1) : match[1];
 	if (!slug(authority)) return false;
@@ -390,7 +390,7 @@ function vgUriValid(value: string): boolean {
 	if (keyPart.length === 0) return false;
 	const segments = keyPart.split('/');
 	// At most 8 parent groups plus the leaf segment.
-	if (segments.length > 9 || !segments.every((segment) => vgSegmentValid(segment))) return false;
+	if (segments.length > 9 || !segments.every((segment) => vkSegmentValid(segment))) return false;
 	if (!selectorValid(match[3])) return false;
 	// Decoded segments must not be traversal markers (percent forms decode to `.` / `..`).
 	const decoded = segments.map((segment) => {
@@ -419,7 +419,7 @@ function targetValid(value: string): boolean {
 	for (const prefix of ['slug:', 'backend:', 'pki:', 'jit:', 'ssh-ca:', 'ssh_ca:']) {
 		if (value.startsWith(prefix)) return slug(value.slice(prefix.length));
 	}
-	return vgUriValid(value);
+	return vkUriValid(value);
 }
 function allTagValid(value: string): boolean {
 	const parsed = parseTagPair(value);

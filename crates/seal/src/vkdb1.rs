@@ -1,6 +1,6 @@
-//! `VGDB1` whole-file encrypted SQLite container codec and streaming chunk AEAD/EtM.
+//! `VKDB1` whole-file encrypted SQLite container codec and streaming chunk AEAD/EtM.
 //!
-//! Implements the `VGDB1\0` binary container format (big-endian fixed 90-byte prefix, `1..=64`
+//! Implements the `VKDB1\0` binary container format (big-endian fixed 90-byte prefix, `1..=64`
 //! canonical unlock slots, `HMAC-SHA256` header MAC, and deterministic per-chunk authenticated
 //! encryption across Suites 1–3) with strict pre-KDF bounds and `FIPS_MODE` policy gating.
 
@@ -18,7 +18,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelguard_core::{
+use vaelkeep_core::{
     Id, KeyBytes, LocalFactorKind, validate_local_factor_hint_json, validate_uuid_v7,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -27,43 +27,43 @@ use crate::error::SealError;
 use crate::header::{AEAD_TAG_LEN, KeyKind, OpenLimits, parse_header};
 use crate::unlock::FactorManifest;
 
-/// `VGDB1\0` 6-byte container magic header.
-pub const VGDB1_MAGIC: [u8; 6] = *b"VGDB1\0";
+/// `VKDB1\0` 6-byte container magic header.
+pub const VKDB1_MAGIC: [u8; 6] = *b"VKDB1\0";
 /// `SQLite format 3\0` 16-byte plaintext database magic header.
 pub const SQLITE3_MAGIC: [u8; 16] = *b"SQLite format 3\0";
-/// Supported `VGDB1` format version (`1`).
-pub const VGDB1_FORMAT_VERSION: u16 = 1;
+/// Supported `VKDB1` format version (`1`).
+pub const VKDB1_FORMAT_VERSION: u16 = 1;
 /// Fixed header prefix byte length (`90` bytes).
-pub const VGDB1_FIXED_HEADER_LEN: usize = 90;
+pub const VKDB1_FIXED_HEADER_LEN: usize = 90;
 /// `HMAC-SHA256` header MAC length (`32` bytes).
-pub const VGDB1_HEADER_MAC_LEN: usize = 32;
-/// Minimum valid `VGDB1` header byte length (`90` fixed + `93` min 1-slot + `32` MAC = `215`).
-pub const MIN_VGDB1_HEADER_BYTES: usize = 215;
-/// Maximum valid `VGDB1` header byte length (`256 KiB`).
-pub const MAX_VGDB1_HEADER_BYTES: usize = 262_144;
-/// Maximum `VGDB1` decrypted SQLite payload size (`256 MiB`).
-pub const MAX_VGDB1_PLAINTEXT_BYTES: u64 = 268_435_456;
+pub const VKDB1_HEADER_MAC_LEN: usize = 32;
+/// Minimum valid `VKDB1` header byte length (`90` fixed + `93` min 1-slot + `32` MAC = `215`).
+pub const MIN_VKDB1_HEADER_BYTES: usize = 215;
+/// Maximum valid `VKDB1` header byte length (`256 KiB`).
+pub const MAX_VKDB1_HEADER_BYTES: usize = 262_144;
+/// Maximum `VKDB1` decrypted SQLite payload size (`256 MiB`).
+pub const MAX_VKDB1_PLAINTEXT_BYTES: u64 = 268_435_456;
 /// Minimum chunk size (`4 KiB`).
-pub const MIN_VGDB1_CHUNK_SIZE: u32 = 4096;
+pub const MIN_VKDB1_CHUNK_SIZE: u32 = 4096;
 /// Maximum chunk size (`1 MiB`).
-pub const MAX_VGDB1_CHUNK_SIZE: u32 = 1_048_576;
+pub const MAX_VKDB1_CHUNK_SIZE: u32 = 1_048_576;
 /// Default chunk size (`64 KiB`).
-pub const DEFAULT_VGDB1_CHUNK_SIZE: u32 = 65_536;
-/// Minimum active unlock slot count in a `VGDB1` header (`1`).
-pub const MIN_VGDB1_SLOTS: usize = 1;
-/// Maximum active unlock slot count in a `VGDB1` header (`64`).
-pub const MAX_VGDB1_SLOTS: usize = 64;
+pub const DEFAULT_VKDB1_CHUNK_SIZE: u32 = 65_536;
+/// Minimum active unlock slot count in a `VKDB1` header (`1`).
+pub const MIN_VKDB1_SLOTS: usize = 1;
+/// Maximum active unlock slot count in a `VKDB1` header (`64`).
+pub const MAX_VKDB1_SLOTS: usize = 64;
 /// Header flag bit 0: strict `FIPS_MODE` container enforcement (`0x0000_0001`).
-pub const VGDB1_FLAG_FIPS_MODE: u32 = 0x0000_0001;
+pub const VKDB1_FLAG_FIPS_MODE: u32 = 0x0000_0001;
 /// Active unlock slot status wire tag (`1`).
-pub const VGDB1_SLOT_STATUS_ACTIVE: u8 = 1;
+pub const VKDB1_SLOT_STATUS_ACTIVE: u8 = 1;
 /// Maximum slot label length in UTF-8 bytes (`128`).
 const MAX_SLOT_LABEL_BYTES: usize = 128;
 /// Maximum factor manifest bytes per slot (`4096`).
 const MAX_SLOT_MANIFEST_BYTES: usize = 4096;
-/// Minimum wrapped `local_mk` `VG01` envelope bytes (`62`).
+/// Minimum wrapped `local_mk` `VK01` envelope bytes (`62`).
 const MIN_SLOT_WRAPPED_BYTES: usize = 62;
-/// Maximum wrapped `local_mk` `VG01` envelope bytes (`4096`).
+/// Maximum wrapped `local_mk` `VK01` envelope bytes (`4096`).
 const MAX_SLOT_WRAPPED_BYTES: usize = 4096;
 /// Expected plaintext length of Mark 2 `WrappedLocalMkBody` (`32` bytes).
 const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 32;
@@ -76,10 +76,10 @@ const MAX_HINT_JSON_BYTES: usize = 1024;
 /// Fixed per-chunk framing prefix length (`8B chunk_idx + 1B is_final + 4B ct_len = 13B`).
 const CHUNK_FRAME_PREFIX_LEN: usize = 13;
 
-/// Return `true` if `prefix` begins with the 6-byte `VGDB1\0` container magic.
+/// Return `true` if `prefix` begins with the 6-byte `VKDB1\0` container magic.
 #[must_use]
-pub fn is_vgdb1_magic(prefix: &[u8]) -> bool {
-    prefix.len() >= VGDB1_MAGIC.len() && prefix[..VGDB1_MAGIC.len()] == VGDB1_MAGIC
+pub fn is_vkdb1_magic(prefix: &[u8]) -> bool {
+    prefix.len() >= VKDB1_MAGIC.len() && prefix[..VKDB1_MAGIC.len()] == VKDB1_MAGIC
 }
 
 /// Return `true` if `prefix` begins with the 16-byte `SQLite format 3\0` magic.
@@ -88,10 +88,10 @@ pub fn is_sqlite3_magic(prefix: &[u8]) -> bool {
     prefix.len() >= SQLITE3_MAGIC.len() && prefix[..SQLITE3_MAGIC.len()] == SQLITE3_MAGIC
 }
 
-/// `VGDB1` chunk authenticated encryption cipher suite (`cipher_suite: u8`).
+/// `VKDB1` chunk authenticated encryption cipher suite (`cipher_suite: u8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum Vgdb1CipherSuite {
+pub enum Vkdb1CipherSuite {
     /// Suite `1`: `XChaCha20-Poly1305` (24-byte nonce, 16-byte AEAD tag; standard default).
     XChaCha20Poly1305 = 1,
     /// Suite `2`: `AES-256-CTR + HMAC-SHA256` Encrypt-then-MAC (16-byte IV, 32-byte tag; FIPS default).
@@ -100,7 +100,7 @@ pub enum Vgdb1CipherSuite {
     Aes256Gcm = 3,
 }
 
-impl Vgdb1CipherSuite {
+impl Vkdb1CipherSuite {
     /// Decode from raw header `cipher_suite` byte.
     ///
     /// # Errors
@@ -140,17 +140,17 @@ impl Vgdb1CipherSuite {
     }
 }
 
-/// `VGDB1` slot KDF policy (`kdf_policy: u8`).
+/// `VKDB1` slot KDF policy (`kdf_policy: u8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-pub enum Vgdb1KdfPolicy {
+pub enum Vkdb1KdfPolicy {
     /// `0`: Standard mode (`Argon2id` / `BLAKE3` / `YubiKeyChallenge` / `XChaCha20` allowed).
     Standard = 0,
     /// `1`: Strict FIPS policy (`PBKDF2-HMAC-SHA256 >= 600k`, `SHA-256` keyfiles, `AES-256-GCM` slot wrapping).
     Fips = 1,
 }
 
-impl Vgdb1KdfPolicy {
+impl Vkdb1KdfPolicy {
     /// Decode from raw header `kdf_policy` byte.
     ///
     /// # Errors
@@ -164,9 +164,9 @@ impl Vgdb1KdfPolicy {
     }
 }
 
-/// Pre-unlock non-secret hardware/keyring discovery hint attached to a [`Vgdb1UnlockSlot`].
+/// Pre-unlock non-secret hardware/keyring discovery hint attached to a [`Vkdb1UnlockSlot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vgdb1FactorHint {
+pub struct Vkdb1FactorHint {
     /// Zero-based index into the slot's [`FactorManifest::descriptors`].
     pub factor_idx: u8,
     /// Factor kind (`Fido2HmacSecret`, `OsKeyring`, or `YubiKeyChallenge`).
@@ -175,9 +175,9 @@ pub struct Vgdb1FactorHint {
     pub hint_json: String,
 }
 
-/// Canonical unlock slot entry stored inside a `VGDB1` container header.
+/// Canonical unlock slot entry stored inside a `VKDB1` container header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vgdb1UnlockSlot {
+pub struct Vkdb1UnlockSlot {
     /// Unique `UUIDv7` slot identifier.
     pub slot_id: Id,
     /// Master key epoch (`>= 1`).
@@ -188,25 +188,25 @@ pub struct Vgdb1UnlockSlot {
     pub slot_label: String,
     /// Binary-encoded [`FactorManifest`] bytes (`2..=4096`).
     pub factor_manifest: Vec<u8>,
-    /// `VG01` envelope wrapping `WrappedLocalMkBody` (`62..=4096`).
+    /// `VK01` envelope wrapping `WrappedLocalMkBody` (`62..=4096`).
     pub wrapped_local_mk: Vec<u8>,
     /// Strictly ascending per-factor hints (`0..=8`).
-    pub factor_hints: Vec<Vgdb1FactorHint>,
+    pub factor_hints: Vec<Vkdb1FactorHint>,
 }
 
-/// Fast 90-byte fixed-prefix summary returned by [`verify_vgdb1_header_only`].
+/// Fast 90-byte fixed-prefix summary returned by [`verify_vkdb1_header_only`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Vgdb1HeaderSummary {
+pub struct Vkdb1HeaderSummary {
     /// Container format version (`1`).
     pub format_version: u16,
     /// Total header length in bytes including the 32-byte `header_mac`.
     pub header_len: u32,
-    /// Bitfield flags (`VGDB1_FLAG_FIPS_MODE = 0x0000_0001`).
+    /// Bitfield flags (`VKDB1_FLAG_FIPS_MODE = 0x0000_0001`).
     pub flags: u32,
     /// Chunk cipher suite.
-    pub cipher_suite: Vgdb1CipherSuite,
+    pub cipher_suite: Vkdb1CipherSuite,
     /// Slot KDF policy.
-    pub kdf_policy: Vgdb1KdfPolicy,
+    pub kdf_policy: Vkdb1KdfPolicy,
     /// Chunk plaintext size in bytes (`4096..=1_048_576`, multiple of `16`).
     pub chunk_size: u32,
     /// Immutable database `UUIDv7` bytes.
@@ -221,27 +221,27 @@ pub struct Vgdb1HeaderSummary {
     pub slot_count: u16,
 }
 
-impl Vgdb1HeaderSummary {
-    /// Return `true` if `VGDB1_FLAG_FIPS_MODE` is set in `flags`.
+impl Vkdb1HeaderSummary {
+    /// Return `true` if `VKDB1_FLAG_FIPS_MODE` is set in `flags`.
     #[must_use]
     pub const fn fips_mode(self) -> bool {
-        (self.flags & VGDB1_FLAG_FIPS_MODE) != 0
+        (self.flags & VKDB1_FLAG_FIPS_MODE) != 0
     }
 }
 
-/// Full parsed `VGDB1` container header.
+/// Full parsed `VKDB1` container header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vgdb1Header {
+pub struct Vkdb1Header {
     /// Container format version (`1`).
     pub format_version: u16,
     /// Total header length in bytes including `header_mac`.
     pub header_len: u32,
-    /// Bitfield flags (`VGDB1_FLAG_FIPS_MODE = 0x0000_0001`).
+    /// Bitfield flags (`VKDB1_FLAG_FIPS_MODE = 0x0000_0001`).
     pub flags: u32,
     /// Chunk cipher suite.
-    pub cipher_suite: Vgdb1CipherSuite,
+    pub cipher_suite: Vkdb1CipherSuite,
     /// Slot KDF policy.
-    pub kdf_policy: Vgdb1KdfPolicy,
+    pub kdf_policy: Vkdb1KdfPolicy,
     /// Chunk plaintext size in bytes.
     pub chunk_size: u32,
     /// Immutable database `UUIDv7` bytes.
@@ -253,22 +253,22 @@ pub struct Vgdb1Header {
     /// Exact decrypted SQLite payload length in bytes.
     pub plaintext_len: u64,
     /// Canonical active unlock slots (`1..=64`).
-    pub unlock_slots: Vec<Vgdb1UnlockSlot>,
+    pub unlock_slots: Vec<Vkdb1UnlockSlot>,
     /// `HMAC-SHA256` header MAC covering `header[0..header_len - 32]`.
     pub header_mac: [u8; 32],
 }
 
-impl Vgdb1Header {
-    /// Return `true` if `VGDB1_FLAG_FIPS_MODE` is set in `flags`.
+impl Vkdb1Header {
+    /// Return `true` if `VKDB1_FLAG_FIPS_MODE` is set in `flags`.
     #[must_use]
     pub const fn fips_mode(&self) -> bool {
-        (self.flags & VGDB1_FLAG_FIPS_MODE) != 0
+        (self.flags & VKDB1_FLAG_FIPS_MODE) != 0
     }
 
-    /// Decode and structurally validate a `VGDB1` header without `local_mk` (pre-unlock slot/hint
+    /// Decode and structurally validate a `VKDB1` header without `local_mk` (pre-unlock slot/hint
     /// discovery and `FIPS_MODE` policy checks).
     ///
-    /// Does **not** verify `header_mac` (call [`open_vgdb1_container`] with `local_mk` to
+    /// Does **not** verify `header_mac` (call [`open_vkdb1_container`] with `local_mk` to
     /// authenticate the header and decrypt chunks).
     ///
     /// # Errors
@@ -276,22 +276,22 @@ impl Vgdb1Header {
     /// unsupported format/cipher, invalid slot/manifest/hint metadata, or `FIPS_MODE` policy
     /// violations on any slot.
     pub fn decode_unverified(bytes: &[u8]) -> Result<Self, SealError> {
-        let summary = verify_vgdb1_header_only(bytes)?;
+        let summary = verify_vkdb1_header_only(bytes)?;
         let header_len = usize::try_from(summary.header_len).map_err(|_| SealError::Oversized)?;
         if bytes.len() < header_len {
             return Err(SealError::Truncated);
         }
 
         let mac_offset = header_len
-            .checked_sub(VGDB1_HEADER_MAC_LEN)
+            .checked_sub(VKDB1_HEADER_MAC_LEN)
             .ok_or(SealError::Corrupt)?;
-        let slot_limits = if summary.fips_mode() || summary.kdf_policy == Vgdb1KdfPolicy::Fips {
+        let slot_limits = if summary.fips_mode() || summary.kdf_policy == Vkdb1KdfPolicy::Fips {
             OpenLimits::fips()
         } else {
             OpenLimits::standard()
         };
 
-        let mut pos = VGDB1_FIXED_HEADER_LEN;
+        let mut pos = VKDB1_FIXED_HEADER_LEN;
         let slot_count = usize::from(summary.slot_count);
         let mut unlock_slots = Vec::with_capacity(slot_count);
         let mut seen_slot_ids = HashSet::with_capacity(slot_count);
@@ -308,7 +308,7 @@ impl Vgdb1Header {
             return Err(SealError::Corrupt);
         }
 
-        let mut header_mac = [0u8; VGDB1_HEADER_MAC_LEN];
+        let mut header_mac = [0u8; VKDB1_HEADER_MAC_LEN];
         header_mac.copy_from_slice(&bytes[mac_offset..header_len]);
 
         Ok(Self {
@@ -328,15 +328,15 @@ impl Vgdb1Header {
     }
 }
 
-/// Parameters for sealing a `VGDB1` container via [`seal_vgdb1_container`].
+/// Parameters for sealing a `VKDB1` container via [`seal_vkdb1_container`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Vgdb1SealParams {
-    /// Header flags (`0` or `VGDB1_FLAG_FIPS_MODE`).
+pub struct Vkdb1SealParams {
+    /// Header flags (`0` or `VKDB1_FLAG_FIPS_MODE`).
     pub flags: u32,
     /// Chunk authenticated encryption cipher suite.
-    pub cipher_suite: Vgdb1CipherSuite,
+    pub cipher_suite: Vkdb1CipherSuite,
     /// Slot KDF policy (`Standard` or `Fips`).
-    pub kdf_policy: Vgdb1KdfPolicy,
+    pub kdf_policy: Vkdb1KdfPolicy,
     /// Chunk plaintext size (`4096..=1_048_576`, multiple of `16`).
     pub chunk_size: u32,
     /// Immutable database `UUIDv7` bytes.
@@ -344,10 +344,10 @@ pub struct Vgdb1SealParams {
     /// Monotonic write generation counter (`>= 1`).
     pub generation: u64,
     /// Active unlock slots (`1..=64`).
-    pub unlock_slots: Vec<Vgdb1UnlockSlot>,
+    pub unlock_slots: Vec<Vkdb1UnlockSlot>,
 }
 
-/// Validate a `VGDB1` slot label (`1..=128` UTF-8 bytes, trimmed, no ASCII or Unicode control chars).
+/// Validate a `VKDB1` slot label (`1..=128` UTF-8 bytes, trimmed, no ASCII or Unicode control chars).
 ///
 /// # Errors
 /// Returns [`SealError::InvalidInput`] if `label` violates length, trimming, or control-char rules.
@@ -363,41 +363,41 @@ pub fn validate_slot_label(label: &str) -> Result<(), SealError> {
     Ok(())
 }
 
-/// Parse and validate ONLY the 90-byte fixed `VGDB1` header prefix (for fast CAS generation checks
+/// Parse and validate ONLY the 90-byte fixed `VKDB1` header prefix (for fast CAS generation checks
 /// and pre-slot-parse bounds enforcement).
 ///
 /// # Errors
 /// Returns [`SealError`] on truncation (`< 90` bytes), corrupt magic/flags/bounds/salt/UUIDv7,
 /// unsupported format or cipher, oversized header/plaintext, or `FIPS_MODE` violations.
-pub fn verify_vgdb1_header_only(header_prefix: &[u8]) -> Result<Vgdb1HeaderSummary, SealError> {
-    if header_prefix.len() < VGDB1_FIXED_HEADER_LEN {
+pub fn verify_vkdb1_header_only(header_prefix: &[u8]) -> Result<Vkdb1HeaderSummary, SealError> {
+    if header_prefix.len() < VKDB1_FIXED_HEADER_LEN {
         return Err(SealError::Truncated);
     }
-    if header_prefix[0..6] != VGDB1_MAGIC {
+    if header_prefix[0..6] != VKDB1_MAGIC {
         return Err(SealError::Corrupt);
     }
 
     let format_version = be_u16(header_prefix, 6);
-    if format_version != VGDB1_FORMAT_VERSION {
+    if format_version != VKDB1_FORMAT_VERSION {
         return Err(SealError::UnsupportedFormat);
     }
 
     let header_len = be_u32(header_prefix, 8);
     let header_len_usize = usize::try_from(header_len).map_err(|_| SealError::Oversized)?;
-    if header_len_usize < MIN_VGDB1_HEADER_BYTES {
+    if header_len_usize < MIN_VKDB1_HEADER_BYTES {
         return Err(SealError::Corrupt);
     }
-    if header_len_usize > MAX_VGDB1_HEADER_BYTES {
+    if header_len_usize > MAX_VKDB1_HEADER_BYTES {
         return Err(SealError::Oversized);
     }
 
     let flags = be_u32(header_prefix, 12);
-    if (flags & !VGDB1_FLAG_FIPS_MODE) != 0 {
+    if (flags & !VKDB1_FLAG_FIPS_MODE) != 0 {
         return Err(SealError::Corrupt);
     }
 
-    let cipher_suite = Vgdb1CipherSuite::from_byte(header_prefix[16])?;
-    let kdf_policy = Vgdb1KdfPolicy::from_byte(header_prefix[17])?;
+    let cipher_suite = Vkdb1CipherSuite::from_byte(header_prefix[16])?;
+    let kdf_policy = Vkdb1KdfPolicy::from_byte(header_prefix[17])?;
     validate_fips_header_policy(flags, cipher_suite, kdf_policy)?;
 
     if be_u16(header_prefix, 18) != 0 {
@@ -405,7 +405,7 @@ pub fn verify_vgdb1_header_only(header_prefix: &[u8]) -> Result<Vgdb1HeaderSumma
     }
 
     let chunk_size = be_u32(header_prefix, 20);
-    if !(MIN_VGDB1_CHUNK_SIZE..=MAX_VGDB1_CHUNK_SIZE).contains(&chunk_size)
+    if !(MIN_VKDB1_CHUNK_SIZE..=MAX_VKDB1_CHUNK_SIZE).contains(&chunk_size)
         || !chunk_size.is_multiple_of(16)
     {
         return Err(SealError::Corrupt);
@@ -429,16 +429,16 @@ pub fn verify_vgdb1_header_only(header_prefix: &[u8]) -> Result<Vgdb1HeaderSumma
     }
 
     let plaintext_len = be_u64(header_prefix, 80);
-    if plaintext_len > MAX_VGDB1_PLAINTEXT_BYTES {
+    if plaintext_len > MAX_VKDB1_PLAINTEXT_BYTES {
         return Err(SealError::Oversized);
     }
 
     let slot_count = be_u16(header_prefix, 88);
-    if !(MIN_VGDB1_SLOTS..=MAX_VGDB1_SLOTS).contains(&usize::from(slot_count)) {
+    if !(MIN_VKDB1_SLOTS..=MAX_VKDB1_SLOTS).contains(&usize::from(slot_count)) {
         return Err(SealError::Corrupt);
     }
 
-    Ok(Vgdb1HeaderSummary {
+    Ok(Vkdb1HeaderSummary {
         format_version,
         header_len,
         flags,
@@ -455,11 +455,11 @@ pub fn verify_vgdb1_header_only(header_prefix: &[u8]) -> Result<Vgdb1HeaderSumma
 
 fn validate_fips_header_policy(
     flags: u32,
-    cipher_suite: Vgdb1CipherSuite,
-    kdf_policy: Vgdb1KdfPolicy,
+    cipher_suite: Vkdb1CipherSuite,
+    kdf_policy: Vkdb1KdfPolicy,
 ) -> Result<(), SealError> {
-    if (flags & VGDB1_FLAG_FIPS_MODE) != 0 {
-        if kdf_policy != Vgdb1KdfPolicy::Fips {
+    if (flags & VKDB1_FLAG_FIPS_MODE) != 0 {
+        if kdf_policy != Vkdb1KdfPolicy::Fips {
             return Err(SealError::FipsDisallowed(
                 "FLAG_FIPS_MODE requires FIPS kdf_policy",
             ));
@@ -499,7 +499,7 @@ fn be_u64(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
-/// Seal `plaintext_sqlite` into a self-contained `VGDB1` encrypted container using `local_mk`.
+/// Seal `plaintext_sqlite` into a self-contained `VKDB1` encrypted container using `local_mk`.
 ///
 /// Samples a fresh 32-byte CSPRNG `file_salt` on every invocation, validates all header params and
 /// unlock slots against standard/FIPS policies, authenticates the header with `HMAC-SHA256`, and
@@ -508,8 +508,8 @@ fn be_u64(bytes: &[u8], offset: usize) -> u64 {
 /// # Errors
 /// Returns [`SealError`] on invalid configuration/slots, `FIPS_MODE` violations, oversized input,
 /// CSPRNG failure, or AEAD failure.
-pub fn seal_vgdb1_container(
-    params: &Vgdb1SealParams,
+pub fn seal_vkdb1_container(
+    params: &Vkdb1SealParams,
     local_mk: &KeyBytes,
     plaintext_sqlite: &[u8],
 ) -> Result<Vec<u8>, SealError> {
@@ -518,19 +518,19 @@ pub fn seal_vgdb1_container(
     if bool::from(file_salt.ct_eq(&[0u8; 32])) {
         return Err(SealError::RngFailure);
     }
-    seal_vgdb1_container_with_salt(params, local_mk, plaintext_sqlite, file_salt)
+    seal_vkdb1_container_with_salt(params, local_mk, plaintext_sqlite, file_salt)
 }
 
-/// Deterministic `VGDB1` container sealing helper accepting an explicit non-zero 32-byte
+/// Deterministic `VKDB1` container sealing helper accepting an explicit non-zero 32-byte
 /// `file_salt` (intended for KAT / vector verification; production callers must use
-/// [`seal_vgdb1_container`]).
+/// [`seal_vkdb1_container`]).
 ///
 /// # Errors
 /// Returns [`SealError`] on all-zero `file_salt`, invalid configuration/slots, `FIPS_MODE`
 /// violations, oversized input, or AEAD failure.
 #[doc(hidden)]
-pub fn seal_vgdb1_container_with_salt(
-    params: &Vgdb1SealParams,
+pub fn seal_vkdb1_container_with_salt(
+    params: &Vkdb1SealParams,
     local_mk: &KeyBytes,
     plaintext_sqlite: &[u8],
     file_salt: [u8; 32],
@@ -540,25 +540,25 @@ pub fn seal_vgdb1_container_with_salt(
     }
     let encoded_slots = validate_seal_params_and_encode_slots(params)?;
     let plaintext_len = u64::try_from(plaintext_sqlite.len()).map_err(|_| SealError::Oversized)?;
-    if plaintext_len > MAX_VGDB1_PLAINTEXT_BYTES {
+    if plaintext_len > MAX_VKDB1_PLAINTEXT_BYTES {
         return Err(SealError::Oversized);
     }
 
-    let header_len_usize = VGDB1_FIXED_HEADER_LEN
+    let header_len_usize = VKDB1_FIXED_HEADER_LEN
         .checked_add(encoded_slots.len())
-        .and_then(|n| n.checked_add(VGDB1_HEADER_MAC_LEN))
+        .and_then(|n| n.checked_add(VKDB1_HEADER_MAC_LEN))
         .ok_or(SealError::Oversized)?;
-    if header_len_usize < MIN_VGDB1_HEADER_BYTES {
+    if header_len_usize < MIN_VKDB1_HEADER_BYTES {
         return Err(SealError::Corrupt);
     }
-    if header_len_usize > MAX_VGDB1_HEADER_BYTES {
+    if header_len_usize > MAX_VKDB1_HEADER_BYTES {
         return Err(SealError::Oversized);
     }
 
     let keys = derive_container_keys(
         &file_salt,
         local_mk,
-        VGDB1_FORMAT_VERSION,
+        VKDB1_FORMAT_VERSION,
         params.flags,
         params.cipher_suite,
         &params.db_id,
@@ -573,7 +573,7 @@ pub fn seal_vgdb1_container_with_salt(
     )?;
 
     let mut out = Zeroizing::new(Vec::with_capacity(total_len));
-    write_vgdb1_header(
+    write_vkdb1_header(
         &mut out,
         params,
         header_len_usize,
@@ -598,24 +598,24 @@ pub fn seal_vgdb1_container_with_salt(
     Ok(std::mem::take(&mut *out))
 }
 
-fn validate_seal_params_and_encode_slots(params: &Vgdb1SealParams) -> Result<Vec<u8>, SealError> {
-    if (params.flags & !VGDB1_FLAG_FIPS_MODE) != 0 {
+fn validate_seal_params_and_encode_slots(params: &Vkdb1SealParams) -> Result<Vec<u8>, SealError> {
+    if (params.flags & !VKDB1_FLAG_FIPS_MODE) != 0 {
         return Err(SealError::InvalidConfig);
     }
     validate_fips_header_policy(params.flags, params.cipher_suite, params.kdf_policy)?;
-    if !(MIN_VGDB1_CHUNK_SIZE..=MAX_VGDB1_CHUNK_SIZE).contains(&params.chunk_size)
+    if !(MIN_VKDB1_CHUNK_SIZE..=MAX_VKDB1_CHUNK_SIZE).contains(&params.chunk_size)
         || !params.chunk_size.is_multiple_of(16)
         || !validate_uuid_v7(Id::from_bytes(params.db_id))
         || params.generation < 1
     {
         return Err(SealError::InvalidConfig);
     }
-    if !(MIN_VGDB1_SLOTS..=MAX_VGDB1_SLOTS).contains(&params.unlock_slots.len()) {
+    if !(MIN_VKDB1_SLOTS..=MAX_VKDB1_SLOTS).contains(&params.unlock_slots.len()) {
         return Err(SealError::InvalidInput);
     }
 
-    let fips_mode = (params.flags & VGDB1_FLAG_FIPS_MODE) != 0;
-    let slot_limits = if fips_mode || params.kdf_policy == Vgdb1KdfPolicy::Fips {
+    let fips_mode = (params.flags & VKDB1_FLAG_FIPS_MODE) != 0;
+    let slot_limits = if fips_mode || params.kdf_policy == Vkdb1KdfPolicy::Fips {
         OpenLimits::fips()
     } else {
         OpenLimits::standard()
@@ -631,9 +631,9 @@ fn validate_seal_params_and_encode_slots(params: &Vgdb1SealParams) -> Result<Vec
     Ok(encoded_slots)
 }
 
-fn write_vgdb1_header(
+fn write_vkdb1_header(
     out: &mut Vec<u8>,
-    params: &Vgdb1SealParams,
+    params: &Vkdb1SealParams,
     header_len_usize: usize,
     file_salt: &[u8; 32],
     plaintext_len: u64,
@@ -644,8 +644,8 @@ fn write_vgdb1_header(
     let slot_count_u16 =
         u16::try_from(params.unlock_slots.len()).map_err(|_| SealError::InvalidInput)?;
 
-    out.extend_from_slice(&VGDB1_MAGIC);
-    out.extend_from_slice(&VGDB1_FORMAT_VERSION.to_be_bytes());
+    out.extend_from_slice(&VKDB1_MAGIC);
+    out.extend_from_slice(&VKDB1_FORMAT_VERSION.to_be_bytes());
     out.extend_from_slice(&header_len_u32.to_be_bytes());
     out.extend_from_slice(&params.flags.to_be_bytes());
     out.push(params.cipher_suite as u8);
@@ -669,7 +669,7 @@ fn write_vgdb1_header(
 
 fn encrypt_all_chunks(
     out: &mut Vec<u8>,
-    params: &Vgdb1SealParams,
+    params: &Vkdb1SealParams,
     keys: &ContainerKeys,
     header_hash: &[u8; 32],
     plaintext_sqlite: &[u8],
@@ -727,10 +727,10 @@ fn encrypt_all_chunks(
     Ok(())
 }
 
-/// Authenticate and decrypt an entire `VGDB1` container using `local_mk`.
+/// Authenticate and decrypt an entire `VKDB1` container using `local_mk`.
 ///
 /// Enforces:
-/// - `require_fips`: refuses any container lacking `VGDB1_FLAG_FIPS_MODE` BEFORE decoding slots.
+/// - `require_fips`: refuses any container lacking `VKDB1_FLAG_FIPS_MODE` BEFORE decoding slots.
 /// - Exact pre-crypto total length check (`checked_mul` / `checked_add`).
 /// - Constant-time `header_mac` verification BEFORE touching chunk 0.
 /// - Per-chunk deterministic nonce verification, constant-time MAC/AEAD tag verification BEFORE
@@ -741,19 +741,19 @@ fn encrypt_all_chunks(
 /// # Errors
 /// Returns [`SealError`] on truncation, corruption, `FIPS_MODE` violations, header/chunk
 /// authentication failure, or trailing bytes.
-pub fn open_vgdb1_container(
+pub fn open_vkdb1_container(
     container_bytes: &[u8],
     local_mk: &KeyBytes,
     require_fips: bool,
-) -> Result<(Vgdb1Header, Zeroizing<Vec<u8>>), SealError> {
-    let summary = verify_vgdb1_header_only(container_bytes)?;
+) -> Result<(Vkdb1Header, Zeroizing<Vec<u8>>), SealError> {
+    let summary = verify_vkdb1_header_only(container_bytes)?;
     if require_fips && !summary.fips_mode() {
         return Err(SealError::FipsDisallowed(
             "container does not have FLAG_FIPS_MODE set",
         ));
     }
 
-    let header = Vgdb1Header::decode_unverified(container_bytes)?;
+    let header = Vkdb1Header::decode_unverified(container_bytes)?;
     let header_len = usize::try_from(header.header_len).map_err(|_| SealError::Oversized)?;
     let n_chunks = chunk_count(header.plaintext_len, header.chunk_size)?;
     let expected_total = expected_container_len(
@@ -780,7 +780,7 @@ pub fn open_vgdb1_container(
     )?;
 
     let mac_offset = header_len
-        .checked_sub(VGDB1_HEADER_MAC_LEN)
+        .checked_sub(VKDB1_HEADER_MAC_LEN)
         .ok_or(SealError::Corrupt)?;
     let mut hdr_mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&*keys.header_mac_key)
         .map_err(|_| SealError::Corrupt)?;
@@ -832,7 +832,7 @@ pub fn open_vgdb1_container(
 fn decrypt_single_chunk_frame(
     container_bytes: &[u8],
     pos: usize,
-    header: &Vgdb1Header,
+    header: &Vkdb1Header,
     n_chunks: u64,
     chunk_idx: u64,
     keys: &ContainerKeys,
@@ -923,7 +923,7 @@ fn derive_container_keys(
     local_mk: &KeyBytes,
     format_version: u16,
     flags: u32,
-    cipher_suite: Vgdb1CipherSuite,
+    cipher_suite: Vkdb1CipherSuite,
     db_id: &[u8; 16],
 ) -> Result<ContainerKeys, SealError> {
     let mut info_ctx = [0u8; 23];
@@ -933,10 +933,10 @@ fn derive_container_keys(
     info_ctx[7..23].copy_from_slice(db_id);
 
     let hk = Hkdf::<Sha256>::new(Some(file_salt), local_mk.expose());
-    let header_mac_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:header-mac-v1\0", &info_ctx)?;
-    let enc_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:chunk-enc-v1\0", &info_ctx)?;
-    let mac_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:chunk-mac-v1\0", &info_ctx)?;
-    let nonce_prefix = expand_with_ctx::<16>(&hk, b"vaelguard:vgdb1:nonce-prefix-v1\0", &info_ctx)?;
+    let header_mac_key = expand_with_ctx::<32>(&hk, b"vaelkeep:vkdb1:header-mac-v1\0", &info_ctx)?;
+    let enc_key = expand_with_ctx::<32>(&hk, b"vaelkeep:vkdb1:chunk-enc-v1\0", &info_ctx)?;
+    let mac_key = expand_with_ctx::<32>(&hk, b"vaelkeep:vkdb1:chunk-mac-v1\0", &info_ctx)?;
+    let nonce_prefix = expand_with_ctx::<16>(&hk, b"vaelkeep:vkdb1:nonce-prefix-v1\0", &info_ctx)?;
 
     Ok(ContainerKeys {
         header_mac_key,
@@ -961,22 +961,22 @@ fn expand_with_ctx<const N: usize>(
 }
 
 fn derive_chunk_nonce(
-    suite: Vgdb1CipherSuite,
+    suite: Vkdb1CipherSuite,
     nonce_prefix: &[u8; 16],
     chunk_idx: u64,
 ) -> [u8; 24] {
     let mut out = [0u8; 24];
     match suite {
-        Vgdb1CipherSuite::XChaCha20Poly1305 => {
+        Vkdb1CipherSuite::XChaCha20Poly1305 => {
             out[0..16].copy_from_slice(nonce_prefix);
             out[16..24].copy_from_slice(&chunk_idx.to_be_bytes());
         }
-        Vgdb1CipherSuite::Aes256CtrHmacSha256 => {
+        Vkdb1CipherSuite::Aes256CtrHmacSha256 => {
             out[0..4].copy_from_slice(&nonce_prefix[0..4]);
             out[4..12].copy_from_slice(&chunk_idx.to_be_bytes());
             out[12..16].copy_from_slice(&0u32.to_be_bytes());
         }
-        Vgdb1CipherSuite::Aes256Gcm => {
+        Vkdb1CipherSuite::Aes256Gcm => {
             out[0..4].copy_from_slice(&nonce_prefix[0..4]);
             out[4..12].copy_from_slice(&chunk_idx.to_be_bytes());
         }
@@ -1001,7 +1001,7 @@ fn build_chunk_aad(
 }
 
 fn encrypt_chunk_in_place(
-    suite: Vgdb1CipherSuite,
+    suite: Vkdb1CipherSuite,
     keys: &ContainerKeys,
     nonce: &[u8],
     aad: &[u8],
@@ -1010,7 +1010,7 @@ fn encrypt_chunk_in_place(
     let key_arr: &[u8; 32] = &keys.enc_key;
     let mut tag_out = [0u8; 32];
     match suite {
-        Vgdb1CipherSuite::XChaCha20Poly1305 => {
+        Vkdb1CipherSuite::XChaCha20Poly1305 => {
             let nonce_arr: &[u8; 24] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let instance = XChaCha20Poly1305::new(key_arr.into());
             let tag = instance
@@ -1019,7 +1019,7 @@ fn encrypt_chunk_in_place(
             tag_out[..AEAD_TAG_LEN].copy_from_slice(&tag);
             Ok((tag_out, AEAD_TAG_LEN))
         }
-        Vgdb1CipherSuite::Aes256CtrHmacSha256 => {
+        Vkdb1CipherSuite::Aes256CtrHmacSha256 => {
             let iv_arr: &[u8; 16] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let mut cipher = Ctr128BE::<Aes256>::new(key_arr.into(), iv_arr.into());
             cipher.apply_keystream(ct_buf);
@@ -1030,7 +1030,7 @@ fn encrypt_chunk_in_place(
             let tag: [u8; 32] = mac.finalize().into_bytes().into();
             Ok((tag, 32))
         }
-        Vgdb1CipherSuite::Aes256Gcm => {
+        Vkdb1CipherSuite::Aes256Gcm => {
             let nonce_arr: &[u8; 12] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let instance = Aes256Gcm::new(key_arr.into());
             let tag = instance
@@ -1044,7 +1044,7 @@ fn encrypt_chunk_in_place(
 
 #[allow(clippy::too_many_arguments)]
 fn decrypt_chunk_into(
-    suite: Vgdb1CipherSuite,
+    suite: Vkdb1CipherSuite,
     keys: &ContainerKeys,
     nonce: &[u8],
     aad: &[u8],
@@ -1055,7 +1055,7 @@ fn decrypt_chunk_into(
 ) -> Result<(), SealError> {
     let key_arr: &[u8; 32] = &keys.enc_key;
     match suite {
-        Vgdb1CipherSuite::XChaCha20Poly1305 => {
+        Vkdb1CipherSuite::XChaCha20Poly1305 => {
             let nonce_arr: &[u8; 24] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let tag_arr: &[u8; AEAD_TAG_LEN] =
                 tag_slice.try_into().map_err(|_| SealError::Corrupt)?;
@@ -1077,7 +1077,7 @@ fn decrypt_chunk_into(
             plaintext.extend_from_slice(scratch);
             scratch.zeroize();
         }
-        Vgdb1CipherSuite::Aes256CtrHmacSha256 => {
+        Vkdb1CipherSuite::Aes256CtrHmacSha256 => {
             let iv_arr: &[u8; 16] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&*keys.mac_key)
                 .map_err(|_| SealError::Corrupt)?;
@@ -1091,7 +1091,7 @@ fn decrypt_chunk_into(
             let mut cipher = Ctr128BE::<Aes256>::new(key_arr.into(), iv_arr.into());
             cipher.apply_keystream(&mut plaintext[out_start..]);
         }
-        Vgdb1CipherSuite::Aes256Gcm => {
+        Vkdb1CipherSuite::Aes256Gcm => {
             let nonce_arr: &[u8; 12] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let tag_arr: &[u8; AEAD_TAG_LEN] =
                 tag_slice.try_into().map_err(|_| SealError::Corrupt)?;
@@ -1131,7 +1131,7 @@ fn chunk_count(plaintext_len: u64, chunk_size: u32) -> Result<u64, SealError> {
 fn expected_container_len(
     header_len: usize,
     n_chunks: u64,
-    suite: Vgdb1CipherSuite,
+    suite: Vkdb1CipherSuite,
     plaintext_len: u64,
 ) -> Result<usize, SealError> {
     let per_chunk_overhead = CHUNK_FRAME_PREFIX_LEN
@@ -1154,7 +1154,7 @@ fn decode_slot(
     buf: &[u8],
     pos: &mut usize,
     slot_limits: &OpenLimits,
-) -> Result<Vgdb1UnlockSlot, SealError> {
+) -> Result<Vkdb1UnlockSlot, SealError> {
     let slot_id_bytes = read_exact_slice(buf, pos, 16)?;
     let arr: [u8; 16] = slot_id_bytes.try_into().map_err(|_| SealError::Corrupt)?;
     let slot_id = Id::from_bytes(arr);
@@ -1174,7 +1174,7 @@ fn decode_slot(
     }
 
     let status = read_exact_slice(buf, pos, 1)?[0];
-    if status != VGDB1_SLOT_STATUS_ACTIVE {
+    if status != VKDB1_SLOT_STATUS_ACTIVE {
         return Err(SealError::Corrupt);
     }
 
@@ -1246,14 +1246,14 @@ fn decode_slot(
             .to_owned();
         validate_local_factor_hint_json(factor_kind, &hint_json).map_err(|_| SealError::Corrupt)?;
 
-        factor_hints.push(Vgdb1FactorHint {
+        factor_hints.push(Vkdb1FactorHint {
             factor_idx,
             factor_kind,
             hint_json,
         });
     }
 
-    Ok(Vgdb1UnlockSlot {
+    Ok(Vkdb1UnlockSlot {
         slot_id,
         mk_epoch,
         status,
@@ -1265,13 +1265,13 @@ fn decode_slot(
 }
 
 fn validate_and_encode_slot(
-    slot: &Vgdb1UnlockSlot,
+    slot: &Vkdb1UnlockSlot,
     slot_limits: &OpenLimits,
     out: &mut Vec<u8>,
 ) -> Result<(), SealError> {
     if !validate_uuid_v7(slot.slot_id)
         || slot.mk_epoch < 1
-        || slot.status != VGDB1_SLOT_STATUS_ACTIVE
+        || slot.status != VKDB1_SLOT_STATUS_ACTIVE
     {
         return Err(SealError::InvalidInput);
     }
@@ -1402,10 +1402,10 @@ mod tests {
             mac_key: Zeroizing::new([0x33; 32]),
             nonce_prefix: Zeroizing::new([0x44; 16]),
         };
-        let aad = b"vgdb1-test-aad";
+        let aad = b"vkdb1-test-aad";
         for suite in [
-            Vgdb1CipherSuite::XChaCha20Poly1305,
-            Vgdb1CipherSuite::Aes256Gcm,
+            Vkdb1CipherSuite::XChaCha20Poly1305,
+            Vkdb1CipherSuite::Aes256Gcm,
         ] {
             let nonce = derive_chunk_nonce(suite, &keys.nonce_prefix, 0);
             let nonce_slice = &nonce[..suite.nonce_len()];

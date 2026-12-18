@@ -46,7 +46,7 @@ impl Key {
             return Err(PkiError::Oversized);
         }
         if fips {
-            vaelguard_seal::validate_pkcs8_fips(bytes)
+            vaelkeep_seal::validate_pkcs8_fips(bytes)
                 .map_err(|_| PkiError::UnsupportedAlgorithm)?;
         }
         if let Ok(k) = ed25519_dalek::SigningKey::from_pkcs8_der(bytes) {

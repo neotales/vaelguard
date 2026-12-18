@@ -8,7 +8,7 @@
 //! moving a group never requires resealing secret payloads and cross-cell, cross-item,
 //! or inner/outer AAD substitution fails AEAD verification.
 
-use vaelguard_core::{Id, PrincipalKind, SlotLayer};
+use vaelkeep_core::{Id, PrincipalKind, SlotLayer};
 
 use crate::error::SealError;
 
@@ -26,7 +26,7 @@ impl ContextAad {
             return Err(SealError::InvalidInput);
         }
         let mut buf = Vec::with_capacity(119);
-        push_u8_str(&mut buf, "vaelguard-pki-key-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-pki-key-v1")?;
         buf.extend_from_slice(scope_id.as_bytes());
         buf.extend_from_slice(ca_id.as_bytes());
         push_u8_str(&mut buf, purpose)?;
@@ -51,7 +51,7 @@ impl ContextAad {
             return Err(SealError::InvalidInput);
         }
         let mut buf = Vec::with_capacity(178);
-        push_u8_str(&mut buf, "vaelguard-kdbx-blob-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-kdbx-blob-v1")?;
         buf.extend_from_slice(scope_id.as_bytes());
         push_u8_str(&mut buf, backend_name)?;
         buf.extend_from_slice(&row_version.to_le_bytes());
@@ -72,7 +72,7 @@ impl ContextAad {
         &self.0
     }
 
-    /// Build `"vaelguard-mk2-value"` AAD for a primary secret `value` cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-value"` AAD for a primary secret `value` cell (inner/single layer).
     ///
     /// Binds `(scope_id, vault_id, item_id, "value", seal_id, key_id, epoch)`; never binds
     /// mutable `group_id`, `full_prefix`, or `row_version`.
@@ -88,7 +88,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-value",
+            "vaelkeep-mk2-value",
             "value",
             scope_id,
             vault_id,
@@ -101,7 +101,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-notes"` AAD for a secret `notes` cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-notes"` AAD for a secret `notes` cell (inner/single layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -114,7 +114,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-notes",
+            "vaelkeep-mk2-notes",
             "notes",
             scope_id,
             vault_id,
@@ -127,7 +127,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-field"` AAD for one sealed custom `field` cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-field"` AAD for one sealed custom `field` cell (inner/single layer).
     ///
     /// Additionally binds the immutable `field_id`.
     ///
@@ -144,7 +144,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-field",
+            "vaelkeep-mk2-field",
             "field",
             scope_id,
             vault_id,
@@ -157,7 +157,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-attachment"` AAD for an `attachment` blob cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-attachment"` AAD for an `attachment` blob cell (inner/single layer).
     ///
     /// Additionally binds the immutable `attachment_id`.
     ///
@@ -174,7 +174,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-attachment",
+            "vaelkeep-mk2-attachment",
             "attachment",
             scope_id,
             vault_id,
@@ -187,7 +187,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-cert"` AAD for a `vault_cert` cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-cert"` AAD for a `vault_cert` cell (inner/single layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -200,7 +200,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-cert",
+            "vaelkeep-mk2-cert",
             "cert",
             scope_id,
             vault_id,
@@ -213,7 +213,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-key"` AAD for a `vault_key` cell (inner/single layer).
+    /// Build `"vaelkeep-mk2-key"` AAD for a `vault_key` cell (inner/single layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -226,7 +226,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-key",
+            "vaelkeep-mk2-key",
             "key",
             scope_id,
             vault_id,
@@ -239,7 +239,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-value"` AAD for the outer `client_e2ee_double` layer
+    /// Build `"vaelkeep-mk2-outer-value"` AAD for the outer `client_e2ee_double` layer
     /// wrapping a primary secret `value` envelope.
     ///
     /// Additionally binds `(outer_key_id, outer_epoch)`.
@@ -258,7 +258,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-value",
+            "vaelkeep-mk2-outer-value",
             "value",
             scope_id,
             vault_id,
@@ -271,7 +271,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-notes"` AAD for the outer layer wrapping a `notes` envelope.
+    /// Build `"vaelkeep-mk2-outer-notes"` AAD for the outer layer wrapping a `notes` envelope.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -287,7 +287,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-notes",
+            "vaelkeep-mk2-outer-notes",
             "notes",
             scope_id,
             vault_id,
@@ -300,7 +300,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-field"` AAD for the outer layer wrapping a `field` envelope.
+    /// Build `"vaelkeep-mk2-outer-field"` AAD for the outer layer wrapping a `field` envelope.
     ///
     /// Additionally binds `field_id`, `(outer_key_id, outer_epoch)`.
     ///
@@ -319,7 +319,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-field",
+            "vaelkeep-mk2-outer-field",
             "field",
             scope_id,
             vault_id,
@@ -332,7 +332,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-attachment"` AAD for the outer layer wrapping an
+    /// Build `"vaelkeep-mk2-outer-attachment"` AAD for the outer layer wrapping an
     /// `attachment` envelope.
     ///
     /// Additionally binds `attachment_id`, `(outer_key_id, outer_epoch)`.
@@ -352,7 +352,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-attachment",
+            "vaelkeep-mk2-outer-attachment",
             "attachment",
             scope_id,
             vault_id,
@@ -365,7 +365,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-cert"` AAD for the outer layer wrapping a `vault_cert` envelope.
+    /// Build `"vaelkeep-mk2-outer-cert"` AAD for the outer layer wrapping a `vault_cert` envelope.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -381,7 +381,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-cert",
+            "vaelkeep-mk2-outer-cert",
             "cert",
             scope_id,
             vault_id,
@@ -394,7 +394,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-mk2-outer-key"` AAD for the outer layer wrapping a `vault_key` envelope.
+    /// Build `"vaelkeep-mk2-outer-key"` AAD for the outer layer wrapping a `vault_key` envelope.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -410,7 +410,7 @@ impl ContextAad {
         outer_epoch: u32,
     ) -> Result<Self, SealError> {
         mk2_aad(
-            "vaelguard-mk2-outer-key",
+            "vaelkeep-mk2-outer-key",
             "key",
             scope_id,
             vault_id,
@@ -423,7 +423,7 @@ impl ContextAad {
         )
     }
 
-    /// Build `"vaelguard-slot-v1"` AAD for `vault_key_slot.wrapped_key`.
+    /// Build `"vaelkeep-slot-v1"` AAD for `vault_key_slot.wrapped_key`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -440,7 +440,7 @@ impl ContextAad {
         recipient_key_id: Option<Id>,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(140);
-        push_u8_str(&mut buf, "vaelguard-slot-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-slot-v1")?;
         buf.extend_from_slice(scope_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_u8_str(&mut buf, slot_layer.as_str())?;
@@ -453,7 +453,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelguard-keybackup-v1"` AAD for a principal key-backup envelope (`0x13`).
+    /// Build `"vaelkeep-keybackup-v1"` AAD for a principal key-backup envelope (`0x13`).
     ///
     /// Mark 2 name for the principal key-backup AAD; identical bytes to [`Self::key_backup`].
     ///
@@ -469,7 +469,7 @@ impl ContextAad {
         Self::key_backup(scope_id, principal_kind, principal_id, key_id, key_epoch)
     }
 
-    /// Build `"vaelguard-keybackup-v1"` AAD for a principal key-backup envelope (`0x13`).
+    /// Build `"vaelkeep-keybackup-v1"` AAD for a principal key-backup envelope (`0x13`).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -481,7 +481,7 @@ impl ContextAad {
         key_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(92);
-        push_u8_str(&mut buf, "vaelguard-keybackup-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-keybackup-v1")?;
         buf.extend_from_slice(scope_id.as_bytes());
         push_u8_str(&mut buf, principal_kind.as_str())?;
         buf.extend_from_slice(principal_id.as_bytes());
@@ -490,7 +490,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelguard-local-unlock-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
+    /// Build `"vaelkeep-local-unlock-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
     ///
     /// Mark 2 name for the local unlock slot AAD; identical bytes to [`Self::local_mk`].
     ///
@@ -508,7 +508,7 @@ impl ContextAad {
         Self::local_mk(db_id, slot_id, manifest_sha256, mk_epoch)
     }
 
-    /// Build `"vaelguard-local-unlock-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
+    /// Build `"vaelkeep-local-unlock-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
     ///
     /// Binds the database identifier, slot ID, SHA-256 digest of the canonical factor manifest,
     /// and master key epoch.
@@ -522,7 +522,7 @@ impl ContextAad {
         mk_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(96);
-        push_u8_str(&mut buf, "vaelguard-local-unlock-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-local-unlock-v1")?;
         buf.extend_from_slice(db_id);
         buf.extend_from_slice(slot_id.as_bytes());
         buf.extend_from_slice(manifest_sha256);
@@ -530,19 +530,19 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelguard-vgdb1-container-v1"` AAD binding a `VGDB1` container unlock slot
+    /// Build `"vaelkeep-vkdb1-container-v1"` AAD binding a `VKDB1` container unlock slot
     /// to its database identifier, slot ID, factor-manifest digest, and master key epoch.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if serialization fails.
-    pub fn vgdb1_container(
+    pub fn vkdb1_container(
         db_id: &[u8; 16],
         slot_id: Id,
         manifest_sha256: &[u8; 32],
         mk_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(104);
-        push_u8_str(&mut buf, "vaelguard-vgdb1-container-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-vkdb1-container-v1")?;
         buf.extend_from_slice(db_id);
         buf.extend_from_slice(slot_id.as_bytes());
         buf.extend_from_slice(manifest_sha256);
@@ -550,7 +550,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelguard-wrap-v1"` AAD for `vault_wrapped_response.payload_cipher`.
+    /// Build `"vaelkeep-wrap-v1"` AAD for `vault_wrapped_response.payload_cipher`.
     ///
     /// Binds the scope, wrap row, and the row revision observed *before* a single-use
     /// consume increments it. The fixed domain separates wrapped responses from every
@@ -564,7 +564,7 @@ impl ContextAad {
         row_version: u64,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(58);
-        push_u8_str(&mut buf, "vaelguard-wrap-v1")?;
+        push_u8_str(&mut buf, "vaelkeep-wrap-v1")?;
         buf.extend_from_slice(scope_id.as_bytes());
         buf.extend_from_slice(wrap_id.as_bytes());
         buf.extend_from_slice(&row_version.to_le_bytes());
@@ -641,14 +641,14 @@ fn push_opt_uuid(buf: &mut Vec<u8>, id: Option<Id>) {
 
 #[cfg(test)]
 mod tests {
-    use vaelguard_core::KeyBytes;
+    use vaelkeep_core::KeyBytes;
 
     use super::*;
-    use crate::envelope::{KeyMaterial, SealConfig, VgEnvelope};
+    use crate::envelope::{KeyMaterial, SealConfig, VkEnvelope};
     use crate::header::{HeaderExt, KeyKind, OpenLimits};
 
     fn seal_with(dek: &KeyBytes, aad: &ContextAad, plaintext: &[u8]) -> Vec<u8> {
-        VgEnvelope::seal(
+        VkEnvelope::seal(
             &SealConfig::symmetric_default(),
             KeyMaterial::Symmetric(dek),
             &HeaderExt::default(),
@@ -660,7 +660,7 @@ mod tests {
 
     fn open_fails(dek: &KeyBytes, aad: &ContextAad, sealed: &[u8]) {
         assert_eq!(
-            VgEnvelope::open(
+            VkEnvelope::open(
                 KeyMaterial::Symmetric(dek),
                 KeyKind::SymmetricKey,
                 &OpenLimits::standard(),
@@ -706,8 +706,8 @@ mod tests {
         let tenant = Id::now_v7();
         let wrap = Id::now_v7();
         let aad = ContextAad::wrapped_response(tenant, wrap, 0).unwrap();
-        assert!(aad.as_bytes().starts_with(&[17]));
-        assert_eq!(&aad.as_bytes()[1..18], b"vaelguard-wrap-v1");
+        assert!(aad.as_bytes().starts_with(&[16]));
+        assert_eq!(&aad.as_bytes()[1..17], b"vaelkeep-wrap-v1");
         assert_ne!(
             aad,
             ContextAad::wrapped_response(Id::now_v7(), wrap, 0).unwrap()
@@ -757,7 +757,7 @@ mod tests {
             ContextAad::local_mk(&[1u8; 16], slot_id, &[2u8; 32], 1).unwrap()
         );
         assert_ne!(
-            ContextAad::vgdb1_container(&[1u8; 16], slot_id, &[2u8; 32], 1).unwrap(),
+            ContextAad::vkdb1_container(&[1u8; 16], slot_id, &[2u8; 32], 1).unwrap(),
             ContextAad::local_mk(&[1u8; 16], slot_id, &[2u8; 32], 1).unwrap()
         );
     }
@@ -780,7 +780,7 @@ mod tests {
         let sealed = seal_with(&dek, &base, b"mk2-value-secret");
 
         // Correct AAD opens.
-        let (_, opened) = VgEnvelope::open(
+        let (_, opened) = VkEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
             &OpenLimits::standard(),
@@ -890,7 +890,7 @@ mod tests {
         let outer_aad =
             ContextAad::outer_secret_value(scope, vault, item, seal_id, key_id, 1, outer_key, 1)
                 .unwrap();
-        let outer_sealed = VgEnvelope::seal(
+        let outer_sealed = VkEnvelope::seal(
             &SealConfig::outer_default(),
             KeyMaterial::Symmetric(&outer_dek),
             &HeaderExt::default(),
@@ -899,7 +899,7 @@ mod tests {
         )
         .expect("seal outer");
 
-        let (_, unwrapped) = VgEnvelope::open(
+        let (_, unwrapped) = VkEnvelope::open(
             KeyMaterial::Symmetric(&outer_dek),
             KeyKind::SymmetricKey,
             &OpenLimits::for_outer(),
@@ -959,7 +959,7 @@ mod tests {
         for wrong in wrong_outer_aads {
             assert_ne!(wrong, outer_aad);
             assert_eq!(
-                VgEnvelope::open(
+                VkEnvelope::open(
                     KeyMaterial::Symmetric(&outer_dek),
                     KeyKind::SymmetricKey,
                     &OpenLimits::for_outer(),
@@ -976,7 +976,7 @@ mod tests {
             scope, vault, item, field_id, seal_id, key_id, 1, outer_key, 1,
         )
         .unwrap();
-        let outer_field_sealed = VgEnvelope::seal(
+        let outer_field_sealed = VkEnvelope::seal(
             &SealConfig::outer_default(),
             KeyMaterial::Symmetric(&outer_dek),
             &HeaderExt::default(),
@@ -985,7 +985,7 @@ mod tests {
         )
         .expect("seal outer field");
         assert_eq!(
-            VgEnvelope::open(
+            VkEnvelope::open(
                 KeyMaterial::Symmetric(&outer_dek),
                 KeyKind::SymmetricKey,
                 &OpenLimits::for_outer(),
@@ -1011,7 +1011,7 @@ mod tests {
             1,
         )
         .unwrap();
-        let outer_att_sealed = VgEnvelope::seal(
+        let outer_att_sealed = VkEnvelope::seal(
             &SealConfig::outer_default(),
             KeyMaterial::Symmetric(&outer_dek),
             &HeaderExt::default(),
@@ -1020,7 +1020,7 @@ mod tests {
         )
         .expect("seal outer attachment");
         assert_eq!(
-            VgEnvelope::open(
+            VkEnvelope::open(
                 KeyMaterial::Symmetric(&outer_dek),
                 KeyKind::SymmetricKey,
                 &OpenLimits::for_outer(),
@@ -1086,12 +1086,12 @@ mod tests {
             }
         }
         // Domain strings themselves are the first length-prefixed field.
-        assert_eq!(&aads[0].as_bytes()[1..20], b"vaelguard-mk2-value");
+        assert_eq!(&aads[0].as_bytes()[1..19], b"vaelkeep-mk2-value");
         assert!(
             aads[11]
                 .as_bytes()
-                .windows(b"vaelguard-mk2-outer-key".len())
-                .any(|window| window == b"vaelguard-mk2-outer-key")
+                .windows(b"vaelkeep-mk2-outer-key".len())
+                .any(|window| window == b"vaelkeep-mk2-outer-key")
         );
     }
 }

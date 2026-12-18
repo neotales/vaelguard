@@ -16,7 +16,7 @@ use neotales_dbapi::{
     Transaction as DbTransaction, TxOptions, Value,
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
-use vaelguard_core::{Id, StoreError, Vault, VaultKeyEpoch, VaultKeySlot, VaultScope};
+use vaelkeep_core::{Id, StoreError, Vault, VaultKeyEpoch, VaultKeySlot, VaultScope};
 
 pub use crate::sqlite::migrations::SUPPORTED_SCHEMA_VERSION;
 use crate::sqlite::store_impl::SqliteVaultStore;
@@ -26,7 +26,7 @@ use crate::sqlite::store_impl::SqliteVaultStore;
 /// Returns `None` only if the fail-closed renderer returns `None` (never panics).
 #[must_use]
 pub fn render_sqlite_schema(format: StoreFormat) -> Option<String> {
-    vaelguard_migrations::drivers::sqlite::render_sqlite_schema(crate::migrations_store_format(
+    vaelkeep_migrations::drivers::sqlite::render_sqlite_schema(crate::migrations_store_format(
         format,
     ))
 }
@@ -70,7 +70,7 @@ pub async fn migrate_with_pool(
 ) -> Result<(), OpenError> {
     precheck_existing_vault_meta(provider, format).await?;
     let wrapped = ScriptSplittingPool { inner: provider };
-    vaelguard_migrations::drivers::sqlite::migrate_with_pool(
+    vaelkeep_migrations::drivers::sqlite::migrate_with_pool(
         &wrapped,
         migrations_store_format(format),
     )
@@ -102,7 +102,7 @@ async fn precheck_existing_vault_meta(
     if table_count != Value::I64(1) {
         return Ok(());
     }
-    // A real pre-Mark-2 `vault_meta` (e.g. `vaelguard-vault/v1` with a
+    // A real pre-Mark-2 `vault_meta` (e.g. `vaelkeep-vault/v1` with a
     // `store_kind` column) lacks the Mark 2 columns; detect that from the
     // table definition so the failure is `CorruptSchema`, not a driver
     // `Database` error from the SELECT below.
@@ -673,7 +673,7 @@ pub enum OpenError {
     Database(DbError),
     /// Migration ledger mismatch or untracked conflicting objects.
     Migration(neotales_migration_sqlite::Error),
-    /// `vault_meta` row is missing, is not `schema_family = 'vgmk2'`, or is otherwise malformed.
+    /// `vault_meta` row is missing, is not `schema_family = 'vkmk2'`, or is otherwise malformed.
     CorruptSchema,
     /// Existing database `store_format` does not match requested [`OpenOptions::store_format`].
     StoreModeMismatch,
@@ -739,7 +739,7 @@ fn current_unix_uid() -> Result<u32, OpenError> {
     if let Ok(meta) = std::fs::metadata("/proc/self") {
         return Ok(meta.uid());
     }
-    let probe = std::env::temp_dir().join(format!(".vaelguard-uid-probe-{}", Id::now_v7()));
+    let probe = std::env::temp_dir().join(format!(".vaelkeep-uid-probe-{}", Id::now_v7()));
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1013,9 +1013,9 @@ pub(crate) fn verify_ram_pragmas_on_conn(conn: &rusqlite::Connection) -> Result<
     Ok(())
 }
 
-/// Verify the Mark 2 `vault_meta` header: `schema_family == 'vgmk2'`,
+/// Verify the Mark 2 `vault_meta` header: `schema_family == 'vkmk2'`,
 /// `schema_version == SUPPORTED_SCHEMA_VERSION`, `min_reader_version <= SUPPORTED_SCHEMA_VERSION`,
-/// and `store_format` matching `requested_format`. Pre-Mark-2 (`vaelguard-vault/v1`) or unknown
+/// and `store_format` matching `requested_format`. Pre-Mark-2 (`vaelkeep-vault/v1`) or unknown
 /// schema families fail closed with [`OpenError::CorruptSchema`].
 pub(crate) async fn verify_mark2_vault_meta(
     pool: &dyn SqlitePool,
@@ -1137,10 +1137,10 @@ pub async fn bootstrap_local_sqlite(
     litestream_managed: bool,
     bootstrap: &LocalSqliteBootstrap,
 ) -> Result<(), StoreError> {
-    if bootstrap.scope.flavor != vaelguard_core::InstanceFlavor::User {
+    if bootstrap.scope.flavor != vaelkeep_core::InstanceFlavor::User {
         return Err(StoreError::Invalid);
     }
-    if bootstrap.scope.id == vaelguard_core::ROOT_UUID
+    if bootstrap.scope.id == vaelkeep_core::ROOT_UUID
         || bootstrap.vault.scope_id != bootstrap.scope.id
     {
         return Err(StoreError::Invalid);
@@ -1382,7 +1382,7 @@ pub(crate) async fn backup_sqlite_to(
     let parent = dest_parent_dir(dest_path);
     ensure_dir_0700(parent)?;
 
-    let staging_dir = parent.join(format!(".vaelguard-backup-{}", Id::now_v7()));
+    let staging_dir = parent.join(format!(".vaelkeep-backup-{}", Id::now_v7()));
     create_dir_0700(&staging_dir)?;
     let _cleanup = StagingCleanupGuard(&staging_dir);
     let staging_file = staging_dir.join("backup.sqlite");

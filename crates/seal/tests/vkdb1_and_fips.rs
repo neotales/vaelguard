@@ -1,20 +1,20 @@
-//! Comprehensive integration tests for `VGDB1` container framing, tamper rejection, and
-//! strict `FIPS_MODE` algorithm/KDF gating in `vaelguard-seal`.
+//! Comprehensive integration tests for `VKDB1` container framing, tamper rejection, and
+//! strict `FIPS_MODE` algorithm/KDF gating in `vaelkeep-seal`.
 
-use vaelguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg};
-use vaelguard_seal::{
-    CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest,
+use vaelkeep_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg};
+use vaelkeep_seal::{
+    CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VKDB1_CHUNK_SIZE, FactorManifest,
     HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
-    MAX_VGDB1_HEADER_BYTES, MAX_VGDB1_PLAINTEXT_BYTES, MIN_VGDB1_HEADER_BYTES, OpenLimits,
+    MAX_VKDB1_HEADER_BYTES, MAX_VKDB1_PLAINTEXT_BYTES, MIN_VKDB1_HEADER_BYTES, OpenLimits,
     OtpAlgorithm, OtpAuthUri, Pbkdf2Hash, SQLITE3_MAGIC, SealConfig, SealError,
-    VGDB1_FIXED_HEADER_LEN, VGDB1_FLAG_FIPS_MODE, VgEnvelope, Vgdb1CipherSuite, Vgdb1FactorHint,
-    Vgdb1Header, Vgdb1KdfPolicy, Vgdb1SealParams, Vgdb1UnlockSlot, WriteKdfConfig, YubiKeyResponse,
+    VKDB1_FIXED_HEADER_LEN, VKDB1_FLAG_FIPS_MODE, VkEnvelope, Vkdb1CipherSuite, Vkdb1FactorHint,
+    Vkdb1Header, Vkdb1KdfPolicy, Vkdb1SealParams, Vkdb1UnlockSlot, WriteKdfConfig, YubiKeyResponse,
     check_password_offline_fips, combine_factors_and_seal_local_mk,
     combine_factors_and_seal_local_mk_fips, compute_hotp_fips, compute_totp_fips,
-    ensure_breach_check_allowed, is_sqlite3_magic, is_vgdb1_magic, open_vgdb1_container,
-    parse_header, seal_local_mk_with_manifest_fips, seal_vgdb1_container,
-    seal_vgdb1_container_with_salt, sha1_prefix_and_suffix_fips, unlock_local_mk,
-    validate_otp_fips, validate_slot_label, validate_totp_alg_fips, verify_vgdb1_header_only,
+    ensure_breach_check_allowed, is_sqlite3_magic, is_vkdb1_magic, open_vkdb1_container,
+    parse_header, seal_local_mk_with_manifest_fips, seal_vkdb1_container,
+    seal_vkdb1_container_with_salt, sha1_prefix_and_suffix_fips, unlock_local_mk,
+    validate_otp_fips, validate_slot_label, validate_totp_alg_fips, verify_vkdb1_header_only,
 };
 
 fn make_fips_slot(
@@ -22,7 +22,7 @@ fn make_fips_slot(
     slot_id: Id,
     local_mk: &KeyBytes,
     label: &str,
-) -> Vgdb1UnlockSlot {
+) -> Vkdb1UnlockSlot {
     let recovery = KeyBytes::new([0x55; 32]);
     let (manifest_bytes, wrapped_mk) = combine_factors_and_seal_local_mk_fips(
         db_id,
@@ -33,7 +33,7 @@ fn make_fips_slot(
         DEFAULT_FIPS_PBKDF2_ITERATIONS,
     )
     .expect("seal fips slot");
-    Vgdb1UnlockSlot {
+    Vkdb1UnlockSlot {
         slot_id,
         mk_epoch: 1,
         status: 1,
@@ -49,7 +49,7 @@ fn make_standard_slot(
     slot_id: Id,
     local_mk: &KeyBytes,
     label: &str,
-) -> Vgdb1UnlockSlot {
+) -> Vkdb1UnlockSlot {
     let recovery = KeyBytes::new([0x66; 32]);
     let (manifest_bytes, wrapped_mk) = combine_factors_and_seal_local_mk(
         db_id,
@@ -65,7 +65,7 @@ fn make_standard_slot(
         CipherId::XChaCha20Poly1305,
     )
     .expect("seal standard slot");
-    Vgdb1UnlockSlot {
+    Vkdb1UnlockSlot {
         slot_id,
         mk_epoch: 1,
         status: 1,
@@ -88,30 +88,30 @@ fn sample_sqlite_payload(len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn vgdb1_roundtrip_all_suites_and_boundaries() {
+fn vkdb1_roundtrip_all_suites_and_boundaries() {
     let db_id = *Id::now_v7().as_bytes();
     let slot_id = Id::now_v7();
     let local_mk = KeyBytes::new([0xA7; 32]);
 
     let suites = [
         (
-            Vgdb1CipherSuite::XChaCha20Poly1305,
+            Vkdb1CipherSuite::XChaCha20Poly1305,
             0,
-            Vgdb1KdfPolicy::Standard,
+            Vkdb1KdfPolicy::Standard,
             false,
             make_standard_slot(&db_id, slot_id, &local_mk, "standard-slot"),
         ),
         (
-            Vgdb1CipherSuite::Aes256CtrHmacSha256,
-            VGDB1_FLAG_FIPS_MODE,
-            Vgdb1KdfPolicy::Fips,
+            Vkdb1CipherSuite::Aes256CtrHmacSha256,
+            VKDB1_FLAG_FIPS_MODE,
+            Vkdb1KdfPolicy::Fips,
             true,
             make_fips_slot(&db_id, slot_id, &local_mk, "fips-ctr-slot"),
         ),
         (
-            Vgdb1CipherSuite::Aes256Gcm,
-            VGDB1_FLAG_FIPS_MODE,
-            Vgdb1KdfPolicy::Fips,
+            Vkdb1CipherSuite::Aes256Gcm,
+            VKDB1_FLAG_FIPS_MODE,
+            Vkdb1KdfPolicy::Fips,
             true,
             make_fips_slot(&db_id, slot_id, &local_mk, "fips-gcm-slot"),
         ),
@@ -122,7 +122,7 @@ fn vgdb1_roundtrip_all_suites_and_boundaries() {
     for (suite, flags, kdf_policy, require_fips, slot) in suites {
         for &size in &payload_sizes {
             let payload = sample_sqlite_payload(size);
-            let params = Vgdb1SealParams {
+            let params = Vkdb1SealParams {
                 flags,
                 cipher_suite: suite,
                 kdf_policy,
@@ -133,24 +133,24 @@ fn vgdb1_roundtrip_all_suites_and_boundaries() {
             };
 
             let sealed =
-                seal_vgdb1_container(&params, &local_mk, &payload).expect("seal vgdb1 container");
-            assert!(is_vgdb1_magic(&sealed));
+                seal_vkdb1_container(&params, &local_mk, &payload).expect("seal vkdb1 container");
+            assert!(is_vkdb1_magic(&sealed));
             assert!(!is_sqlite3_magic(&sealed));
             assert!(is_sqlite3_magic(&SQLITE3_MAGIC));
 
             let summary =
-                verify_vgdb1_header_only(&sealed[..VGDB1_FIXED_HEADER_LEN]).expect("header prefix");
+                verify_vkdb1_header_only(&sealed[..VKDB1_FIXED_HEADER_LEN]).expect("header prefix");
             assert_eq!(summary.generation, 42);
             assert_eq!(summary.plaintext_len, size as u64);
             assert_eq!(summary.cipher_suite, suite);
             assert_eq!(summary.fips_mode(), require_fips);
 
-            let unverified = Vgdb1Header::decode_unverified(&sealed).expect("decode_unverified");
+            let unverified = Vkdb1Header::decode_unverified(&sealed).expect("decode_unverified");
             assert_eq!(unverified.unlock_slots, vec![slot.clone()]);
             assert_eq!(unverified.fips_mode(), require_fips);
 
             let (opened_hdr, opened_pt) =
-                open_vgdb1_container(&sealed, &local_mk, require_fips).expect("open vgdb1");
+                open_vkdb1_container(&sealed, &local_mk, require_fips).expect("open vkdb1");
             assert_eq!(opened_hdr, unverified);
             assert_eq!(opened_pt.as_slice(), payload.as_slice());
         }
@@ -158,18 +158,18 @@ fn vgdb1_roundtrip_all_suites_and_boundaries() {
 
     // Two seals of identical payload & key must sample fresh CSPRNG file_salt and yield distinct outputs.
     let fips_slot = make_fips_slot(&db_id, slot_id, &local_mk, "salt-check");
-    let params = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
-        chunk_size: DEFAULT_VGDB1_CHUNK_SIZE,
+    let params = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256CtrHmacSha256,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
+        chunk_size: DEFAULT_VKDB1_CHUNK_SIZE,
         db_id,
         generation: 1,
         unlock_slots: vec![fips_slot],
     };
     let pt = sample_sqlite_payload(512);
-    let c1 = seal_vgdb1_container(&params, &local_mk, &pt).expect("seal 1");
-    let c2 = seal_vgdb1_container(&params, &local_mk, &pt).expect("seal 2");
+    let c1 = seal_vkdb1_container(&params, &local_mk, &pt).expect("seal 1");
+    let c2 = seal_vkdb1_container(&params, &local_mk, &pt).expect("seal 2");
     assert_ne!(c1, c2);
     assert_ne!(c1[40..72], c2[40..72]);
 }
@@ -178,40 +178,40 @@ fn assert_header_tamper_rejected(sealed: &[u8], hlen: usize, local_mk: &KeyBytes
     // 1. Flip bit in flags (FIPS downgrade or unknown flag bit).
     let mut t_flags = sealed.to_vec();
     t_flags[15] ^= 0x01;
-    assert!(open_vgdb1_container(&t_flags, local_mk, false).is_err());
+    assert!(open_vkdb1_container(&t_flags, local_mk, false).is_err());
 
     let mut t_unknown_flag = sealed.to_vec();
     t_unknown_flag[15] ^= 0x02;
     assert_eq!(
-        open_vgdb1_container(&t_unknown_flag, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_unknown_flag, local_mk, false).unwrap_err(),
         SealError::Corrupt
     );
 
     // 2. Flip bit in cipher_suite & kdf_policy.
     let mut t_suite = sealed.to_vec();
     t_suite[16] ^= 0x01;
-    assert!(open_vgdb1_container(&t_suite, local_mk, false).is_err());
+    assert!(open_vkdb1_container(&t_suite, local_mk, false).is_err());
 
     let mut t_kdf = sealed.to_vec();
     t_kdf[17] ^= 0x01;
-    assert!(open_vgdb1_container(&t_kdf, local_mk, false).is_err());
+    assert!(open_vkdb1_container(&t_kdf, local_mk, false).is_err());
 
     // 3. Flip bit in generation, slot_label, and header_mac.
     let mut t_gen = sealed.to_vec();
     t_gen[79] ^= 0x01;
     assert_eq!(
-        open_vgdb1_container(&t_gen, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_gen, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 
     let mut t_label = sealed.to_vec();
     t_label[113] ^= 0x01;
-    assert!(open_vgdb1_container(&t_label, local_mk, false).is_err());
+    assert!(open_vkdb1_container(&t_label, local_mk, false).is_err());
 
     let mut t_mac = sealed.to_vec();
     t_mac[hlen - 1] ^= 0x80;
     assert_eq!(
-        open_vgdb1_container(&t_mac, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_mac, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 }
@@ -219,8 +219,8 @@ fn assert_header_tamper_rejected(sealed: &[u8], hlen: usize, local_mk: &KeyBytes
 fn assert_chunk_tamper_rejected(
     sealed: &[u8],
     hlen: usize,
-    suite: Vgdb1CipherSuite,
-    params: &Vgdb1SealParams,
+    suite: Vkdb1CipherSuite,
+    params: &Vkdb1SealParams,
     pt: &[u8],
     local_mk: &KeyBytes,
 ) {
@@ -231,33 +231,33 @@ fn assert_chunk_tamper_rejected(
     let mut t_iv = sealed.to_vec();
     t_iv[hlen + 13] ^= 0x01;
     assert_eq!(
-        open_vgdb1_container(&t_iv, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_iv, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 
     let mut t_ct = sealed.to_vec();
     t_ct[hlen + 13 + nonce_len] ^= 0x01;
     assert_eq!(
-        open_vgdb1_container(&t_ct, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_ct, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 
     let mut t_tag = sealed.to_vec();
     t_tag[hlen + 13 + nonce_len + 4096] ^= 0x01;
     assert_eq!(
-        open_vgdb1_container(&t_tag, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_tag, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 
     // Truncate final chunk and append trailing byte.
     assert_eq!(
-        open_vgdb1_container(&sealed[..sealed.len() - 1], local_mk, false).unwrap_err(),
+        open_vkdb1_container(&sealed[..sealed.len() - 1], local_mk, false).unwrap_err(),
         SealError::Truncated
     );
     let mut t_ext = sealed.to_vec();
     t_ext.push(0x00);
     assert_eq!(
-        open_vgdb1_container(&t_ext, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_ext, local_mk, false).unwrap_err(),
         SealError::Corrupt
     );
 
@@ -271,22 +271,22 @@ fn assert_chunk_tamper_rejected(
     t_swap[hlen..chunk1_start].copy_from_slice(&c1);
     t_swap[chunk1_start..chunk2_start].copy_from_slice(&c0);
     assert_eq!(
-        open_vgdb1_container(&t_swap, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_swap, local_mk, false).unwrap_err(),
         SealError::Corrupt
     );
 
     // Splice chunk 0 from another container with the SAME local_mk.
-    let other = seal_vgdb1_container(params, local_mk, pt).expect("seal other");
+    let other = seal_vkdb1_container(params, local_mk, pt).expect("seal other");
     let mut t_splice = sealed.to_vec();
     t_splice[hlen..chunk1_start].copy_from_slice(&other[hlen..chunk1_start]);
     assert_eq!(
-        open_vgdb1_container(&t_splice, local_mk, false).unwrap_err(),
+        open_vkdb1_container(&t_splice, local_mk, false).unwrap_err(),
         SealError::AuthenticationFailed
     );
 }
 
 #[test]
-fn vgdb1_tamper_truncation_extension_swap_and_splice_rejected() {
+fn vkdb1_tamper_truncation_extension_swap_and_splice_rejected() {
     let db_id = *Id::now_v7().as_bytes();
     let slot_id = Id::now_v7();
     let local_mk = KeyBytes::new([0x31; 32]);
@@ -295,25 +295,25 @@ fn vgdb1_tamper_truncation_extension_swap_and_splice_rejected() {
 
     for (suite, flags, kdf_policy, slot) in [
         (
-            Vgdb1CipherSuite::XChaCha20Poly1305,
+            Vkdb1CipherSuite::XChaCha20Poly1305,
             0,
-            Vgdb1KdfPolicy::Standard,
+            Vkdb1KdfPolicy::Standard,
             make_standard_slot(&db_id, slot_id, &local_mk, "tamper-std"),
         ),
         (
-            Vgdb1CipherSuite::Aes256CtrHmacSha256,
-            VGDB1_FLAG_FIPS_MODE,
-            Vgdb1KdfPolicy::Fips,
+            Vkdb1CipherSuite::Aes256CtrHmacSha256,
+            VKDB1_FLAG_FIPS_MODE,
+            Vkdb1KdfPolicy::Fips,
             make_fips_slot(&db_id, slot_id, &local_mk, "tamper-etm"),
         ),
         (
-            Vgdb1CipherSuite::Aes256Gcm,
-            VGDB1_FLAG_FIPS_MODE,
-            Vgdb1KdfPolicy::Fips,
+            Vkdb1CipherSuite::Aes256Gcm,
+            VKDB1_FLAG_FIPS_MODE,
+            Vkdb1KdfPolicy::Fips,
             make_fips_slot(&db_id, slot_id, &local_mk, "tamper-gcm"),
         ),
     ] {
-        let params = Vgdb1SealParams {
+        let params = Vkdb1SealParams {
             flags,
             cipher_suite: suite,
             kdf_policy,
@@ -322,12 +322,12 @@ fn vgdb1_tamper_truncation_extension_swap_and_splice_rejected() {
             generation: 7,
             unlock_slots: vec![slot],
         };
-        let sealed = seal_vgdb1_container(&params, &local_mk, &pt).expect("seal");
-        let hdr = Vgdb1Header::decode_unverified(&sealed).expect("hdr");
+        let sealed = seal_vkdb1_container(&params, &local_mk, &pt).expect("seal");
+        let hdr = Vkdb1Header::decode_unverified(&sealed).expect("hdr");
         let hlen = usize::try_from(hdr.header_len).expect("hlen");
 
         assert_eq!(
-            open_vgdb1_container(&sealed, &wrong_mk, false).unwrap_err(),
+            open_vkdb1_container(&sealed, &wrong_mk, false).unwrap_err(),
             SealError::AuthenticationFailed
         );
         assert_header_tamper_rejected(&sealed, hlen, &local_mk);
@@ -336,90 +336,90 @@ fn vgdb1_tamper_truncation_extension_swap_and_splice_rejected() {
 }
 
 #[test]
-fn vgdb1_header_structural_bounds_rejected() {
+fn vkdb1_header_structural_bounds_rejected() {
     let db_id = *Id::now_v7().as_bytes();
     let slot_id = Id::now_v7();
     let local_mk = KeyBytes::new([0x44; 32]);
     let fips_slot = make_fips_slot(&db_id, slot_id, &local_mk, "valid-slot");
 
-    let params = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+    let params = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256CtrHmacSha256,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![fips_slot],
     };
-    let sealed = seal_vgdb1_container(&params, &local_mk, b"hello").expect("seal");
+    let sealed = seal_vkdb1_container(&params, &local_mk, b"hello").expect("seal");
 
     let mut bad_res = sealed.clone();
     bad_res[19] = 1;
     assert_eq!(
-        Vgdb1Header::decode_unverified(&bad_res).unwrap_err(),
+        Vkdb1Header::decode_unverified(&bad_res).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut zero_salt = sealed.clone();
     zero_salt[40..72].fill(0);
     assert_eq!(
-        Vgdb1Header::decode_unverified(&zero_salt).unwrap_err(),
+        Vkdb1Header::decode_unverified(&zero_salt).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut bad_dbid = sealed.clone();
     bad_dbid[24..40].fill(0);
     assert_eq!(
-        Vgdb1Header::decode_unverified(&bad_dbid).unwrap_err(),
+        Vkdb1Header::decode_unverified(&bad_dbid).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut bad_cs = sealed.clone();
     bad_cs[20..24].copy_from_slice(&4097u32.to_be_bytes());
     assert_eq!(
-        Vgdb1Header::decode_unverified(&bad_cs).unwrap_err(),
+        Vkdb1Header::decode_unverified(&bad_cs).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut zero_gen = sealed.clone();
     zero_gen[72..80].fill(0);
     assert_eq!(
-        Vgdb1Header::decode_unverified(&zero_gen).unwrap_err(),
+        Vkdb1Header::decode_unverified(&zero_gen).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut huge_pt = sealed.clone();
-    huge_pt[80..88].copy_from_slice(&(MAX_VGDB1_PLAINTEXT_BYTES + 1).to_be_bytes());
+    huge_pt[80..88].copy_from_slice(&(MAX_VKDB1_PLAINTEXT_BYTES + 1).to_be_bytes());
     assert_eq!(
-        Vgdb1Header::decode_unverified(&huge_pt).unwrap_err(),
+        Vkdb1Header::decode_unverified(&huge_pt).unwrap_err(),
         SealError::Oversized
     );
 
     let mut small_hlen = sealed.clone();
     small_hlen[8..12].copy_from_slice(
-        &u32::try_from(MIN_VGDB1_HEADER_BYTES - 1)
+        &u32::try_from(MIN_VKDB1_HEADER_BYTES - 1)
             .unwrap()
             .to_be_bytes(),
     );
     assert_eq!(
-        Vgdb1Header::decode_unverified(&small_hlen).unwrap_err(),
+        Vkdb1Header::decode_unverified(&small_hlen).unwrap_err(),
         SealError::Corrupt
     );
 
     let mut big_hlen = sealed;
     big_hlen[8..12].copy_from_slice(
-        &u32::try_from(MAX_VGDB1_HEADER_BYTES + 1)
+        &u32::try_from(MAX_VKDB1_HEADER_BYTES + 1)
             .unwrap()
             .to_be_bytes(),
     );
     assert_eq!(
-        Vgdb1Header::decode_unverified(&big_hlen).unwrap_err(),
+        Vkdb1Header::decode_unverified(&big_hlen).unwrap_err(),
         SealError::Oversized
     );
 }
 
 #[test]
-fn vgdb1_slot_label_duplicate_and_hint_ordering_guards() {
+fn vkdb1_slot_label_duplicate_and_hint_ordering_guards() {
     assert!(validate_slot_label("primary").is_ok());
     assert!(validate_slot_label("").is_err());
     assert!(validate_slot_label(" padded ").is_err());
@@ -431,16 +431,16 @@ fn vgdb1_slot_label_duplicate_and_hint_ordering_guards() {
     let local_mk = KeyBytes::new([0x44; 32]);
     let fips_slot = make_fips_slot(&db_id, slot_id, &local_mk, "valid-slot");
 
-    let dup_params = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+    let dup_params = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256CtrHmacSha256,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![fips_slot.clone(), fips_slot],
     };
-    assert!(seal_vgdb1_container(&dup_params, &local_mk, b"hello").is_err());
+    assert!(seal_vkdb1_container(&dup_params, &local_mk, b"hello").is_err());
 
     let manifest = FactorManifest {
         descriptors: vec![
@@ -462,7 +462,7 @@ fn vgdb1_slot_label_duplicate_and_hint_ordering_guards() {
         ],
     )
     .expect("seal multi-factor fips");
-    let bad_hints_slot = Vgdb1UnlockSlot {
+    let bad_hints_slot = Vkdb1UnlockSlot {
         slot_id,
         mk_epoch: 1,
         status: 1,
@@ -470,85 +470,85 @@ fn vgdb1_slot_label_duplicate_and_hint_ordering_guards() {
         factor_manifest: m_bytes,
         wrapped_local_mk: w_bytes,
         factor_hints: vec![
-            Vgdb1FactorHint {
+            Vkdb1FactorHint {
                 factor_idx: 1,
                 factor_kind: LocalFactorKind::OsKeyring,
-                hint_json: r#"{"service":"vg","account":"alice"}"#.to_owned(),
+                hint_json: r#"{"service":"vk","account":"alice"}"#.to_owned(),
             },
-            Vgdb1FactorHint {
+            Vkdb1FactorHint {
                 factor_idx: 0,
                 factor_kind: LocalFactorKind::Fido2HmacSecret,
                 hint_json: r#"{"rp_id":"vault.example.com","credential_id":"aabbccdd"}"#.to_owned(),
             },
         ],
     };
-    let bad_hint_params = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256Gcm,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+    let bad_hint_params = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256Gcm,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![bad_hints_slot],
     };
-    assert!(seal_vgdb1_container(&bad_hint_params, &local_mk, b"hello").is_err());
+    assert!(seal_vkdb1_container(&bad_hint_params, &local_mk, b"hello").is_err());
 }
 
 #[test]
-fn fips_mode_enforced_on_vgdb1_container_and_slots() {
+fn fips_mode_enforced_on_vkdb1_container_and_slots() {
     let db_id = *Id::now_v7().as_bytes();
     let slot_id = Id::now_v7();
     let local_mk = KeyBytes::new([0x77; 32]);
     let fips_slot = make_fips_slot(&db_id, slot_id, &local_mk, "fips-slot");
     let std_slot = make_standard_slot(&db_id, slot_id, &local_mk, "std-slot");
 
-    let suite1_with_fips_flag = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::XChaCha20Poly1305,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+    let suite1_with_fips_flag = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::XChaCha20Poly1305,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![fips_slot.clone()],
     };
     assert!(matches!(
-        seal_vgdb1_container(&suite1_with_fips_flag, &local_mk, b"x").unwrap_err(),
+        seal_vkdb1_container(&suite1_with_fips_flag, &local_mk, b"x").unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
 
-    let kdf0_with_fips_flag = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
-        kdf_policy: Vgdb1KdfPolicy::Standard,
+    let kdf0_with_fips_flag = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256CtrHmacSha256,
+        kdf_policy: Vkdb1KdfPolicy::Standard,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![fips_slot],
     };
     assert!(matches!(
-        seal_vgdb1_container(&kdf0_with_fips_flag, &local_mk, b"x").unwrap_err(),
+        seal_vkdb1_container(&kdf0_with_fips_flag, &local_mk, b"x").unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
 
-    let std_slot_under_fips_policy = Vgdb1SealParams {
+    let std_slot_under_fips_policy = Vkdb1SealParams {
         flags: 0,
-        cipher_suite: Vgdb1CipherSuite::Aes256Gcm,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+        cipher_suite: Vkdb1CipherSuite::Aes256Gcm,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
         unlock_slots: vec![std_slot.clone()],
     };
     assert!(matches!(
-        seal_vgdb1_container(&std_slot_under_fips_policy, &local_mk, b"x").unwrap_err(),
+        seal_vkdb1_container(&std_slot_under_fips_policy, &local_mk, b"x").unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
 
-    let std_container = seal_vgdb1_container(
-        &Vgdb1SealParams {
+    let std_container = seal_vkdb1_container(
+        &Vkdb1SealParams {
             flags: 0,
-            cipher_suite: Vgdb1CipherSuite::XChaCha20Poly1305,
-            kdf_policy: Vgdb1KdfPolicy::Standard,
+            cipher_suite: Vkdb1CipherSuite::XChaCha20Poly1305,
+            kdf_policy: Vkdb1KdfPolicy::Standard,
             chunk_size: 4096,
             db_id,
             generation: 1,
@@ -559,14 +559,14 @@ fn fips_mode_enforced_on_vgdb1_container_and_slots() {
     )
     .expect("seal std");
     assert!(matches!(
-        open_vgdb1_container(&std_container, &local_mk, true).unwrap_err(),
+        open_vkdb1_container(&std_container, &local_mk, true).unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
 
     let mut forged_fips_policy = std_container;
     forged_fips_policy[17] = 1; // kdf_policy = Fips
     assert!(matches!(
-        Vgdb1Header::decode_unverified(&forged_fips_policy).unwrap_err(),
+        Vkdb1Header::decode_unverified(&forged_fips_policy).unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
 }
@@ -761,7 +761,7 @@ fn fips_mode_open_limits_tightening() {
 }
 
 #[test]
-fn fips_mode_vg01_roundtrips() {
+fn fips_mode_vk01_roundtrips() {
     let pwd = SecretBytes::from_slice(b"correct-horse-battery-staple-fips");
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
@@ -776,7 +776,7 @@ fn fips_mode_vg01_roundtrips() {
     )
     .expect("aad");
 
-    let sealed_sym_fips = VgEnvelope::seal(
+    let sealed_sym_fips = VkEnvelope::seal(
         &SealConfig::symmetric_fips(),
         KeyMaterial::Symmetric(&dek),
         &HeaderExt::default(),
@@ -785,7 +785,7 @@ fn fips_mode_vg01_roundtrips() {
     )
     .expect("seal symmetric_fips");
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
             &OpenLimits::fips(),
@@ -798,7 +798,7 @@ fn fips_mode_vg01_roundtrips() {
         b"fips-secret"
     );
 
-    let sealed_pwd_fips = VgEnvelope::seal(
+    let sealed_pwd_fips = VkEnvelope::seal(
         &SealConfig::passphrase_fips(),
         KeyMaterial::Passphrase(&pwd),
         &HeaderExt::default(),
@@ -807,7 +807,7 @@ fn fips_mode_vg01_roundtrips() {
     )
     .expect("seal passphrase_fips");
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Passphrase(&pwd),
             KeyKind::Passphrase,
             &OpenLimits::fips(),
@@ -820,7 +820,7 @@ fn fips_mode_vg01_roundtrips() {
         b"fips-pw-secret"
     );
 
-    let att_fips = VgEnvelope::seal(
+    let att_fips = VkEnvelope::seal(
         &SealConfig::attachment_fips(),
         KeyMaterial::Symmetric(&dek),
         &HeaderExt::default(),
@@ -828,7 +828,7 @@ fn fips_mode_vg01_roundtrips() {
         b"fips-attachment",
     )
     .expect("seal attachment_fips");
-    let outer_att_fips = VgEnvelope::seal_outer_envelope(
+    let outer_att_fips = VkEnvelope::seal_outer_envelope(
         &SealConfig::outer_attachment_fips(),
         &local_mk,
         &HeaderExt::default(),
@@ -837,7 +837,7 @@ fn fips_mode_vg01_roundtrips() {
     )
     .expect("seal outer_attachment_fips");
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&local_mk),
             KeyKind::SymmetricKey,
             &OpenLimits::for_outer_attachment_fips(),
@@ -852,7 +852,7 @@ fn fips_mode_vg01_roundtrips() {
 }
 
 #[test]
-fn fips_mode_vg01_otp_and_breach_rejections() {
+fn fips_mode_vk01_otp_and_breach_rejections() {
     let pwd = SecretBytes::from_slice(b"correct-horse-battery-staple-fips");
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
@@ -903,12 +903,12 @@ fn fips_mode_vg01_otp_and_breach_rejections() {
     ];
     for (cfg, km) in bad_configs {
         assert!(matches!(
-            VgEnvelope::seal(&cfg, km, &HeaderExt::default(), &aad, b"x").unwrap_err(),
+            VkEnvelope::seal(&cfg, km, &HeaderExt::default(), &aad, b"x").unwrap_err(),
             SealError::FipsDisallowed(_)
         ));
     }
 
-    let non_fips_sym = VgEnvelope::seal(
+    let non_fips_sym = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&dek),
         &HeaderExt::default(),
@@ -921,7 +921,7 @@ fn fips_mode_vg01_otp_and_breach_rejections() {
         SealError::FipsDisallowed(_)
     ));
     assert!(matches!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
             &OpenLimits::fips(),
@@ -932,7 +932,7 @@ fn fips_mode_vg01_otp_and_breach_rejections() {
         SealError::FipsDisallowed(_)
     ));
     assert!(matches!(
-        VgEnvelope::seal_outer_envelope(
+        VkEnvelope::seal_outer_envelope(
             &SealConfig::outer_fips(),
             &local_mk,
             &HeaderExt::default(),
@@ -1078,7 +1078,7 @@ fn fips_unlock_deterministic_kat() {
 }
 
 #[test]
-fn vgdb1_suite2_deterministic_kat() {
+fn vkdb1_suite2_deterministic_kat() {
     let db_id: [u8; 16] = [
         0x01, 0x90, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x01,
@@ -1105,9 +1105,9 @@ fn vgdb1_suite2_deterministic_kat() {
     };
     let manifest_bytes = manifest.encode().expect("encode kat manifest");
 
-    // Fixed canonical VG01 symmetric Aes256Gcm envelope structure (135B) for deterministic header KAT.
+    // Fixed canonical VK01 symmetric Aes256Gcm envelope structure (135B) for deterministic header KAT.
     let mut det_wrapped = Vec::with_capacity(135);
-    det_wrapped.extend_from_slice(b"VG01");
+    det_wrapped.extend_from_slice(b"VK01");
     det_wrapped.extend_from_slice(&1u16.to_le_bytes());
     det_wrapped.push(CipherId::Aes256Gcm as u8);
     det_wrapped.push(0); // HkdfSha256
@@ -1125,14 +1125,14 @@ fn vgdb1_suite2_deterministic_kat() {
     det_wrapped.extend_from_slice(&[0x55u8; 32]);
     det_wrapped.extend_from_slice(&[0x66u8; 16]);
 
-    let params = Vgdb1SealParams {
-        flags: VGDB1_FLAG_FIPS_MODE,
-        cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
-        kdf_policy: Vgdb1KdfPolicy::Fips,
+    let params = Vkdb1SealParams {
+        flags: VKDB1_FLAG_FIPS_MODE,
+        cipher_suite: Vkdb1CipherSuite::Aes256CtrHmacSha256,
+        kdf_policy: Vkdb1KdfPolicy::Fips,
         chunk_size: 4096,
         db_id,
         generation: 1,
-        unlock_slots: vec![Vgdb1UnlockSlot {
+        unlock_slots: vec![Vkdb1UnlockSlot {
             slot_id,
             mk_epoch: 1,
             status: 1,
@@ -1144,28 +1144,28 @@ fn vgdb1_suite2_deterministic_kat() {
     };
     let pt = b"SQLite format 3\0KAT-PAYLOAD-0001";
     let container =
-        seal_vgdb1_container_with_salt(&params, &local_mk, pt, file_salt).expect("seal kat");
-    let hdr = Vgdb1Header::decode_unverified(&container).expect("decode kat");
+        seal_vkdb1_container_with_salt(&params, &local_mk, pt, file_salt).expect("seal kat");
+    let hdr = Vkdb1Header::decode_unverified(&container).expect("decode kat");
     let hlen = usize::try_from(hdr.header_len).expect("hlen");
 
     let expected_header_mac: [u8; 32] = [
-        0xc2, 0x71, 0x0c, 0xda, 0x6e, 0x18, 0x65, 0xdc, 0xdc, 0x86, 0x63, 0xf3, 0x8b, 0x73, 0xac,
-        0xac, 0xd6, 0x91, 0xb1, 0x33, 0x93, 0x9c, 0x27, 0x5d, 0x61, 0x76, 0xe1, 0x6c, 0x7b, 0x9c,
-        0xa0, 0x96,
+        0xd0, 0xaf, 0xc4, 0x96, 0x3a, 0xd8, 0x87, 0x3b, 0x82, 0xd7, 0xf8, 0x79, 0x75, 0xa4, 0x41,
+        0x0e, 0x48, 0xac, 0x86, 0xc7, 0x7a, 0x44, 0x2a, 0xe5, 0x0f, 0xa6, 0x8e, 0x9d, 0x02, 0x3b,
+        0xee, 0x30,
     ];
     let expected_iv: [u8; 16] = [
-        0x90, 0x3d, 0x34, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x0e, 0x99, 0x64, 0xd3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00,
     ];
     let expected_ct: [u8; 32] = [
-        0xa5, 0xfb, 0x56, 0x5c, 0xae, 0x41, 0x52, 0x4a, 0x6b, 0xcb, 0x65, 0x93, 0x26, 0xa5, 0x0d,
-        0x9c, 0xab, 0x02, 0xb2, 0x24, 0x14, 0xd3, 0xf6, 0x1b, 0x13, 0x62, 0x11, 0x80, 0x79, 0x2b,
-        0xa4, 0xd7,
+        0x3a, 0xa5, 0x63, 0x17, 0xe5, 0x22, 0xf6, 0x31, 0x2e, 0xfc, 0xbe, 0x3d, 0xe5, 0x57, 0x90,
+        0x7c, 0xd2, 0xe2, 0xc7, 0x48, 0xc9, 0x14, 0xc9, 0xba, 0x23, 0x6c, 0x28, 0x8c, 0x6b, 0x5c,
+        0xa5, 0x7c,
     ];
     let expected_tag: [u8; 32] = [
-        0xa1, 0x48, 0x66, 0xbe, 0xcd, 0x5f, 0x7c, 0x15, 0x94, 0xbf, 0xc8, 0x73, 0x8b, 0xd0, 0x40,
-        0x05, 0x2f, 0x88, 0x6d, 0x44, 0xb4, 0xe1, 0x0d, 0xff, 0x08, 0xce, 0x82, 0x49, 0x88, 0x1f,
-        0x1c, 0xbb,
+        0x6d, 0xf9, 0x2c, 0x46, 0xee, 0x05, 0x92, 0x8a, 0x0f, 0x5c, 0xd0, 0xb5, 0x25, 0x80, 0x68,
+        0xcc, 0x92, 0xf1, 0x61, 0xfc, 0x54, 0x0c, 0xce, 0xdc, 0x45, 0x95, 0x84, 0x2d, 0x87, 0xa0,
+        0x11, 0x58,
     ];
 
     assert_eq!(hdr.header_mac, expected_header_mac);
@@ -1176,7 +1176,7 @@ fn vgdb1_suite2_deterministic_kat() {
         &expected_tag
     );
 
-    let (_, opened) = open_vgdb1_container(&container, &local_mk, true).expect("open kat");
+    let (_, opened) = open_vkdb1_container(&container, &local_mk, true).expect("open kat");
     assert_eq!(opened.as_slice(), pt);
 }
 

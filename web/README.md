@@ -1,8 +1,8 @@
-# vaelguard web
+# vaelkeep web
 
-The Vaelguard browser vault client, built with SvelteKit 3, Tailwind CSS v4,
+The Vaelkeep browser vault client, built with SvelteKit 3, Tailwind CSS v4,
 and shadcn-svelte (`style: "nova"`). It provides sign-in and vault, entry,
-access, and audit workflows over the `vaelguard-server` API. It is a client,
+access, and audit workflows over the `vaelkeep-server` API. It is a client,
 not a separate vault store: secret material is held ephemerally in memory and
 is not written to persistent browser storage.
 
@@ -21,7 +21,7 @@ create/edit forms open in right-side sheets; group management and destructive
 confirmations use dialogs.
 
 In development, same-origin API requests are proxied to
-`vaelguard-server` on `127.0.0.1:8787`; the server also serves the embedded
+`vaelkeep-server` on `127.0.0.1:8787`; the server also serves the embedded
 static build. The browser relies on the server for authentication and
 authorized vault operations. It does not maintain a persistent plaintext
 secret store.
@@ -35,7 +35,7 @@ pnpm dev
 From the repository root, in another terminal:
 
 ```sh
-cargo run -p vaelguard-server
+cargo run -p vaelkeep-server
 ```
 
 Imports use the `#lib` package subpaths supported by SvelteKit 3.
@@ -65,7 +65,7 @@ pnpm check
 pnpm lint
 pnpm lint:colors
 pnpm test:unit
-VAELGUARD_UI=static pnpm build
+VAELKEEP_UI=static pnpm build
 vjs scripts/ui-smoke.vts
 pnpm test:smoke
 vjs scripts/live-e2e.vts

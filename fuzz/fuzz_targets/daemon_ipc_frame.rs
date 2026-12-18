@@ -1,9 +1,9 @@
-//! Fuzz `VGDA1` IPC framing, request/response codecs, binary factor/exec decoding, and redacted `Debug` invariants.
+//! Fuzz `VKDA1` IPC framing, request/response codecs, binary factor/exec decoding, and redacted `Debug` invariants.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_daemon::{DaemonRequest, DaemonResponse, decode_frame, decode_request};
+use vaelkeep_daemon::{DaemonRequest, DaemonResponse, decode_frame, decode_request};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(frame) = decode_frame(data) {

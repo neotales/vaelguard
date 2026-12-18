@@ -13,13 +13,13 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, Timestamp, floor_micros};
-use vaelguard_seal::{ContextAad, HeaderExt, KeyMaterial, SealConfig, VgEnvelope};
-use vaelguard_server::{ServerConfig, Settings, app_with_handles};
-use vaelguard_store::ext::wrap::{
+use vaelkeep_core::{Id, KeyBytes, Timestamp, floor_micros};
+use vaelkeep_seal::{ContextAad, HeaderExt, KeyMaterial, SealConfig, VkEnvelope};
+use vaelkeep_server::{ServerConfig, Settings, app_with_handles};
+use vaelkeep_store::ext::wrap::{
     MAX_WRAP_HTTP_BODY_BYTES, WRAP_TOKEN_PREFIX, WrappedResponse, WrappedResponseStore,
 };
-use vaelguard_store::params::{id as id_param, text as text_param, ts_p, u64_p as u64_param};
+use vaelkeep_store::params::{id as id_param, text as text_param, ts_p, u64_p as u64_param};
 
 const PASSWORD: &str = "wrap-fixture-passphrase-123";
 const OLD_KEK: [u8; 32] = [23; 32];
@@ -343,7 +343,7 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
         .req(
             Method::POST,
             "/api/v1/unwrap",
-            json!({"token":"vgw_short"}),
+            json!({"token":"vkw_short"}),
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -385,7 +385,7 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
         store
             .consume_by_digest(tenant, &token_digest(&expiring_token))
             .await,
-        Err(vaelguard_core::StoreError::NotFound)
+        Err(vaelkeep_core::StoreError::NotFound)
     ));
     assert!(
         !store
@@ -446,7 +446,7 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
     let cross_id = Id::now_v7();
     let now = floor_micros(Timestamp::now_utc()).unwrap();
     let aad = ContextAad::wrapped_response(other_tenant, cross_id, 0).unwrap();
-    let cipher = VgEnvelope::seal(
+    let cipher = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&KeyBytes::new(OLD_KEK)),
         &HeaderExt {

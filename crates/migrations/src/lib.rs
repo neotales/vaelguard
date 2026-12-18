@@ -1,4 +1,4 @@
-//! Single owner of vaelguard schema definitions, migrations, and dialect drivers.
+//! Single owner of vaelkeep schema definitions, migrations, and dialect drivers.
 
 #![forbid(unsafe_code)]
 
@@ -12,13 +12,13 @@ pub mod vault;
 pub mod vault_schema;
 
 #[cfg(feature = "server")]
-pub use audit_sink::{VAELX_AUDIT_TABLE, vaelguard_audit_sink_module};
+pub use audit_sink::{VAELX_AUDIT_TABLE, vaelkeep_audit_sink_module};
 #[cfg(feature = "server")]
-pub use bootstrap::vaelguard_bootstrap_module;
-pub use bootstrap::{vg_system_bootstrap_blueprint, vg_system_bootstrap_schema};
+pub use bootstrap::vaelkeep_bootstrap_module;
+pub use bootstrap::{vk_system_bootstrap_blueprint, vk_system_bootstrap_schema};
 pub use schema::{CheckExpr, ColumnDef, ColumnType, OnDelete, PORTABLE_DIALECTS, TableBlueprint};
 #[cfg(feature = "server")]
-pub use vault::vaelguard_vault_module;
+pub use vault::vaelkeep_vault_module;
 pub use vault::{
     MIN_READER_VERSION, SCHEMA_FAMILY, SUPPORTED_SCHEMA_VERSION, VAULT_MIGRATION_LEDGER,
 };

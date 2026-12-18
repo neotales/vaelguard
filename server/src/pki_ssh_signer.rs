@@ -6,12 +6,12 @@
 #![allow(clippy::result_large_err)]
 use crate::vault_state::VaultServerState;
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, Timestamp};
-use vaelguard_pki::{
+use vaelkeep_core::{Id, StoreError, Timestamp};
+use vaelkeep_pki::{
     CaAlgorithm, KeyBytes, PkiError, SignedSshCert, SshCaSigner, SshCertType, SshRolePolicy,
     SshSignRequest, open_ca_key, sign_ssh_certificate,
 };
-use vaelguard_store::ext::pki::{PkiStore, SshCa, SshCert, SshRole};
+use vaelkeep_store::ext::pki::{PkiStore, SshCa, SshCert, SshRole};
 
 /// Process-wide PKI algorithm policy. The existing `FIPS_MODE` switch is used;
 /// any present value other than an explicit false opts into restrictions.
@@ -160,7 +160,7 @@ impl ServerSshCaService {
                     role_id,
                     serial,
                     cert_type: role.cert_type.clone(),
-                    key_id: format!("vaelguard-{serial}"),
+                    key_id: format!("vaelkeep-{serial}"),
                     principals_json: serde_json::to_string(&req.principals)
                         .map_err(|_| StoreError::Invalid)?,
                     valid_after: seconds,

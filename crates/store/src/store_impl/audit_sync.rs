@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use neotales_dbapi::query::prelude::{Select, Update, col};
-use vaelguard_core::{
+use vaelkeep_core::{
     Id, KeyStatus, StoreError, Timestamp, VaultAttachmentBlob, VaultAudit, VaultAuditInput,
     VaultChangeLog, VaultKey,
 };
@@ -131,7 +131,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         }
         let mut seen: HashSet<Id> = HashSet::new();
         for cell in replacements {
-            if cell.seal_id == vaelguard_core::ROOT_UUID || cell.cipher.is_empty() {
+            if cell.seal_id == vaelkeep_core::ROOT_UUID || cell.cipher.is_empty() {
                 return Err(StoreError::Invalid);
             }
             if !seen.insert(cell.seal_id) {
@@ -206,7 +206,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         if factor_manifest.is_empty()
             || factor_manifest.len() > 4096
             || wrapped_local_mk.len() < 62
-            || slot_id == vaelguard_core::ROOT_UUID
+            || slot_id == vaelkeep_core::ROOT_UUID
         {
             return Err(StoreError::Invalid);
         }
@@ -273,8 +273,8 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     ) -> Result<(), StoreError> {
         self.ensure_local()?;
         if wrapped_key.len() < 62
-            || slot_id == vaelguard_core::ROOT_UUID
-            || vault_id == vaelguard_core::ROOT_UUID
+            || slot_id == vaelkeep_core::ROOT_UUID
+            || vault_id == vaelkeep_core::ROOT_UUID
         {
             return Err(StoreError::Invalid);
         }

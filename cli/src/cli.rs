@@ -1,17 +1,17 @@
-//! `clap` command-line definition for `vaelguard`.
+//! `clap` command-line definition for `vaelkeep`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
-/// Build the full `vaelguard` CLI [`Command`].
+/// Build the full `vaelkeep` CLI [`Command`].
 #[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn build_cli() -> Command {
-    Command::new("vaelguard")
-        .about("Vaelguard secret manager CLI (local-first .vgdb, daemon, and remote server)")
-        .after_help("Examples:\n  vg init --password-env VAULT_PASSWORD\n  vg search --q production --kind secret\n  vg --server https://vault.example server auth-mode\n  vg --server https://vault.example --access-token-env ACCESS_TOKEN search\n\nCredentials belong in environment variables, files, or stdin, never command arguments.")
+    Command::new("vaelkeep")
+        .about("Vaelkeep secret manager CLI (local-first .vkdb, daemon, and remote server)")
+        .after_help("Examples:\n  vk init --password-env VAULT_PASSWORD\n  vk search --q production --kind secret\n  vk --server https://vault.example server auth-mode\n  vk --server https://vault.example --access-token-env ACCESS_TOKEN search\n\nCredentials belong in environment variables, files, or stdin, never command arguments.")
         .subcommand_required(true)
         .arg_required_else_help(true)
         // Global connection / target flags
@@ -19,9 +19,9 @@ pub fn build_cli() -> Command {
             Arg::new("server")
                 .long("server")
                 .value_name("URL")
-                .env("VAELGUARD_SERVER")
+                .env("VAELKEEP_SERVER")
                 .global(true)
-                .help("Remote vaelguard-server base URL"),
+                .help("Remote vaelkeep-server base URL"),
         )
         .arg(
             Arg::new("api-key")
@@ -32,7 +32,7 @@ pub fn build_cli() -> Command {
                 .help("Read remote API key from named environment variable (not a raw key)"),
         )
         .arg(Arg::new("access-token-env").long("access-token-env").value_name("ENV").global(true)
-            .help("Read Vaelspire Bearer token from ENV (defaults to VAELGUARD_ACCESS_TOKEN)"))
+            .help("Read Vaelspire Bearer token from ENV (defaults to VAELKEEP_ACCESS_TOKEN)"))
         .arg(
             Arg::new("api-key-file")
                 .long("api-key-file")
@@ -45,7 +45,7 @@ pub fn build_cli() -> Command {
             Arg::new("local-db")
                 .long("local-db")
                 .value_name("PATH")
-                .env("VAELGUARD_LOCAL_DB")
+                .env("VAELKEEP_LOCAL_DB")
                 .value_parser(clap::value_parser!(PathBuf))
                 .global(true)
                 .help("Local single-user SQLite vault file path"),
@@ -55,7 +55,7 @@ pub fn build_cli() -> Command {
                 .short('V')
                 .long("vault")
                 .value_name("SLUG_OR_ID")
-                .env("VAELGUARD_VAULT")
+                .env("VAELKEEP_VAULT")
                 .global(true)
                 .help("Target vault slug or UUID"),
         )
@@ -155,10 +155,10 @@ pub fn build_cli() -> Command {
         .arg(
             Arg::new("fips")
                 .long("fips")
-                .env("VAELGUARD_FIPS")
+                .env("VAELKEEP_FIPS")
                 .action(ArgAction::SetTrue)
                 .global(true)
-                .help("Enforce strict FIPS-approved cryptography (VGDB1 Suite 2/3, PBKDF2, SHA-256, AES-256-GCM, ES256)"),
+                .help("Enforce strict FIPS-approved cryptography (VKDB1 Suite 2/3, PBKDF2, SHA-256, AES-256-GCM, ES256)"),
         )
         // Succinct Local-First & Context Commands
         .subcommand(init_cmd())
@@ -219,12 +219,12 @@ pub fn build_cli() -> Command {
         .subcommand(archive_cmd())
         .subcommand(
             Command::new("resolve")
-                .about("Resolve a vg://(<vault>|~<mount>)/<key>[#<selector>] URI and write secret bytes to stdout")
+                .about("Resolve a vk://(<vault>|~<mount>)/<key>[#<selector>] URI and write secret bytes to stdout")
                 .arg(
                     Arg::new("uri")
                         .required(true)
-                        .value_name("VG_URI")
-                        .help("Canonical vg:// URI"),
+                        .value_name("VK_URI")
+                        .help("Canonical vk:// URI"),
                 ),
         )
         .subcommand(
@@ -258,13 +258,13 @@ fn db_arg() -> Arg {
 fn init_cmd() -> Command {
     Command::new("init")
         .about(
-            "Initialize a .vgdb database with default vault and save active profile in config.json",
+            "Initialize a .vkdb database with default vault and save active profile in config.json",
         )
         .arg(
             Arg::new("file")
-                .value_name("FILE.vgdb")
+                .value_name("FILE.vkdb")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Target .vgdb path (defaults to XDG data dir default.vgdb)"),
+                .help("Target .vkdb path (defaults to XDG data dir default.vkdb)"),
         )
         .arg(
             Arg::new("alias")
@@ -304,14 +304,14 @@ fn init_cmd() -> Command {
             Arg::new("plain-sqlite")
                 .long("plain-sqlite")
                 .action(ArgAction::SetTrue)
-                .help("Initialize legacy plaintext SQLite database instead of VGDB1 (required for --litestream)"),
+                .help("Initialize legacy plaintext SQLite database instead of VKDB1 (required for --litestream)"),
         )
         .arg(
             Arg::new("suite")
                 .long("suite")
                 .value_name("1|2|3")
                 .value_parser(clap::value_parser!(u8))
-                .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+                .help("VKDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
         )
 }
 
@@ -322,7 +322,7 @@ fn use_cmd() -> Command {
             Arg::new("target")
                 .required(true)
                 .value_name("ALIAS_OR_VGDB")
-                .help("Configured DB alias or path to .vgdb file"),
+                .help("Configured DB alias or path to .vkdb file"),
         )
         .arg(
             Arg::new("target-vault")
@@ -334,21 +334,21 @@ fn use_cmd() -> Command {
 fn db_cmd() -> Command {
     Command::new("db")
         .alias("d")
-        .about("Manage multi-.vgdb profiles, backups, and merges")
+        .about("Manage multi-.vkdb profiles, backups, and merges")
         .subcommand_required(true)
         .subcommand(
             Command::new("ls")
                 .alias("list")
-                .about("List configured .vgdb profiles"),
+                .about("List configured .vkdb profiles"),
         )
         .subcommand(
             Command::new("add")
-                .about("Register a .vgdb profile alias in config.json")
+                .about("Register a .vkdb profile alias in config.json")
                 .arg(Arg::new("alias").required(true).value_name("ALIAS"))
                 .arg(
                     Arg::new("path")
                         .required(true)
-                        .value_name("PATH.vgdb")
+                        .value_name("PATH.vkdb")
                         .value_parser(clap::value_parser!(PathBuf)),
                 )
                 .arg(
@@ -359,14 +359,14 @@ fn db_cmd() -> Command {
         )
         .subcommand(
             Command::new("use")
-                .about("Set active .vgdb profile in config.json")
+                .about("Set active .vkdb profile in config.json")
                 .arg(Arg::new("alias").required(true).value_name("ALIAS"))
                 .arg(Arg::new("target-vault").value_name("VAULT")),
         )
         .subcommand(
             Command::new("rm")
                 .alias("remove")
-                .about("Remove a .vgdb alias from config.json (does not delete file)")
+                .about("Remove a .vkdb alias from config.json (does not delete file)")
                 .arg(Arg::new("alias").required(true).value_name("ALIAS")),
         )
         .subcommand(
@@ -376,27 +376,27 @@ fn db_cmd() -> Command {
                 .arg(
                     Arg::new("out")
                         .required(true)
-                        .value_name("OUT.vgdb")
+                        .value_name("OUT.vkdb")
                         .value_parser(clap::value_parser!(PathBuf)),
                 ),
         )
         .subcommand(merge_args(
-            Command::new("merge").about("Merge another .vgdb file into the active .vgdb vault"),
+            Command::new("merge").about("Merge another .vkdb file into the active .vkdb vault"),
         ))
         .subcommand(
             Command::new("seal")
-                .about("Upgrade a legacy plaintext SQLite .vgdb into an encrypted VGDB1 container atomically")
+                .about("Upgrade a legacy plaintext SQLite .vkdb into an encrypted VKDB1 container atomically")
                 .arg(
                     Arg::new("target")
                         .value_name("ALIAS_OR_VGDB")
-                        .help("Configured DB alias or path to .vgdb file (defaults to active DB)"),
+                        .help("Configured DB alias or path to .vkdb file (defaults to active DB)"),
                 )
                 .arg(
                     Arg::new("suite")
                         .long("suite")
                         .value_name("1|2|3")
                         .value_parser(clap::value_parser!(u8))
-                        .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+                        .help("VKDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
                 ),
         )
 }
@@ -1085,7 +1085,7 @@ fn passkey_cmd() -> Command {
 fn export_cmd() -> Command {
     Command::new("export")
         .alias("exp")
-        .about("Export active vault to an age-encrypted VGA2 archive")
+        .about("Export active vault to an age-encrypted VKA2 archive")
         .arg(
             Arg::new("out")
                 .required(true)
@@ -1122,7 +1122,7 @@ fn export_cmd() -> Command {
 fn import_cmd() -> Command {
     Command::new("import")
         .alias("imp")
-        .about("Decrypt an age-encrypted VGA2 archive and merge into active vault")
+        .about("Decrypt an age-encrypted VKA2 archive and merge into active vault")
         .arg(
             Arg::new("in")
                 .required(true)
@@ -1166,7 +1166,7 @@ fn merge_args(cmd: Command) -> Command {
     cmd.arg(
         Arg::new("other")
             .required(true)
-            .value_name("OTHER.vgdb")
+            .value_name("OTHER.vkdb")
             .value_parser(clap::value_parser!(PathBuf)),
     )
     .arg(
@@ -1198,14 +1198,14 @@ fn merge_args(cmd: Command) -> Command {
 
 fn merge_cmd() -> Command {
     merge_args(
-        Command::new("merge").about("Non-destructively merge another .vgdb into the active vault"),
+        Command::new("merge").about("Non-destructively merge another .vkdb into the active vault"),
     )
 }
 
 fn policy_cmd() -> Command {
     Command::new("policy")
         .alias("pol")
-        .about("Manage scoped agent policies and vgc_* bearer tokens")
+        .about("Manage scoped agent policies and vkc_* bearer tokens")
         .subcommand_required(true)
         .subcommand(
             Command::new("ls")
@@ -1283,11 +1283,11 @@ fn policy_cmd() -> Command {
 
 fn policy_token_cmd() -> Command {
     Command::new("token")
-        .about("Issue, list, or revoke vgc_* agent bearer tokens")
+        .about("Issue, list, or revoke vkc_* agent bearer tokens")
         .subcommand_required(true)
         .subcommand(
             Command::new("issue")
-                .about("Issue a new vgc_* bearer token (printed once)")
+                .about("Issue a new vkc_* bearer token (printed once)")
                 .arg(
                     Arg::new("policy")
                         .long("policy")
@@ -1341,22 +1341,22 @@ fn policy_token_cmd() -> Command {
 fn exec_cmd() -> Command {
     Command::new("exec")
         .aliases(["x", "run"])
-        .about("Inject resolved vg:// secrets, literals, or .env files into a child process (or via daemon agent.sock)")
+        .about("Inject resolved vk:// secrets, literals, or .env files into a child process (or via daemon agent.sock)")
         .arg(
             Arg::new("bind")
                 .short('B')
                 .long("bind")
                 .action(ArgAction::Append)
-                .value_name("NAME=VAL_OR_VG_URI")
-                .help("Environment variable mapping NAME=vg://vault/kind/path[#field] or NAME=literal"),
+                .value_name("NAME=VAL_OR_VK_URI")
+                .help("Environment variable mapping NAME=vk://vault/kind/path[#field] or NAME=literal"),
         )
         .arg(
             Arg::new("env")
                 .short('e')
                 .long("env")
                 .action(ArgAction::Append)
-                .value_name("NAME=VAL_OR_VG_URI")
-                .help("Environment variable mapping NAME=vg://vault/kind/path[#field] or NAME=literal"),
+                .value_name("NAME=VAL_OR_VK_URI")
+                .help("Environment variable mapping NAME=vk://vault/kind/path[#field] or NAME=literal"),
         )
         .arg(
             Arg::new("env-file")
@@ -1365,13 +1365,13 @@ fn exec_cmd() -> Command {
                 .action(ArgAction::Append)
                 .value_parser(clap::value_parser!(PathBuf))
                 .value_name("PATH")
-                .help("Load .env file (vg:// references or literals; repeatable)"),
+                .help("Load .env file (vk:// references or literals; repeatable)"),
         )
         .arg(
             Arg::new("token-env")
                 .long("token-env")
                 .value_name("VAR")
-                .help("Env var holding vgc_* agent bearer token (routes via agent.sock AgentExec)"),
+                .help("Env var holding vkc_* agent bearer token (routes via agent.sock AgentExec)"),
         )
         .arg(
             Arg::new("timeout")
@@ -1400,7 +1400,7 @@ fn exec_cmd() -> Command {
 
 fn inject_cmd() -> Command {
     Command::new("inject")
-        .about("Render a script or config template by injecting {{ vg://... }} secret references")
+        .about("Render a script or config template by injecting {{ vk://... }} secret references")
         .arg(
             Arg::new("in")
                 .short('i')
@@ -1462,12 +1462,12 @@ fn shell_cmd() -> Command {
         )
         .subcommand(
             Command::new("trust")
-                .about("Verify and trust a .vaelguard.toml directory configuration")
+                .about("Verify and trust a .vaelkeep.toml directory configuration")
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
                         .value_parser(clap::value_parser!(PathBuf))
-                        .help("Directory or .vaelguard.toml path (defaults to current directory)"),
+                        .help("Directory or .vaelkeep.toml path (defaults to current directory)"),
                 ),
         )
         .subcommand(
@@ -1477,7 +1477,7 @@ fn shell_cmd() -> Command {
                     Arg::new("path")
                         .value_name("PATH")
                         .value_parser(clap::value_parser!(PathBuf))
-                        .help("Directory or .vaelguard.toml path (defaults to current directory)"),
+                        .help("Directory or .vaelkeep.toml path (defaults to current directory)"),
                 )
                 .arg(
                     Arg::new("all")
@@ -1488,7 +1488,7 @@ fn shell_cmd() -> Command {
         )
         .subcommand(
             Command::new("status")
-                .about("Show discovered .vaelguard.toml trust state, daemon lock state, and exported var names")
+                .about("Show discovered .vaelkeep.toml trust state, daemon lock state, and exported var names")
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
@@ -1499,7 +1499,7 @@ fn shell_cmd() -> Command {
         .subcommand(
             Command::new("completion")
                 .alias("comp")
-                .about("Emit shell completion script for vaelguard, vg, vguard, and vgd")
+                .about("Emit shell completion script for vaelkeep, vk, vkeep, and vkd")
                 .arg(
                     Arg::new("shell")
                         .required(true)
@@ -1512,7 +1512,7 @@ fn shell_cmd() -> Command {
 fn daemon_cmd() -> Command {
     Command::new("daemon")
         .aliases(["dmn", "agent"])
-        .about("Manage the local split-socket Vaelguard daemon (daemon.sock + agent.sock)")
+        .about("Manage the local split-socket Vaelkeep daemon (daemon.sock + agent.sock)")
         .subcommand_required(true)
         .subcommand(
             Command::new("start")
@@ -1542,11 +1542,11 @@ fn daemon_cmd() -> Command {
 fn unlock_cmd() -> Command {
     Command::new("unlock")
         .alias("u")
-        .about("Unlock a .vgdb database into the running local daemon")
+        .about("Unlock a .vkdb database into the running local daemon")
         .arg(
             Arg::new("target")
                 .value_name("ALIAS_OR_DB")
-                .help("Profile alias or .vgdb path (defaults to active DB)"),
+                .help("Profile alias or .vkdb path (defaults to active DB)"),
         )
         .arg(
             Arg::new("idle-secs")
@@ -1572,11 +1572,11 @@ fn unlock_cmd() -> Command {
 fn lock_cmd() -> Command {
     Command::new("lock")
         .alias("l")
-        .about("Lock one or all unlocked .vgdb databases in the running daemon")
+        .about("Lock one or all unlocked .vkdb databases in the running daemon")
         .arg(
             Arg::new("target")
                 .value_name("ALIAS_OR_DB")
-                .help("Profile alias or .vgdb path (defaults to active DB)"),
+                .help("Profile alias or .vkdb path (defaults to active DB)"),
         )
         .arg(
             Arg::new("all")
@@ -1654,14 +1654,14 @@ fn local_cmd() -> Command {
         )
         .subcommand(
             Command::new("seal")
-                .about("Upgrade a legacy plaintext SQLite .vgdb into an encrypted VGDB1 container atomically")
+                .about("Upgrade a legacy plaintext SQLite .vkdb into an encrypted VKDB1 container atomically")
                 .arg(db_arg())
                 .arg(
                     Arg::new("suite")
                         .long("suite")
                         .value_name("1|2|3")
                         .value_parser(clap::value_parser!(u8))
-                        .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+                        .help("VKDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
                 ),
         )
         .subcommand(
@@ -1785,7 +1785,7 @@ fn local_add_slot_cmd() -> Command {
 
 fn server_cmd() -> Command {
     Command::new("server")
-        .about("Manage remote vaelguard-server lifecycle and authentication")
+        .about("Manage remote vaelkeep-server lifecycle and authentication")
         .subcommand_required(true)
         .subcommand(Command::new("health").about("Query GET /health"))
         .subcommand(
@@ -2702,7 +2702,7 @@ fn version_cmd() -> Command {
 
 fn archive_cmd() -> Command {
     Command::new("archive")
-        .about("Age-encrypted VGA2 vault archives (aliases of export/import)")
+        .about("Age-encrypted VKA2 vault archives (aliases of export/import)")
         .subcommand_required(true)
         .subcommand(export_cmd())
         .subcommand(import_cmd())
@@ -2734,7 +2734,7 @@ fn ssh_agent_cmd() -> Command {
                     Arg::new("url")
                         .long("url")
                         .value_name("URL")
-                        .help("Remote server base URL (defaults to --server / VAELGUARD_SERVER)"),
+                        .help("Remote server base URL (defaults to --server / VAELKEEP_SERVER)"),
                 )
                 .arg(
                     Arg::new("api-key-stdin")
@@ -2768,9 +2768,9 @@ fn ssh_agent_cmd() -> Command {
                 .arg(
                     Arg::new("db")
                         .long("db")
-                        .value_name("PATH.vgdb")
+                        .value_name("PATH.vkdb")
                         .value_parser(clap::value_parser!(PathBuf))
-                        .help("Target unlocked .vgdb (defaults to all unlocked)"),
+                        .help("Target unlocked .vkdb (defaults to all unlocked)"),
                 )
                 .arg(
                     Arg::new("ttl")
@@ -2800,7 +2800,7 @@ where
         }
         // clap diagnostics can echo rejected argument values. They may be accidental secrets.
         eprintln!(
-            "error: invalid command or arguments; run 'vaelguard --help' or '<command> --help'"
+            "error: invalid command or arguments; run 'vaelkeep --help' or '<command> --help'"
         );
         std::process::exit(2)
     })
@@ -2985,10 +2985,10 @@ mod tests {
     #[test]
     fn parse_cli_from_preserves_explicit_terminator_before_positional() {
         let m = try_parse_cli_from([
-            "vg",
+            "vk",
             "x",
             "-e",
-            "API=vg://default/secrets/app#key",
+            "API=vk://default/secrets/app#key",
             "--",
             "app.env",
             "--arg",
@@ -3009,13 +3009,12 @@ mod tests {
             .expect("env")
             .map(String::as_str)
             .collect();
-        assert_eq!(env_vals, vec!["API=vg://default/secrets/app#key"]);
+        assert_eq!(env_vals, vec!["API=vk://default/secrets/app#key"]);
     }
 
     #[test]
     fn parse_cli_from_preserves_explicit_terminator_for_kv_command() {
-        let m =
-            try_parse_cli_from(["vaelguard", "--fips", "exec", "--", "FOO=bar"]).expect("parse");
+        let m = try_parse_cli_from(["vaelkeep", "--fips", "exec", "--", "FOO=bar"]).expect("parse");
         assert!(m.get_flag("fips"));
         let ("exec", sub) = m.subcommand().expect("exec") else {
             panic!("expected exec");
@@ -3032,9 +3031,9 @@ mod tests {
     #[test]
     fn parse_cli_from_leaves_implicit_positional_without_explicit_terminator() {
         let m = try_parse_cli_from([
-            "vg",
+            "vk",
             "--local-db",
-            "/tmp/a.vgdb",
+            "/tmp/a.vkdb",
             "x",
             "../.env",
             "FOO=bar",
@@ -3058,9 +3057,9 @@ mod tests {
     #[test]
     fn parse_cli_from_preserves_explicit_terminator_after_attached_short_eq_flag() {
         let m = try_parse_cli_from([
-            "vg",
+            "vk",
             "x",
-            "-eFOO=vg://default/secrets/app#key",
+            "-eFOO=vk://default/secrets/app#key",
             "-EBAR=baz",
             "--",
             "app.env",
@@ -3082,6 +3081,6 @@ mod tests {
             .expect("env")
             .map(String::as_str)
             .collect();
-        assert_eq!(env_vals, vec!["FOO=vg://default/secrets/app#key"]);
+        assert_eq!(env_vals, vec!["FOO=vk://default/secrets/app#key"]);
     }
 }

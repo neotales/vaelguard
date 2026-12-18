@@ -1,4 +1,4 @@
-//! Loopback health listener and Laravel Rust API server for `vaelguard`.
+//! Loopback health listener and Laravel Rust API server for `vaelkeep`.
 //!
 //! [`build_laravel_app`] and [`app`] mount the authenticated application on
 //! `laravel-rust` using `vaelx-laravel-config` (`neotales-config`),
@@ -18,7 +18,7 @@ pub mod ext_state;
 pub mod jit_service;
 pub mod lifecycle;
 pub mod mfa_passkey;
-pub use vaelguard_migrations as migrations;
+pub use vaelkeep_migrations as migrations;
 pub mod models;
 pub mod otel;
 pub mod pki_ssh_signer;
@@ -106,7 +106,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
-/// Default loopback address the process binds when `VAELGUARD_CONFIG` / `VAELGUARD_LISTEN`
+/// Default loopback address the process binds when `VAELKEEP_CONFIG` / `VAELKEEP_LISTEN`
 /// do not specify another address.
 pub const LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 
@@ -428,7 +428,7 @@ pub(crate) async fn health() -> Json<Health> {
 /// No error message contains a password, secret, or digest key.
 pub async fn serve() -> Result<(), StartupError> {
     let cfg = ServerConfig::load(None)
-        .map_err(|_| StartupError::Key("invalid VAELGUARD_CONFIG or environment settings"))?;
+        .map_err(|_| StartupError::Key("invalid VAELKEEP_CONFIG or environment settings"))?;
     Box::pin(serve_with_config(cfg, shutdown_signal())).await
 }
 

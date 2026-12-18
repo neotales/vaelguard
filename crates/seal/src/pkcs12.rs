@@ -483,7 +483,7 @@ pub fn create_pfx_with_iterations(
     if fips_mode {
         validate_pkcs8_fips(private_key_pkcs8_der)?;
     }
-    let leaf_spki = extract_leaf_spki_der(leaf_cert_der, Some(vaelguard_core::CertEncoding::Der))?;
+    let leaf_spki = extract_leaf_spki_der(leaf_cert_der, Some(vaelkeep_core::CertEncoding::Der))?;
     if !spki_matches_private_key_der(&leaf_spki, private_key_pkcs8_der)? {
         return Err(SealError::InvalidInput);
     }
@@ -569,7 +569,7 @@ fn select_leaf_and_chain(certs: Vec<Vec<u8>>, private_key_der: Option<&[u8]>) ->
     if let Some(priv_der) = private_key_der {
         let mut matched_idx = None;
         for (idx, cert) in certs.iter().enumerate() {
-            if let Ok(spki) = extract_leaf_spki_der(cert, Some(vaelguard_core::CertEncoding::Der))
+            if let Ok(spki) = extract_leaf_spki_der(cert, Some(vaelkeep_core::CertEncoding::Der))
                 && spki_matches_private_key_der(&spki, priv_der).unwrap_or(false)
             {
                 matched_idx = Some(idx);

@@ -1,9 +1,9 @@
-# vaelguard-store
+# vaelkeep-store
 
 Shared Mark 2 [`VaultStore`](../core/README.md) engine (`DbapiVaultStore`)
 over `neotales-dbapi`, with opt-in SQLite and PostgreSQL drivers. No dialect
-driver is enabled by default. This crate executes the `vaelguard-vault/mark2`
-schema (`schema_family = 'vgmk2'`, `schema_version = 1`); pre-Mark-2
+driver is enabled by default. This crate executes the `vaelkeep-vault/mark2`
+schema (`schema_family = 'vkmk2'`, `schema_version = 1`); pre-Mark-2
 databases fail closed.
 
 ## Store formats
@@ -30,28 +30,28 @@ only; SQLite serves both formats, distinguished by `store_format`.
 ## Features and API
 
 ```toml
-vaelguard-store = { path = "../store", features = ["sqlite"] }
+vaelkeep-store = { path = "../store", features = ["sqlite"] }
 # or
-vaelguard-store = { path = "../store", features = ["postgres"] }
+vaelkeep-store = { path = "../store", features = ["postgres"] }
 ```
 
 - **No features**: `DbapiVaultStore`, `SqlDialect`, session/transaction
   providers (including `PoolVaultStore` for any `neotales-dbapi` pool),
   parameter builders, row mappers, schema compatibility exports, and the
   `DekEpochReseal` batch type.
-- **`sqlite`**: `vaelguard_store::sqlite::{SqliteVaultStore, OpenOptions,
+- **`sqlite`**: `vaelkeep_store::sqlite::{SqliteVaultStore, OpenOptions,
   OpenError, open, open_with_options, open_with_pool}`, local-singleton
   bootstrap (`bootstrap_local_sqlite` / `bootstrap_local_singleton`), schema
   rendering/migration entry points, integrity/audit verification, `VACUUM INTO`
   backups, and RAM-only `RamSqlitePool` / `VaultSqlitePool` support.
-- **`postgres`**: `vaelguard_store::postgres::{PostgresVaultStore, OpenOptions,
+- **`postgres`**: `vaelkeep_store::postgres::{PostgresVaultStore, OpenOptions,
   OpenError, connect_postgres_url, open_url, open_with_pool}`, schema
   rendering and migration entry points.
 
 Both features can be enabled together. Driver-specific migration
 compatibility exports live under `sqlite::migrations` and
 `postgres::migrations`; schemas and migrations remain owned by
-[`vaelguard-migrations`](../migrations/README.md) (Mark 2 has no per-dialect
+[`vaelkeep-migrations`](../migrations/README.md) (Mark 2 has no per-dialect
 trigger files).
 
 ## Layout and invariants
@@ -64,7 +64,7 @@ The shared engine is modular under `store_impl/`:
   `O(subgroups)` rename/move (prefix rewrite on group rows only — zero
   secret rows rewritten, zero payloads resealed), sibling reorder with
   sparse `1024` spacing, restrict-delete.
-- `secrets` — KV secrets with 1-seek root / 2-seek grouped `vg://` lookup,
+- `secrets` — KV secrets with 1-seek root / 2-seek grouped `vk://` lookup,
   `ByGroup` / `ByKey` (+ atomic missing-group auto-creation) addressing, CAS
   updates, metadata patches, trash/restore/purge, sibling reorder.
 - `fields_tags` — unified custom fields (plain fields carry
@@ -106,7 +106,7 @@ query above runs through the one shared engine on both backends.
 - SQLite opening validates paths, rejects symlinks and `file:` URIs, enforces
   Unix file permissions and PRAGMAs, and retains crash-safe `VACUUM INTO`
   backups.
-- `VGDB1` plaintext databases remain in the hardened, size-limited RAM pool.
+- `VKDB1` plaintext databases remain in the hardened, size-limited RAM pool.
   Persistence failures or abnormal batch-guard drops taint the pool
   fail-closed; snapshots and database memory retain their zeroization behavior.
 - Public errors remain sanitized; `unsafe` code is forbidden.
@@ -115,15 +115,15 @@ query above runs through the one shared engine on both backends.
 
 ```sh
 cargo fmt --all -- --check
-CARGO_BUILD_JOBS=2 cargo clippy -p vaelguard-store --lib --all-features --locked --offline -- -D warnings
-CARGO_BUILD_JOBS=2 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p vaelguard-store --all-features --locked --offline
-CARGO_BUILD_JOBS=2 cargo test -p vaelguard-store --lib --all-features --locked --offline
-CARGO_BUILD_JOBS=2 cargo test -p vaelguard-store --doc --all-features --locked --offline
+CARGO_BUILD_JOBS=2 cargo clippy -p vaelkeep-store --lib --all-features --locked --offline -- -D warnings
+CARGO_BUILD_JOBS=2 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p vaelkeep-store --all-features --locked --offline
+CARGO_BUILD_JOBS=2 cargo test -p vaelkeep-store --lib --all-features --locked --offline
+CARGO_BUILD_JOBS=2 cargo test -p vaelkeep-store --doc --all-features --locked --offline
 
 # Live conformance (SQLite in-process; PostgreSQL needs a server):
-cargo test -p vaelguard-store --features sqlite --test sqlite_conformance --locked
-VAELGUARD_TEST_POSTGRES_URL='postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable' \
-  cargo test -p vaelguard-store --features postgres --test postgres_conformance --locked -- --test-threads=1
+cargo test -p vaelkeep-store --features sqlite --test sqlite_conformance --locked
+VAELKEEP_TEST_POSTGRES_URL='postgres://postgres:postgres@127.0.0.1:5432/vaelkeep_test?sslmode=disable' \
+  cargo test -p vaelkeep-store --features postgres --test postgres_conformance --locked -- --test-threads=1
 ```
 
 Integration suites are `upstream_binding` (always), `sqlite_conformance` and

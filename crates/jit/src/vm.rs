@@ -1,7 +1,7 @@
 //! SSH target/role intersection with no persistence or long-lived subject key.
 use crate::{JitCredential, JitError, TargetConfig, TargetProvider, credential_hash};
 use ipnet::IpNet;
-use vaelguard_pki::{SshCaSigner, SshCertType, SshRolePolicy, SshSignRequest};
+use vaelkeep_pki::{SshCaSigner, SshCertType, SshRolePolicy, SshSignRequest};
 use zeroize::Zeroizing;
 
 /// Persistence boundary for SSH revocation. Implementations must treat an

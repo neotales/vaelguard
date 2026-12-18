@@ -13,7 +13,7 @@ pub const VAELX_AUDIT_TABLE: &str = "vaelx_audit_events";
 ///
 /// # Errors
 /// Returns an error string if any dialect migration fails validation.
-pub fn vaelguard_audit_sink_module() -> Result<MigrationModule, &'static str> {
+pub fn vaelkeep_audit_sink_module() -> Result<MigrationModule, &'static str> {
     let mut module = MigrationModule::new("vaelx_audit", "vaelx-audit/v1")
         .map_err(|_| "invalid audit module")?
         .managed_objects([VAELX_AUDIT_TABLE]);
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn audit_module_constructs_cleanly() {
-        let audit = vaelguard_audit_sink_module().expect("audit module");
+        let audit = vaelkeep_audit_sink_module().expect("audit module");
         assert!(audit.supports_dialect(Dialect::Sqlite));
         assert!(audit.supports_dialect(Dialect::Postgres));
         assert!(audit.supports_dialect(Dialect::MySql));

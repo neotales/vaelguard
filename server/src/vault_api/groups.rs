@@ -7,10 +7,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     CreateGroupDto, GroupDto, ListGroupsResponseDto, ParentIdPatch, ReorderRequest, UpdateGroupDto,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     AuditOutcome, GroupPrefix, Id, PathSegment, VaultCapability, VaultGroup, VaultStore,
     slot_for_optional,
 };
@@ -56,7 +56,7 @@ async fn load_vault(
     state: &VaultServerState,
     caller: &CallerContext,
     vault_id: Id,
-) -> Result<vaelguard_core::Vault, Response> {
+) -> Result<vaelkeep_core::Vault, Response> {
     match state.vault_store.get_vault(caller.scope_id, vault_id).await {
         Ok(v) if v.deleted_at.is_none() => Ok(v),
         Ok(_) => Err(fail(StatusCode::NOT_FOUND, "not_found")),

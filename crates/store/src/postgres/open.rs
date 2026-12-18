@@ -10,7 +10,7 @@ use std::time::Duration;
 use neotales_dbapi::query::prelude::{Query, Select};
 use neotales_dbapi::{DbError, Pool as DbPool, QueryOptions, RowLimit, TxOptions};
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile, VerifiedTls};
-use vaelguard_core::{StoreError, StoreFormat};
+use vaelkeep_core::{StoreError, StoreFormat};
 
 use crate::{SCHEMA_FAMILY, SqlDialect, migrations_store_format};
 
@@ -23,7 +23,7 @@ use crate::postgres::store_impl::PostgresVaultStore;
 /// Returns `None` only if the fail-closed renderer returns `None` (never panics).
 #[must_use]
 pub fn render_postgres_schema(format: StoreFormat) -> Option<String> {
-    vaelguard_migrations::drivers::postgres::render_postgres_schema(migrations_store_format(format))
+    vaelkeep_migrations::drivers::postgres::render_postgres_schema(migrations_store_format(format))
 }
 
 impl From<crate::postgres::migrations::PostgresMigrationError> for OpenError {
@@ -41,7 +41,7 @@ impl From<crate::postgres::migrations::PostgresMigrationError> for OpenError {
 /// # Errors
 /// Returns [`OpenError::Migration`] on migration or ledger failure.
 pub async fn migrate(pool: &dyn DbPool, format: StoreFormat) -> Result<(), OpenError> {
-    vaelguard_migrations::drivers::postgres::migrate(pool, migrations_store_format(format))
+    vaelkeep_migrations::drivers::postgres::migrate(pool, migrations_store_format(format))
         .await
         .map_err(Into::into)
 }
@@ -81,7 +81,7 @@ pub enum OpenError {
     Database(DbError),
     /// Migration ledger mismatch, untracked conflicting objects, or unsupported Postgres version.
     Migration(neotales_migration_postgres::Error),
-    /// `vault_meta` row is missing, is not `schema_family = 'vgmk2'`, or is otherwise malformed.
+    /// `vault_meta` row is missing, is not `schema_family = 'vkmk2'`, or is otherwise malformed.
     CorruptSchema,
     /// Existing database `store_format` does not match requested [`OpenOptions::store_format`]
     /// (including any [`StoreFormat::LocalSqlite`] request against PostgreSQL).
@@ -155,10 +155,10 @@ pub fn connect_postgres_url(url: &str, opts: &OpenOptions) -> Result<PostgresPoo
     }
 }
 
-/// Verify the Mark 2 `vault_meta` header: `schema_family == 'vgmk2'`,
+/// Verify the Mark 2 `vault_meta` header: `schema_family == 'vkmk2'`,
 /// `schema_version == SUPPORTED_SCHEMA_VERSION`, `min_reader_version <= SUPPORTED_SCHEMA_VERSION`,
 /// and `store_format == "remote_server"` matching the requested format. Pre-Mark-2
-/// (`vaelguard-vault/v1`) or unknown schema families fail closed with
+/// (`vaelkeep-vault/v1`) or unknown schema families fail closed with
 /// [`OpenError::CorruptSchema`].
 async fn verify_mark2_vault_meta(
     pool: &PostgresPool,

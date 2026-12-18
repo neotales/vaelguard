@@ -33,7 +33,7 @@ impl std::error::Error for PostgresMigrationError {}
 
 const SCHEMA_NAME: &str = "public";
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/postgres/mark2";
+const MIGRATION_FINGERPRINT: &str = "vaelkeep-vault/postgres/mark2";
 const MIGRATION_LEDGER: &str = crate::vault::VAULT_MIGRATION_LEDGER;
 const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 

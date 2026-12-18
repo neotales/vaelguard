@@ -11,16 +11,16 @@ use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
     SegmentedControl, Select, SelectAppearance, glyphs,
 };
-use vaelguard_client::{AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy};
-use vaelguard_core::{
+use vaelkeep_client::{AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy};
+use vaelkeep_core::{
     BUILTIN_ICONS, GrantEffect, Id, SecretBytes, SecretText, VaultIconKind, VaultKind,
 };
-use vaelguard_seal::{PassphraseGenConfig, PasswordGenConfig};
+use vaelkeep_seal::{PassphraseGenConfig, PasswordGenConfig};
 
 use crate::state::{ActiveModal, DesktopApp, DestructiveAction, OpenDropdown, RightPaneView};
 use crate::theme::ThemePreset;
 use crate::ui::{
-    builtin_svg_icon, heading_style, litestream_yaml_is_safe, meta_row, render_entry_icon,
+    builtin_svk_icon, heading_style, litestream_yaml_is_safe, meta_row, render_entry_icon,
     secure_revealed_text,
 };
 
@@ -290,7 +290,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         let active = s.group_selected_icon == slug_s;
         builtin_grid = builtin_grid.child(
             Button::new(slug_s)
-                .icon(builtin_svg_icon(slug_s))
+                .icon(builtin_svk_icon(slug_s))
                 .variant(if active {
                     ButtonVariant::Contrast
                 } else {
@@ -1074,36 +1074,36 @@ pub(crate) fn build_import_export_merge_panel(
         )
         .child(Divider::horizontal().build(k))
         .child(
-            text("Merge Another .vgdb File")
+            text("Merge Another .vkdb File")
                 .font(k.ty.ui_medium)
                 .color(c.text_base),
         )
         .child(
             row().w_full().gap(8.0).child(
-                TextInput::new(&s.merge_vgdb_path_edit)
-                    .label("Source .vgdb Path")
+                TextInput::new(&s.merge_vkdb_path_edit)
+                    .label("Source .vkdb Path")
                     .width(None)
-                    .on_edit(|s: &mut DesktopApp| &mut s.merge_vgdb_path_edit)
+                    .on_edit(|s: &mut DesktopApp| &mut s.merge_vkdb_path_edit)
                     .build(k)
                     .grow(1.0)
                     .shrink(),
             ),
         )
         .child(
-            TextInput::new(&s.merge_vgdb_passphrase_edit)
-                .label("Source .vgdb Passphrase")
+            TextInput::new(&s.merge_vkdb_passphrase_edit)
+                .label("Source .vkdb Passphrase")
                 .secure()
                 .width(None)
-                .on_edit(|s: &mut DesktopApp| &mut s.merge_vgdb_passphrase_edit)
+                .on_edit(|s: &mut DesktopApp| &mut s.merge_vkdb_passphrase_edit)
                 .build(k),
         )
         .child(
-            Button::new("Merge .vgdb")
+            Button::new("Merge .vkdb")
                 .variant(ButtonVariant::Contrast)
                 .disabled(!s.backend.has_direct_local_client())
-                .on_press(|s: &mut DesktopApp| s.run_vgdb_merge())
+                .on_press(|s: &mut DesktopApp| s.run_vkdb_merge())
                 .build(k)
-                .key("merge-vgdb-btn"),
+                .key("merge-vkdb-btn"),
         );
 
     if let Some(rep) = s.backend.last_merge_report() {
@@ -1156,7 +1156,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
             stick_bottom: false,
         })
         .child(
-            text("Agent Authorization Policies & vgc_* Tokens")
+            text("Agent Authorization Policies & vkc_* Tokens")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
@@ -1377,7 +1377,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
     panel = panel
         .child(Divider::horizontal().build(k))
         .child(
-            text("Mint Show-Once vgc_* Agent Token")
+            text("Mint Show-Once vkc_* Agent Token")
                 .font(k.ty.ui_medium)
                 .color(c.text_base),
         )
@@ -1403,7 +1403,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("Mint vgc_* Token")
+                    Button::new("Mint vkc_* Token")
                         .variant(ButtonVariant::Contrast)
                         .disabled(!s.backend.is_local_unlocked())
                         .on_press(|s: &mut DesktopApp| s.mint_agent_token())
@@ -1429,13 +1429,13 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                         .shrink()
                         .gap(2.0)
                         .child(
-                            text("New vgc_* agent token (shown once):")
+                            text("New vkc_* agent token (shown once):")
                                 .font(k.ty.small_medium)
                                 .color(c.warning.fg),
                         )
                         .child(secure_revealed_text(
                             issued.raw_token.as_str(),
-                            "Newly issued vgc_* agent token",
+                            "Newly issued vkc_* agent token",
                             k.ty.small.mono(),
                             c.warning.fg,
                         )),
@@ -1514,9 +1514,9 @@ fn format_lease_expiry(unix_secs: u64) -> String {
     let Ok(secs) = i64::try_from(unix_secs) else {
         return "unknown".to_owned();
     };
-    vaelguard_core::Timestamp::from_unix_timestamp(secs)
+    vaelkeep_core::Timestamp::from_unix_timestamp(secs)
         .ok()
-        .and_then(|ts| vaelguard_core::format_rfc3339_micros(ts).ok())
+        .and_then(|ts| vaelkeep_core::format_rfc3339_micros(ts).ok())
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
@@ -1685,7 +1685,7 @@ fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
         let attachable = s
             .backend
             .selected_vault()
-            .is_some_and(|v| v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed);
+            .is_some_and(|v| v.encryption_mode == vaelkeep_core::EncryptionMode::ServerSealed);
         section = section.child(
             row()
                 .w_full()
@@ -1734,9 +1734,9 @@ fn build_ssh_agent_section(s: &DesktopApp, k: &Kit) -> El {
 pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
     let fips = s.backend.has_active_fips_session();
-    let vgdb1_active = s.backend.has_active_vgdb1_container()
-        || s.backend.detected_container().is_some_and(|p| p.is_vgdb1);
-    let litestream_disabled = fips || vgdb1_active;
+    let vkdb1_active = s.backend.has_active_vkdb1_container()
+        || s.backend.detected_container().is_some_and(|p| p.is_vkdb1);
+    let litestream_disabled = fips || vkdb1_active;
     let remote_labels: Vec<String> = s
         .backend
         .remote_vaults()
@@ -1780,13 +1780,13 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                 .fill(c.layer_01)
                 .border(1.0, c.border_base)
                 .child(
-                    text("Legacy Plaintext SQLite open — upgrade to encrypted VGDB1")
+                    text("Legacy Plaintext SQLite open — upgrade to encrypted VKDB1")
                         .font(k.ty.small)
                         .color(c.text_base)
                         .grow(1.0),
                 )
                 .child(
-                    Button::new("Seal / Upgrade Legacy DB to VGDB1...")
+                    Button::new("Seal / Upgrade Legacy DB to VKDB1...")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::LocalUnlock))
@@ -1799,8 +1799,8 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
     panel = panel
         .child(
             Field::new()
-                .label(if vgdb1_active {
-                    "Encrypted VGDB1 Backup Path"
+                .label(if vkdb1_active {
+                    "Encrypted VKDB1 Backup Path"
                 } else {
                     "Backup Database Path"
                 })
@@ -1814,8 +1814,8 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                 .build(k),
         )
         .child(
-            Button::new(if vgdb1_active {
-                "Backup (Encrypted VGDB1)"
+            Button::new(if vkdb1_active {
+                "Backup (Encrypted VKDB1)"
             } else {
                 "Backup Database"
             })
@@ -1847,12 +1847,12 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
                 .color(c.text_muted)
                 .key("litestream-fips-disabled-notice"),
         );
-    } else if vgdb1_active {
+    } else if vkdb1_active {
         panel = panel.child(
-            text("Disabled for VGDB1 encrypted containers (Litestream requires plaintext SQLite WAL)")
+            text("Disabled for VKDB1 encrypted containers (Litestream requires plaintext SQLite WAL)")
                 .font(k.ty.small)
                 .color(c.text_muted)
-                .key("litestream-vgdb1-disabled-notice"),
+                .key("litestream-vkdb1-disabled-notice"),
         );
     }
     panel = panel.child(
@@ -2001,7 +2001,7 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
             stick_bottom: false,
         })
         .child(
-            text("Remote vaelguard-server")
+            text("Remote vaelkeep-server")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
@@ -2789,16 +2789,16 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn run_vgdb_merge(&mut self) {
-        let src_path = PathBuf::from(self.merge_vgdb_path_edit.text.trim());
-        let pw = (!self.merge_vgdb_passphrase_edit.text.is_empty())
-            .then(|| SecretBytes::from_slice(self.merge_vgdb_passphrase_edit.text.as_bytes()));
-        self.merge_vgdb_passphrase_edit.replace_text("");
+    pub(crate) fn run_vkdb_merge(&mut self) {
+        let src_path = PathBuf::from(self.merge_vkdb_path_edit.text.trim());
+        let pw = (!self.merge_vkdb_passphrase_edit.text.is_empty())
+            .then(|| SecretBytes::from_slice(self.merge_vkdb_passphrase_edit.text.as_bytes()));
+        self.merge_vkdb_passphrase_edit.replace_text("");
 
         let strategy = self.merge_strategy;
         let litestream = self.local_litestream_managed;
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.merge_vgdb_file(
+        match rt.block_on(self.backend.merge_vkdb_file(
             &src_path,
             pw.as_ref(),
             None,
@@ -2809,7 +2809,7 @@ impl DesktopApp {
             Ok(rep) => {
                 self.sync_custom_icon_pixels();
                 self.set_info(format!(
-                    "Merged .vgdb: created {}, updated {}, skipped {}, conflicts {}.",
+                    "Merged .vkdb: created {}, updated {}, skipped {}, conflicts {}.",
                     rep.created,
                     rep.updated,
                     rep.skipped,
@@ -2951,7 +2951,7 @@ impl DesktopApp {
             self.backend
                 .issue_agent_token(&label, &policy_ids, None, max_uses),
         ) {
-            Ok(_) => self.set_info("Minted show-once vgc_* agent token."),
+            Ok(_) => self.set_info("Minted show-once vkc_* agent token."),
             Err(e) => self.set_error(e),
         }
     }
@@ -2968,8 +2968,8 @@ impl DesktopApp {
         let dest = PathBuf::from(self.backup_dest_edit.text.trim());
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.backup_to(&dest)) {
-            Ok(()) => self.set_info(if self.backend.has_active_vgdb1_container() {
-                format!("Encrypted VGDB1 backup written to {}", dest.display())
+            Ok(()) => self.set_info(if self.backend.has_active_vkdb1_container() {
+                format!("Encrypted VKDB1 backup written to {}", dest.display())
             } else {
                 format!("Backup database written to {}", dest.display())
             }),
@@ -2984,9 +2984,9 @@ impl DesktopApp {
             ));
             return;
         }
-        if self.backend.has_active_vgdb1_container() {
+        if self.backend.has_active_vkdb1_container() {
             self.set_error(ClientError::InvalidInput(
-                "litestream is incompatible with VGDB1 encrypted containers",
+                "litestream is incompatible with VKDB1 encrypted containers",
             ));
             return;
         }
@@ -3047,7 +3047,7 @@ impl DesktopApp {
         match res {
             Ok(()) => {
                 self.sync_domain_state();
-                self.set_info("Connected to remote vaelguard-server.");
+                self.set_info("Connected to remote vaelkeep-server.");
             }
             Err(e) => self.set_error(e),
         }
@@ -3234,7 +3234,7 @@ impl DesktopApp {
         if !self
             .backend
             .selected_vault()
-            .is_some_and(|v| v.encryption_mode == vaelguard_core::EncryptionMode::ServerSealed)
+            .is_some_and(|v| v.encryption_mode == vaelkeep_core::EncryptionMode::ServerSealed)
         {
             self.set_error("SSH agent attach requires a Server-encrypted vault.");
             return;

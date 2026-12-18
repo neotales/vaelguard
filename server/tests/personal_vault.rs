@@ -1,4 +1,4 @@
-//! Default Personal vault bootstrap and percent-encoded `vg://` keys with spaces.
+//! Default Personal vault bootstrap and percent-encoded `vk://` keys with spaces.
 #![forbid(unsafe_code)]
 
 use axum::{
@@ -10,12 +10,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, InstanceFlavor, KeyBytes};
-use vaelguard_server::{BuiltApp, RateLimitSettings, Settings, app_with_handles};
+use vaelkeep_core::{Id, InstanceFlavor, KeyBytes};
+use vaelkeep_server::{BuiltApp, RateLimitSettings, Settings, app_with_handles};
 
 const PASSWORD: &str = "personal-vault-fixture-passphrase-123";
 const SAMPLE_NOTES: &str =
-    "Welcome to Vaelguard. This is a sample login entry \u{2014} edit or delete it anytime.";
+    "Welcome to Vaelkeep. This is a sample login entry \u{2014} edit or delete it anytime.";
 
 struct Client {
     app: Router,

@@ -1,5 +1,5 @@
 //! Single-process split-socket local daemon (`daemon.sock` + `agent.sock`), `daemon.lock`,
-//! `daemon.token`, multi-`.vgdb` session keeper, idle auto-lock reaper, and timed clipboard manager.
+//! `daemon.token`, multi-`.vkdb` session keeper, idle auto-lock reaper, and timed clipboard manager.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -16,20 +16,20 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use vaelguard_client::{
+use vaelkeep_client::{
     ClipboardBackend, ClipboardDigestMode, DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS,
     LocalVaultClient, MAX_CLIPBOARD_TTL_SECS, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
     MIN_IDLE_LOCK_SECS, RemoteClient, SystemClipboard, TimedClipboard, ensure_secure_dir_0700,
     list_unlock_slot_hints_with_options, validate_config_path,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     AttachmentMetaDto, Base64Bytes, SecretDetailDto, SecretFieldDto, SecretSummaryDto,
     SecretTagDto, SshSignRequestDto, VaultDto,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     EncryptionMode, FieldStorage, Id, KeyBytes, Vault, VaultSecret, format_rfc3339_micros,
 };
-use vaelguard_seal::LocalFactorInput;
+use vaelkeep_seal::LocalFactorInput;
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
@@ -95,15 +95,15 @@ impl DaemonConfig {
 /// Resolve the secure runtime directory for daemon sockets (`0700`, NO `/tmp` fallback!).
 ///
 /// Resolution order:
-/// 1. `$VAELGUARD_RUNTIME_DIR` (if set and non-empty)
-/// 2. `$XDG_RUNTIME_DIR/vaelguard` (via `directories::BaseDirs::runtime_dir`)
-/// 3. `$XDG_STATE_HOME/vaelguard/run` (via `directories::BaseDirs::state_dir`)
-/// 4. `<data_local_dir>/vaelguard/run`
+/// 1. `$VAELKEEP_RUNTIME_DIR` (if set and non-empty)
+/// 2. `$XDG_RUNTIME_DIR/vaelkeep` (via `directories::BaseDirs::runtime_dir`)
+/// 3. `$XDG_STATE_HOME/vaelkeep/run` (via `directories::BaseDirs::state_dir`)
+/// 4. `<data_local_dir>/vaelkeep/run`
 ///
 /// # Errors
 /// Returns [`DaemonError::InvalidInput`] or [`DaemonError::Io`] if no user-private directory can be resolved.
 pub fn default_runtime_dir() -> Result<PathBuf, DaemonError> {
-    if let Some(override_dir) = std::env::var_os("VAELGUARD_RUNTIME_DIR")
+    if let Some(override_dir) = std::env::var_os("VAELKEEP_RUNTIME_DIR")
         && !override_dir.is_empty()
     {
         let p = PathBuf::from(override_dir);
@@ -114,16 +114,16 @@ pub fn default_runtime_dir() -> Result<PathBuf, DaemonError> {
         "cannot resolve user runtime/state directory",
     ))?;
     if let Some(rt) = dirs.runtime_dir() {
-        let p = rt.join("vaelguard");
+        let p = rt.join("vaelkeep");
         validate_config_path(&p)?;
         return Ok(p);
     }
     if let Some(st) = dirs.state_dir() {
-        let p = st.join("vaelguard").join("run");
+        let p = st.join("vaelkeep").join("run");
         validate_config_path(&p)?;
         return Ok(p);
     }
-    let p = dirs.data_local_dir().join("vaelguard").join("run");
+    let p = dirs.data_local_dir().join("vaelkeep").join("run");
     validate_config_path(&p)?;
     Ok(p)
 }
@@ -132,7 +132,7 @@ pub fn default_runtime_dir() -> Result<PathBuf, DaemonError> {
 fn windows_pipe_tag_from_canon_bytes(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-winpipe-v1\0");
+    hasher.update(b"vaelkeep-winpipe-v1\0");
     hasher.update(bytes);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(32);
@@ -150,7 +150,7 @@ fn windows_pipe_tag(runtime_dir: &Path) -> String {
 }
 
 /// Canonical IPC endpoint path for the human/CLI/GUI channel (`daemon.sock` on Unix,
-/// deterministic local-only `\\.\pipe\vaelguard-daemon-<hex32>` Named Pipe on Windows).
+/// deterministic local-only `\\.\pipe\vaelkeep-daemon-<hex32>` Named Pipe on Windows).
 #[must_use]
 pub fn human_socket_path(runtime_dir: &Path) -> PathBuf {
     #[cfg(unix)]
@@ -160,14 +160,14 @@ pub fn human_socket_path(runtime_dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         PathBuf::from(format!(
-            r"\\.\pipe\vaelguard-daemon-{}",
+            r"\\.\pipe\vaelkeep-daemon-{}",
             windows_pipe_tag(runtime_dir)
         ))
     }
 }
 
 /// Canonical IPC endpoint path for the agent channel (`agent.sock` on Unix,
-/// deterministic local-only `\\.\pipe\vaelguard-agent-<hex32>` Named Pipe on Windows).
+/// deterministic local-only `\\.\pipe\vaelkeep-agent-<hex32>` Named Pipe on Windows).
 #[must_use]
 pub fn agent_socket_path(runtime_dir: &Path) -> PathBuf {
     #[cfg(unix)]
@@ -177,7 +177,7 @@ pub fn agent_socket_path(runtime_dir: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         PathBuf::from(format!(
-            r"\\.\pipe\vaelguard-agent-{}",
+            r"\\.\pipe\vaelkeep-agent-{}",
             windows_pipe_tag(runtime_dir)
         ))
     }
@@ -216,7 +216,7 @@ struct DaemonState {
     reaper_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
     conn_tasks: Mutex<tokio::task::JoinSet<()>>,
-    /// Canonical `.vgdb` path -> ssh-agent lease expiry instant.
+    /// Canonical `.vkdb` path -> ssh-agent lease expiry instant.
     ssh_leases: Mutex<BTreeMap<PathBuf, Instant>>,
     /// Remote vault id -> attached remote ssh-agent session (credentials inside client).
     ssh_remote_sessions: std::sync::Mutex<BTreeMap<Id, RemoteSshSession>>,
@@ -246,7 +246,7 @@ impl DaemonState {
         }
     }
 
-    /// Drop the ssh-agent lease for one `.vgdb` (no-op if absent).
+    /// Drop the ssh-agent lease for one `.vkdb` (no-op if absent).
     async fn remove_ssh_lease(&self, db_path: &Path) {
         let mut leases = self.ssh_leases.lock().await;
         leases.remove(db_path);
@@ -306,8 +306,8 @@ impl DaemonState {
 /// # Security Boundary (Windows Named Pipes)
 ///
 /// On Windows, Named Pipes enforce `reject_remote_clients(true)` and require the per-instance
-/// 32-byte `daemon.token` on the human pipe (and `vgc_*` tokens on the agent pipe). Because
-/// `vaelguard-daemon` operates under `#![forbid(unsafe_code)]`, this provides a single-user local
+/// 32-byte `daemon.token` on the human pipe (and `vkc_*` tokens on the agent pipe). Because
+/// `vaelkeep-daemon` operates under `#![forbid(unsafe_code)]`, this provides a single-user local
 /// security boundary; multi-user SID/DACL enforcement requires a dedicated audited Win32 FFI
 /// wrapper.
 pub struct DaemonServer {
@@ -337,7 +337,7 @@ impl DaemonServer {
         Self::start_with_clipboard(config, Arc::new(SystemClipboard::new()))
     }
 
-    /// Start the split-socket daemon with an explicit [`ClipboardBackend`] (e.g. [`vaelguard_client::InMemoryClipboard`] for tests).
+    /// Start the split-socket daemon with an explicit [`ClipboardBackend`] (e.g. [`vaelkeep_client::InMemoryClipboard`] for tests).
     ///
     /// # Errors
     /// Returns [`DaemonError::AlreadyRunning`] if `daemon.lock` is already held, or [`DaemonError`]
@@ -481,7 +481,7 @@ impl DaemonServer {
         self.state.shutdown_tx.subscribe()
     }
 
-    /// Snapshot currently unlocked `.vgdb` paths (non-secret; intended for status/tests).
+    /// Snapshot currently unlocked `.vkdb` paths (non-secret; intended for status/tests).
     pub async fn unlocked_db_paths(&self) -> Vec<PathBuf> {
         let map = self.state.unlocked.lock().await;
         map.keys().cloned().collect()
@@ -738,7 +738,7 @@ fn ssh_expiry_unix_secs(expires_at: Instant) -> u64 {
     now_unix.saturating_add(remaining.as_secs())
 }
 
-/// Identities from unlocked local `.vgdb`s whose ssh-agent lease is active.
+/// Identities from unlocked local `.vkdb`s whose ssh-agent lease is active.
 /// Reads plaintext `public_key` fields only (never decrypts private keys).
 async fn collect_local_ssh_identities(state: &Arc<DaemonState>) -> Vec<CollectedSshIdentity> {
     if !state.ssh_agent_enabled() {
@@ -1188,7 +1188,7 @@ fn collapse_agent_error(err: DaemonError) -> DaemonError {
         | DaemonError::Protocol(_)
         | DaemonError::Timeout(_)
         | DaemonError::Client(
-            vaelguard_client::ClientError::InvalidInput(_) | vaelguard_client::ClientError::Uri(_),
+            vaelkeep_client::ClientError::InvalidInput(_) | vaelkeep_client::ClientError::Uri(_),
         ) => err,
         _ => DaemonError::Forbidden("access denied"),
     }
@@ -1210,7 +1210,7 @@ async fn dispatch_request(
                     dtos.push(UnlockedDbDto {
                         path: path.clone(),
                         fips_mode: entry.client.is_fips_mode(),
-                        is_vgdb1: entry.client.is_vgdb1_container(),
+                        is_vkdb1: entry.client.is_vkdb1_container(),
                     });
                 }
                 (paths, dtos)
@@ -1351,7 +1351,7 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                // Singleton `.vgdb`: exactly one vault per unlocked DB.
+                // Singleton `.vkdb`: exactly one vault per unlocked DB.
                 entry.client.vault().await?
             };
             touch_active_entry(&mut map, &key_path, state);
@@ -1705,7 +1705,7 @@ async fn dispatch_request(
             db_path,
             vault_slug,
             token,
-            vg_uri,
+            vk_uri,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
@@ -1713,7 +1713,7 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                execute_agent_read_meta(&entry.client, &vault_slug, &token, &vg_uri).await?
+                execute_agent_read_meta(&entry.client, &vault_slug, &token, &vk_uri).await?
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::SecretDetail(detail), false))
@@ -1722,7 +1722,7 @@ async fn dispatch_request(
             db_path,
             vault_slug,
             token,
-            vg_uri,
+            vk_uri,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
@@ -1730,7 +1730,7 @@ async fn dispatch_request(
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-                execute_agent_reveal(&entry.client, &vault_slug, &token, &vg_uri).await?
+                execute_agent_reveal(&entry.client, &vault_slug, &token, &vk_uri).await?
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::AgentSecret(secret), false))
@@ -1879,7 +1879,7 @@ async fn dispatch_request(
     }
 }
 
-/// Require `vault_slug` to name the singleton vault of an unlocked `.vgdb`.
+/// Require `vault_slug` to name the singleton vault of an unlocked `.vkdb`.
 async fn require_singleton_slug(
     client: &LocalVaultClient,
     vault_slug: &str,
@@ -2039,7 +2039,7 @@ async fn get_active_client_checked<'a>(
             }
         }
         state.remove_ssh_lease(key_path).await;
-        return Err(DaemonError::Client(vaelguard_client::ClientError::Locked));
+        return Err(DaemonError::Client(vaelkeep_client::ClientError::Locked));
     }
     Ok(map)
 }
@@ -2302,11 +2302,11 @@ mod tests {
     #[test]
     fn windows_pipe_tag_is_deterministic_hex32() {
         let tag_a =
-            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelguard\run");
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelkeep\run");
         let tag_a2 =
-            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelguard\run");
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelkeep\run");
         let tag_b =
-            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\other\AppData\Local\vaelguard\run");
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\other\AppData\Local\vaelkeep\run");
         assert_eq!(tag_a, tag_a2);
         assert_ne!(tag_a, tag_b);
         assert_eq!(tag_a.len(), 32);

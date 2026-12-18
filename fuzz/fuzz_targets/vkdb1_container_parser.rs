@@ -1,40 +1,40 @@
-//! Fuzz `VGDB1` container header parsing, `FIPS_MODE` gating, `FactorManifest` FIPS descriptors,
+//! Fuzz `VKDB1` container header parsing, `FIPS_MODE` gating, `FactorManifest` FIPS descriptors,
 //! and Suite 1/2/3 container round-trips and tamper rejection.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{Id, KeyBytes};
-use vaelguard_seal::{
-    CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, MAX_VGDB1_HEADER_BYTES,
-    MAX_VGDB1_PLAINTEXT_BYTES, MAX_VGDB1_SLOTS, MIN_VGDB1_HEADER_BYTES, MIN_VGDB1_SLOTS,
-    OpenLimits, VGDB1_FLAG_FIPS_MODE, Vgdb1CipherSuite, Vgdb1Header, Vgdb1KdfPolicy,
-    Vgdb1SealParams, Vgdb1UnlockSlot, combine_factors_and_seal_local_mk_fips, is_sqlite3_magic,
-    is_vgdb1_magic, open_vgdb1_container, seal_local_mk_with_manifest, seal_vgdb1_container,
-    verify_vgdb1_header_only,
+use vaelkeep_core::{Id, KeyBytes};
+use vaelkeep_seal::{
+    CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, MAX_VKDB1_HEADER_BYTES,
+    MAX_VKDB1_PLAINTEXT_BYTES, MAX_VKDB1_SLOTS, MIN_VKDB1_HEADER_BYTES, MIN_VKDB1_SLOTS,
+    OpenLimits, VKDB1_FLAG_FIPS_MODE, Vkdb1CipherSuite, Vkdb1Header, Vkdb1KdfPolicy,
+    Vkdb1SealParams, Vkdb1UnlockSlot, combine_factors_and_seal_local_mk_fips, is_sqlite3_magic,
+    is_vkdb1_magic, open_vkdb1_container, seal_local_mk_with_manifest, seal_vkdb1_container,
+    verify_vkdb1_header_only,
 };
 
 fuzz_target!(|data: &[u8]| {
-    let _ = is_vgdb1_magic(data);
+    let _ = is_vkdb1_magic(data);
     let _ = is_sqlite3_magic(data);
-    let _ = verify_vgdb1_header_only(data);
+    let _ = verify_vkdb1_header_only(data);
 
-    if let Ok(hdr) = Vgdb1Header::decode_unverified(data) {
+    if let Ok(hdr) = Vkdb1Header::decode_unverified(data) {
         let hlen = usize::try_from(hdr.header_len).expect("bounded header_len");
-        assert!((MIN_VGDB1_HEADER_BYTES..=MAX_VGDB1_HEADER_BYTES).contains(&hlen));
-        assert!(hdr.plaintext_len <= MAX_VGDB1_PLAINTEXT_BYTES);
-        assert!((MIN_VGDB1_SLOTS..=MAX_VGDB1_SLOTS).contains(&hdr.unlock_slots.len()));
+        assert!((MIN_VKDB1_HEADER_BYTES..=MAX_VKDB1_HEADER_BYTES).contains(&hlen));
+        assert!(hdr.plaintext_len <= MAX_VKDB1_PLAINTEXT_BYTES);
+        assert!((MIN_VKDB1_SLOTS..=MAX_VKDB1_SLOTS).contains(&hdr.unlock_slots.len()));
         assert_eq!(hdr.chunk_size % 16, 0);
         assert!(hdr.generation >= 1);
         if hdr.fips_mode() {
-            assert_eq!(hdr.kdf_policy, Vgdb1KdfPolicy::Fips);
+            assert_eq!(hdr.kdf_policy, Vkdb1KdfPolicy::Fips);
             assert!(hdr.cipher_suite.is_fips_approved());
         }
     }
 
     let mk = KeyBytes::new([0x3Au8; 32]);
-    let _ = open_vgdb1_container(data, &mk, false);
-    let _ = open_vgdb1_container(data, &mk, true);
+    let _ = open_vkdb1_container(data, &mk, false);
+    let _ = open_vkdb1_container(data, &mk, true);
 
     for limits in [OpenLimits::standard(), OpenLimits::fips()] {
         if let Ok(manifest) = FactorManifest::decode(data, &limits) {
@@ -63,21 +63,21 @@ fuzz_target!(|data: &[u8]| {
 
         let (suite, flags, kdf_policy, require_fips) = match data[0] % 3 {
             0 => (
-                Vgdb1CipherSuite::XChaCha20Poly1305,
+                Vkdb1CipherSuite::XChaCha20Poly1305,
                 0,
-                Vgdb1KdfPolicy::Standard,
+                Vkdb1KdfPolicy::Standard,
                 false,
             ),
             1 => (
-                Vgdb1CipherSuite::Aes256CtrHmacSha256,
-                VGDB1_FLAG_FIPS_MODE,
-                Vgdb1KdfPolicy::Fips,
+                Vkdb1CipherSuite::Aes256CtrHmacSha256,
+                VKDB1_FLAG_FIPS_MODE,
+                Vkdb1KdfPolicy::Fips,
                 true,
             ),
             _ => (
-                Vgdb1CipherSuite::Aes256Gcm,
-                VGDB1_FLAG_FIPS_MODE,
-                Vgdb1KdfPolicy::Fips,
+                Vkdb1CipherSuite::Aes256Gcm,
+                VKDB1_FLAG_FIPS_MODE,
+                Vkdb1KdfPolicy::Fips,
                 true,
             ),
         };
@@ -107,14 +107,14 @@ fuzz_target!(|data: &[u8]| {
         };
 
         if let Ok((manifest_bytes, wrapped_mk)) = slot_res {
-            let params = Vgdb1SealParams {
+            let params = Vkdb1SealParams {
                 flags,
                 cipher_suite: suite,
                 kdf_policy,
                 chunk_size: 4096,
                 db_id,
                 generation: 1,
-                unlock_slots: vec![Vgdb1UnlockSlot {
+                unlock_slots: vec![Vkdb1UnlockSlot {
                     slot_id,
                     mk_epoch: 1,
                     status: 1,
@@ -125,25 +125,25 @@ fuzz_target!(|data: &[u8]| {
                 }],
             };
             let payload = &data[1..];
-            let mut sealed = seal_vgdb1_container(&params, &mk, payload).expect("seal vgdb1");
+            let mut sealed = seal_vkdb1_container(&params, &mk, payload).expect("seal vkdb1");
             let (opened_hdr, opened_pt) =
-                open_vgdb1_container(&sealed, &mk, require_fips).expect("open vgdb1");
+                open_vkdb1_container(&sealed, &mk, require_fips).expect("open vkdb1");
             assert_eq!(opened_hdr.cipher_suite, suite);
             assert_eq!(opened_pt.as_slice(), payload);
 
             if !require_fips {
-                assert!(open_vgdb1_container(&sealed, &mk, true).is_err());
+                assert!(open_vkdb1_container(&sealed, &mk, true).is_err());
                 // Forging kdf_policy = 1 on a standard-slot header must be rejected pre-KDF.
                 let mut forged_kdf = sealed.clone();
                 forged_kdf[17] = 1;
-                assert!(Vgdb1Header::decode_unverified(&forged_kdf).is_err());
+                assert!(Vkdb1Header::decode_unverified(&forged_kdf).is_err());
             }
 
             // Truncation & trailing garbage checks.
-            assert!(open_vgdb1_container(&sealed[..sealed.len() - 1], &mk, require_fips).is_err());
+            assert!(open_vkdb1_container(&sealed[..sealed.len() - 1], &mk, require_fips).is_err());
             let mut with_trailing = sealed.clone();
             with_trailing.push(0x00);
-            assert!(open_vgdb1_container(&with_trailing, &mk, require_fips).is_err());
+            assert!(open_vkdb1_container(&with_trailing, &mk, require_fips).is_err());
 
             // Chunk-0 / Chunk-1 swap check when >= 2 chunks (both chunks >= 4096B if payload > 8192,
             // and for payload > 4096 swapping chunk 0 and chunk 1 changes frame_idx/is_final/tag).
@@ -154,12 +154,12 @@ fuzz_target!(|data: &[u8]| {
                 let mut swapped = sealed[..hlen].to_vec();
                 swapped.extend_from_slice(&sealed[chunk1_start..]);
                 swapped.extend_from_slice(&sealed[hlen..chunk1_start]);
-                assert!(open_vgdb1_container(&swapped, &mk, require_fips).is_err());
+                assert!(open_vkdb1_container(&swapped, &mk, require_fips).is_err());
             }
 
             let flip_idx = usize::from(data[0]) % sealed.len();
             sealed[flip_idx] ^= 0x01;
-            assert!(open_vgdb1_container(&sealed, &mk, require_fips).is_err());
+            assert!(open_vkdb1_container(&sealed, &mk, require_fips).is_err());
         }
     }
 });

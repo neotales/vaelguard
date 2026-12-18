@@ -4,10 +4,10 @@
 use crate::{pki_ssh_signer::role_policy, vault_state::VaultServerState};
 use async_trait::async_trait;
 use std::sync::{Arc, RwLock};
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, Id, StoreError, Timestamp, VaultAuditInput, floor_micros,
 };
-use vaelguard_jit::{
+use vaelkeep_jit::{
     JitCredential, JitError, TargetConfig, TargetProvider,
     cloud::{
         CloudDriver, CloudHttpRequest, CloudHttpResponse, CloudTokenExchanger,
@@ -16,8 +16,8 @@ use vaelguard_jit::{
     db::{DbDriver, DbExecutor, DbStatement, PoolExecutor},
     vm::VmDriver,
 };
-use vaelguard_pki::SshSignRequest;
-use vaelguard_store::ext::{
+use vaelkeep_pki::SshSignRequest;
+use vaelkeep_store::ext::{
     jit::{JitLease, JitStore, JitTarget},
     pki::{SshCa, SshCert, SshRole},
 };
@@ -75,7 +75,7 @@ impl DbExecutor for FencedPoolExecutor {
                 .execute(statements)
                 .await;
         }
-        let digest = vaelguard_jit::credential_hash(self.username.as_bytes());
+        let digest = vaelkeep_jit::credential_hash(self.username.as_bytes());
         let key = i64::from_be_bytes(digest[..8].try_into().map_err(|_| JitError::Database)?);
         let mut tx = session
             .begin_async(TxOptions::default())
@@ -134,9 +134,9 @@ pub trait CloudCredentialSource: Send + Sync {
 /// Redacted source credentials; never persisted or exposed through HTTP.
 pub enum CloudSourceCredentials {
     /// AWS signing identity.
-    Aws(vaelguard_jit::cloud::AwsCredentials),
+    Aws(vaelkeep_jit::cloud::AwsCredentials),
     /// OAuth bearer, client secret, or federated assertion.
-    Token(vaelguard_jit::SecretText),
+    Token(vaelkeep_jit::SecretText),
 }
 /// Injectable provider boundaries; production uses dedicated dbapi pools and
 /// the existing bounded reqwest/rustls cloud exchanger.
@@ -464,7 +464,7 @@ impl JitService {
         state: &VaultServerState,
         target: &JitTarget,
         lease: &JitLease,
-        prepared: vaelguard_jit::db::PreparedDbIssue,
+        prepared: vaelkeep_jit::db::PreparedDbIssue,
     ) -> Result<JitCredential, StoreError> {
         let injected = self
             .db_override
@@ -646,7 +646,7 @@ impl JitService {
             if matches!(current.status.as_str(), "revoked" | "expired") {
                 return Ok(());
             }
-            let metadata = vaelguard_jit::JitLease {
+            let metadata = vaelkeep_jit::JitLease {
                 username: current.external_username.clone(),
                 expires_at: unix(current.expires_at)?,
                 serial: current.ssh_cert_serial,
@@ -676,7 +676,7 @@ impl JitService {
             tx.commit_async().await.map_err(|_| StoreError::Refused)?;
             return Ok(());
         }
-        let metadata = vaelguard_jit::JitLease {
+        let metadata = vaelkeep_jit::JitLease {
             username: lease.external_username.clone(),
             expires_at: unix(lease.expires_at)?,
             serial: lease.ssh_cert_serial,
@@ -862,7 +862,7 @@ fn normalize_endpoint(kind: &str, url: &str) -> Result<(Zeroizing<String>, [u8; 
     // spelling whose raw path could disagree with url::Url normalization.
     Ok((
         Zeroizing::new(parsed.to_string()),
-        vaelguard_jit::credential_hash(identity.as_bytes()),
+        vaelkeep_jit::credential_hash(identity.as_bytes()),
     ))
 }
 
@@ -991,7 +991,7 @@ mod endpoint_tests {
             normalize_endpoint("postgres", "postgres://127.0.0.1/db")
                 .unwrap()
                 .1,
-            vaelguard_jit::credential_hash(b"postgres|127.0.0.1|5432|/db")
+            vaelkeep_jit::credential_hash(b"postgres|127.0.0.1|5432|/db")
         );
         let mut fingerprints = Vec::new();
         for query in [

@@ -1,8 +1,8 @@
-//! Fail-closed `{{ vg://... }}` template/script secret injection parser and renderer.
+//! Fail-closed `{{ vk://... }}` template/script secret injection parser and renderer.
 //!
 //! Security invariants:
-//! - Only canonical `vg://(<vault>|~<mount>)/<key>[#<selector>]` references parsed by
-//!   [`vaelguard_core::VgUri::parse`] are accepted inside `{{ ... }}`; arbitrary template
+//! - Only canonical `vk://(<vault>|~<mount>)/<key>[#<selector>]` references parsed by
+//!   [`vaelkeep_core::VkUri::parse`] are accepted inside `{{ ... }}`; arbitrary template
 //!   expressions or shell expansions are never evaluated.
 //! - Supports escaping literal braces via `\{{` -> `{{`.
 //! - Bounded input length (`MAX_TEMPLATE_BYTES = 1 MiB`) and bounded placeholder count
@@ -10,13 +10,13 @@
 //! - Rendered secret output is held exclusively in [`Zeroizing<Vec<u8>>`] and never echoed
 //!   into error messages.
 
-use vaelguard_core::{SecretBytes, VgUri};
+use vaelkeep_core::{SecretBytes, VkUri};
 use zeroize::Zeroizing;
 
-/// Maximum input template size accepted by `vaelguard inject` (`1 MiB`).
+/// Maximum input template size accepted by `vaelkeep inject` (`1 MiB`).
 pub const MAX_TEMPLATE_BYTES: usize = 1024 * 1024;
 
-/// Maximum `{{ vg://... }}` placeholders permitted in a single template.
+/// Maximum `{{ vk://... }}` placeholders permitted in a single template.
 pub const MAX_PLACEHOLDERS: usize = 256;
 
 /// One parsed segment of an injection template.
@@ -24,12 +24,12 @@ pub const MAX_PLACEHOLDERS: usize = 256;
 pub enum TemplateSegment {
     /// Literal verbatim text outside `{{ ... }}`.
     Literal(String),
-    /// Validated `vg://` secret reference to resolve and inject.
+    /// Validated `vk://` secret reference to resolve and inject.
     SecretRef {
         /// Original trimmed URI string inside `{{ ... }}`.
         raw: String,
-        /// Canonical parsed [`VgUri`].
-        uri: VgUri,
+        /// Canonical parsed [`VkUri`].
+        uri: VkUri,
     },
 }
 
@@ -42,8 +42,8 @@ pub enum TemplateError {
     TooManyPlaceholders,
     /// Unclosed `{{` delimiter.
     UnclosedPlaceholder,
-    /// Placeholder expression is not a valid canonical `vg://` URI.
-    InvalidVgUri,
+    /// Placeholder expression is not a valid canonical `vk://` URI.
+    InvalidVkUri,
 }
 
 impl std::fmt::Display for TemplateError {
@@ -60,8 +60,8 @@ impl std::fmt::Display for TemplateError {
                 )
             }
             Self::UnclosedPlaceholder => write!(f, "unclosed '{{{{' placeholder in template"),
-            Self::InvalidVgUri => {
-                write!(f, "placeholder must contain a valid canonical vg:// URI")
+            Self::InvalidVkUri => {
+                write!(f, "placeholder must contain a valid canonical vk:// URI")
             }
         }
     }
@@ -69,13 +69,13 @@ impl std::fmt::Display for TemplateError {
 
 impl std::error::Error for TemplateError {}
 
-/// Parse `input` into literal and `{{ vg://... }}` secret-reference segments.
+/// Parse `input` into literal and `{{ vk://... }}` secret-reference segments.
 ///
 /// Safe for untrusted byte/UTF-8 inputs (fuzz-targeted).
 ///
 /// # Errors
 /// Returns [`TemplateError`] when input exceeds bounds, has an unclosed `{{`, or contains
-/// any non-`vg://` / invalid URI inside `{{ ... }}`.
+/// any non-`vk://` / invalid URI inside `{{ ... }}`.
 pub fn parse_template_segments(input: &str) -> Result<Vec<TemplateSegment>, TemplateError> {
     if input.len() > MAX_TEMPLATE_BYTES {
         return Err(TemplateError::TooLarge);
@@ -104,7 +104,7 @@ pub fn parse_template_segments(input: &str) -> Result<Vec<TemplateSegment>, Temp
             };
             let end = start + rel_end;
             let expr = input[start..end].trim();
-            let uri = VgUri::parse(expr).map_err(|_| TemplateError::InvalidVgUri)?;
+            let uri = VkUri::parse(expr).map_err(|_| TemplateError::InvalidVkUri)?;
 
             placeholders += 1;
             if placeholders > MAX_PLACEHOLDERS {
@@ -137,7 +137,7 @@ pub fn parse_template_segments(input: &str) -> Result<Vec<TemplateSegment>, Temp
     Ok(segments)
 }
 
-/// Render parsed [`TemplateSegment`]s by invoking `resolve` for each [`VgUri`], returning the
+/// Render parsed [`TemplateSegment`]s by invoking `resolve` for each [`VkUri`], returning the
 /// rendered bytes inside [`Zeroizing<Vec<u8>>`].
 ///
 /// # Errors
@@ -147,7 +147,7 @@ pub fn render_template_with<E, F>(
     mut resolve: F,
 ) -> Result<Zeroizing<Vec<u8>>, E>
 where
-    F: FnMut(&VgUri) -> Result<SecretBytes, E>,
+    F: FnMut(&VkUri) -> Result<SecretBytes, E>,
 {
     let mut out = Zeroizing::new(Vec::new());
     for seg in segments {
@@ -168,13 +168,13 @@ mod tests {
 
     #[test]
     fn parses_valid_placeholders_and_escaped_braces() {
-        let tpl = "#!/usr/bin/env bash\nexport DB_PASS='{{ vg://prod/db/pass#password }}'\necho '\\{{literal}}'\n";
+        let tpl = "#!/usr/bin/env bash\nexport DB_PASS='{{ vk://prod/db/pass#password }}'\necho '\\{{literal}}'\n";
         let segs = parse_template_segments(tpl).expect("parse");
         assert_eq!(segs.len(), 3);
         assert!(matches!(&segs[0], TemplateSegment::Literal(s) if s.ends_with("DB_PASS='")));
         assert!(matches!(
             &segs[1],
-            TemplateSegment::SecretRef { raw, .. } if raw == "vg://prod/db/pass#password"
+            TemplateSegment::SecretRef { raw, .. } if raw == "vk://prod/db/pass#password"
         ));
         assert!(matches!(&segs[2], TemplateSegment::Literal(s) if s.contains("{{literal}}")));
 
@@ -188,18 +188,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unclosed_and_non_vg_placeholders() {
+    fn rejects_unclosed_and_non_vk_placeholders() {
         assert_eq!(
-            parse_template_segments("hello {{ vg://prod/db/a").unwrap_err(),
+            parse_template_segments("hello {{ vk://prod/db/a").unwrap_err(),
             TemplateError::UnclosedPlaceholder
         );
         assert_eq!(
             parse_template_segments("hello {{ env.HOME }}").unwrap_err(),
-            TemplateError::InvalidVgUri
+            TemplateError::InvalidVkUri
         );
         assert_eq!(
             parse_template_segments("hello {{ }}").unwrap_err(),
-            TemplateError::InvalidVgUri
+            TemplateError::InvalidVkUri
         );
     }
 }

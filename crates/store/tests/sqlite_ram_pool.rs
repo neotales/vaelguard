@@ -1,6 +1,6 @@
 //! RAM-only encrypted SQLite pool tests (Mark 2): hardened PRAGMAs, dirty
 //! tracking, commit/rollback persistence, `BatchPersistGuard` tainting,
-//! trusted-script preflight, and VGDB1 container sealing of snapshots.
+//! trusted-script preflight, and VKDB1 container sealing of snapshots.
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -10,17 +10,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use neotales_dbapi::{Pool as _, QueryOptions, SqlitePool as _, Value};
-use vaelguard_core::{
+use vaelkeep_core::{
     EncryptionMode, Id, KeyBytes, PrincipalKind, SecretBytes, StoreError, StoreFormat, VaultStore,
 };
-use vaelguard_seal::{
-    CipherId, LocalFactorInput, LocalPasswordParams, Vgdb1CipherSuite, Vgdb1KdfPolicy,
-    Vgdb1SealParams, Vgdb1UnlockSlot, combine_factors_and_seal_local_mk, open_vgdb1_container,
-    seal_vgdb1_container,
+use vaelkeep_seal::{
+    CipherId, LocalFactorInput, LocalPasswordParams, Vkdb1CipherSuite, Vkdb1KdfPolicy,
+    Vkdb1SealParams, Vkdb1UnlockSlot, combine_factors_and_seal_local_mk, open_vkdb1_container,
+    seal_vkdb1_container,
 };
-use vaelguard_store::sqlite::{
+use vaelkeep_store::sqlite::{
     BatchPersistGuard, LocalSqliteBootstrap, OpenOptions, RamSnapshot, RamSqlitePool,
-    VaultSqlitePool, Vgdb1Persister, bootstrap_local_singleton, open_with_pool,
+    VaultSqlitePool, Vkdb1Persister, bootstrap_local_singleton, open_with_pool,
 };
 
 #[derive(Default)]
@@ -30,10 +30,10 @@ struct CountingPersister {
 }
 
 #[async_trait]
-impl Vgdb1Persister for CountingPersister {
+impl Vkdb1Persister for CountingPersister {
     fn validate_pre_commit(
         &self,
-        _slots: &[vaelguard_core::VaultLocalUnlockSlot],
+        _slots: &[vaelkeep_core::VaultLocalUnlockSlot],
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -50,7 +50,7 @@ impl Vgdb1Persister for CountingPersister {
 async fn open_local_ram(
     pool: &Arc<RamSqlitePool>,
     ctx: &shared::TestCtx,
-) -> vaelguard_store::sqlite::SqliteVaultStore<VaultSqlitePool> {
+) -> vaelkeep_store::sqlite::SqliteVaultStore<VaultSqlitePool> {
     let store = open_with_pool(
         VaultSqlitePool::RamEncrypted(Arc::clone(pool)),
         OpenOptions {
@@ -62,7 +62,7 @@ async fn open_local_ram(
     .await
     .expect("open_with_pool ram");
     let bootstrap = LocalSqliteBootstrap {
-        scope: shared::make_scope(ctx, vaelguard_core::InstanceFlavor::User),
+        scope: shared::make_scope(ctx, vaelkeep_core::InstanceFlavor::User),
         vault: shared::make_vault(ctx, "ram-local", EncryptionMode::ServerSealed),
         epochs: vec![shared::make_epoch(ctx, 1)],
         slots: vec![shared::make_slot(
@@ -296,7 +296,7 @@ async fn batch_persist_guard_flushes_once_and_taints_on_dirty_drop() {
 
     let ctx = shared::TestCtx::new(1_780_800_000);
     let bootstrap = || LocalSqliteBootstrap {
-        scope: shared::make_scope(&ctx, vaelguard_core::InstanceFlavor::User),
+        scope: shared::make_scope(&ctx, vaelkeep_core::InstanceFlavor::User),
         vault: shared::make_vault(&ctx, "ram-local", EncryptionMode::ServerSealed),
         epochs: vec![shared::make_epoch(&ctx, 1)],
         slots: vec![shared::make_slot(
@@ -350,10 +350,10 @@ async fn batch_persist_guard_finish_cancellation_taints_pool() {
     }
 
     #[async_trait]
-    impl Vgdb1Persister for BlockingPersister {
+    impl Vkdb1Persister for BlockingPersister {
         fn validate_pre_commit(
             &self,
-            _slots: &[vaelguard_core::VaultLocalUnlockSlot],
+            _slots: &[vaelkeep_core::VaultLocalUnlockSlot],
         ) -> Result<(), StoreError> {
             Ok(())
         }
@@ -385,7 +385,7 @@ async fn batch_persist_guard_finish_cancellation_taints_pool() {
 
     let ctx = shared::TestCtx::new(1_780_900_000);
     let bootstrap = LocalSqliteBootstrap {
-        scope: shared::make_scope(&ctx, vaelguard_core::InstanceFlavor::User),
+        scope: shared::make_scope(&ctx, vaelkeep_core::InstanceFlavor::User),
         vault: shared::make_vault(&ctx, "ram-local", EncryptionMode::ServerSealed),
         epochs: vec![shared::make_epoch(&ctx, 1)],
         slots: vec![shared::make_slot(
@@ -495,7 +495,7 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
 }
 
 #[tokio::test]
-async fn snapshot_seals_into_vgdb1_container_and_opens() {
+async fn snapshot_seals_into_vkdb1_container_and_opens() {
     let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
     let ctx = shared::TestCtx::new(1_781_000_000);
     let _store = open_local_ram(&pool, &ctx).await;
@@ -519,7 +519,7 @@ async fn snapshot_seals_into_vgdb1_container_and_opens() {
         CipherId::XChaCha20Poly1305,
     )
     .expect("seal local mk slot");
-    let slot = Vgdb1UnlockSlot {
+    let slot = Vkdb1UnlockSlot {
         slot_id,
         mk_epoch: 1,
         status: 1,
@@ -528,22 +528,22 @@ async fn snapshot_seals_into_vgdb1_container_and_opens() {
         wrapped_local_mk: wrapped,
         factor_hints: vec![],
     };
-    let params = Vgdb1SealParams {
+    let params = Vkdb1SealParams {
         flags: 0,
-        cipher_suite: Vgdb1CipherSuite::XChaCha20Poly1305,
-        kdf_policy: Vgdb1KdfPolicy::Standard,
+        cipher_suite: Vkdb1CipherSuite::XChaCha20Poly1305,
+        kdf_policy: Vkdb1KdfPolicy::Standard,
         chunk_size: 65_536,
         db_id,
         generation: 1,
         unlock_slots: vec![slot],
     };
     let container =
-        seal_vgdb1_container(&params, &local_mk, &snapshot).expect("seal VGDB1 container");
-    assert!(container.starts_with(b"VGDB1\0"), "container magic");
+        seal_vkdb1_container(&params, &local_mk, &snapshot).expect("seal VKDB1 container");
+    assert!(container.starts_with(b"VKDB1\0"), "container magic");
     let (_header, plaintext) =
-        open_vgdb1_container(&container, &local_mk, false).expect("open VGDB1 container");
+        open_vkdb1_container(&container, &local_mk, false).expect("open VKDB1 container");
     assert_eq!(&*plaintext, &*snapshot);
     let wrong_mk = KeyBytes::new([0xA6u8; 32]);
-    assert!(open_vgdb1_container(&container, &wrong_mk, false).is_err());
+    assert!(open_vkdb1_container(&container, &wrong_mk, false).is_err());
     pool.close_and_zeroize();
 }

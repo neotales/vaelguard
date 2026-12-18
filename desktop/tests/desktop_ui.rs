@@ -1,4 +1,4 @@
-//! Automated E2E, theme, AccessKit accessibility, and headless GPU render tests for `vaelguard-desktop` (Mark 2).
+//! Automated E2E, theme, AccessKit accessibility, and headless GPU render tests for `vaelkeep-desktop` (Mark 2).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
@@ -12,34 +12,34 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use vaelguard_client::{
+use vaelkeep_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, ClipboardDigestMode, DetectedContainer,
     Fido2PrfProvider as _, InMemoryClipboard, InMemoryKeyringProvider, MergeStrategy, RemoteClient,
-    SoftwareFido2Provider, SoftwareYubiKeyProvider, VgdbContainerMode, YubiKeyProvider as _,
+    SoftwareFido2Provider, SoftwareYubiKeyProvider, VkdbContainerMode, YubiKeyProvider as _,
     sniff_container_format,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CreateCertDto, CreateKeyDto, CreateSecretDto, SecretFieldDto, SecretTagDto,
     UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     CertEncoding, EncryptionMode, FieldTypeHint, GrantEffect, Id, InstanceFlavor, KeyBytes,
     KeyKind, KeyUsage, KeyVisibility, PrincipalKind, SecretBytes, SecretText, ShareDomain,
     SshKeyAlg, StoreError, TotpAlg, VaultKind,
 };
-use vaelguard_daemon::{DaemonConfig, DaemonServer};
-use vaelguard_desktop::backend::HealthFilter;
-use vaelguard_desktop::{
+use vaelkeep_daemon::{DaemonConfig, DaemonServer};
+use vaelkeep_desktop::backend::HealthFilter;
+use vaelkeep_desktop::{
     ActiveModal, BackendMode, DesktopApp, DesktopBackend, DomainView, EntryFilterChip, ExpiryState,
     MAX_THEME_JSON_BYTES, OpenDropdown, PasskeyAlg, RightPaneView, SecretViewMode, ThemeLoadError,
     ThemePreset, ThemeState, app_spec, classify_expiry, load_theme_json, preset_theme_json, view,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     LocalPasswordParams, OtpAlgorithm, OtpAuthUri, PassphraseGenConfig, PasswordGenConfig,
-    SealError, Vgdb1CipherSuite, compute_hotp, compute_hotp_fips, compute_totp_fips,
+    SealError, Vkdb1CipherSuite, compute_hotp, compute_hotp_fips, compute_totp_fips,
     sha1_prefix_and_suffix,
 };
-use vaelguard_server::{KEY_LEN, Settings, app_with};
+use vaelkeep_server::{KEY_LEN, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -146,7 +146,7 @@ fn save_craft_screenshot(
             .iter()
             .any(|pixel| pixel.as_slice() != &pixels[..4])
     );
-    let directory = std::path::Path::new("/home/dev/work/tmp/vaelguard/desktop-v2-screenshots");
+    let directory = std::path::Path::new("/home/dev/work/tmp/vaelkeep/desktop-v2-screenshots");
     std::fs::create_dir_all(directory).unwrap();
     let mut png = png::Encoder::new(
         std::fs::File::create(directory.join(name)).unwrap(),
@@ -163,7 +163,7 @@ fn save_craft_screenshot(
 #[test]
 fn forged_palette_hues_depth_and_contrast() {
     for preset in ThemePreset::ALL {
-        let theme = vaelguard_desktop::DesktopTheme::from_preset(preset);
+        let theme = vaelkeep_desktop::DesktopTheme::from_preset(preset);
         let kit = theme.kit();
         let json: Value = serde_json::from_str(&preset_theme_json(preset)).unwrap();
         for (name, value) in json["dark"].as_object().unwrap() {
@@ -316,8 +316,8 @@ fn forged_palette_hues_depth_and_contrast() {
 }
 #[tokio::test]
 async fn desktop_kdbx_roundtrip_and_metadata_facets() {
-    use vaelguard_desktop::backend::{EntrySort, HealthFilter};
-    use vaelguard_import_kdbx::{KdbxBundle, KdbxCredentialsInput, KdbxEntry};
+    use vaelkeep_desktop::backend::{EntrySort, HealthFilter};
+    use vaelkeep_import_kdbx::{KdbxBundle, KdbxCredentialsInput, KdbxEntry};
     let dir = tempdir().unwrap();
     let source = dir.path().join("source.kdbx");
     let destination = dir.path().join("export.kdbx");
@@ -326,16 +326,16 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
     login.id = [1; 16];
     login.username = "operator".to_owned();
     login.url = "https://console.example.test".to_owned();
-    login.password = Some(vaelguard_import_kdbx::SecretBytes::from_slice(
+    login.password = Some(vaelkeep_import_kdbx::SecretBytes::from_slice(
         b"fixture-password",
     ));
     login.tags = vec!["env=prod".to_owned()];
     login.expires_unix =
-        Some((vaelguard_core::Timestamp::now_utc() + time::Duration::days(12)).unix_timestamp());
+        Some((vaelkeep_core::Timestamp::now_utc() + time::Duration::days(12)).unix_timestamp());
     bundle.upsert("Team/Production", login).unwrap();
     let mut note = KdbxEntry::new("Archive");
     note.id = [2; 16];
-    note.notes = Some(vaelguard_import_kdbx::SecretText::new("fixture note"));
+    note.notes = Some(vaelkeep_import_kdbx::SecretText::new("fixture note"));
     note.expires_unix = Some(1_600_000_000);
     bundle.upsert("Team/Archive", note).unwrap();
     let keyfile = dir.path().join("fixture.key");
@@ -344,13 +344,13 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
     let credentials = KdbxCredentialsInput::with_keyfile(b"fixture-kdbx-password", keybytes);
     std::fs::write(
         &source,
-        vaelguard_import_kdbx::export_bytes(&bundle, &credentials).unwrap(),
+        vaelkeep_import_kdbx::export_bytes(&bundle, &credentials).unwrap(),
     )
     .unwrap();
     let mut backend = DesktopBackend::new();
     backend
         .init_local(
-            &dir.path().join("local.vgdb"),
+            &dir.path().join("local.vkdb"),
             "primary",
             Some(&SecretBytes::from_slice(b"fixture-local-password")),
             None,
@@ -361,7 +361,7 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
         )
         .await
         .unwrap();
-    // Mark 2 local `.vgdb` is single-vault: `create_vault` is refused.
+    // Mark 2 local `.vkdb` is single-vault: `create_vault` is refused.
     assert!(matches!(
         backend
             .create_vault("operations", "Operations", None, VaultKind::Personal)
@@ -443,10 +443,10 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
         )
         .await
         .unwrap();
-    let exported = vaelguard_import_kdbx::import_bytes(
+    let exported = vaelkeep_import_kdbx::import_bytes(
         &std::fs::read(&destination).unwrap(),
         &credentials,
-        &vaelguard_import_kdbx::server_limits(),
+        &vaelkeep_import_kdbx::server_limits(),
     )
     .unwrap();
     assert_eq!(
@@ -570,14 +570,14 @@ async fn spawn_live_server_flavored(
 fn theme_presets_and_custom_json_validation() {
     let mut state = ThemeState::default();
     assert_eq!(state.preset(), Some(ThemePreset::Dark));
-    assert_eq!(state.active_label(), "Vaelguard Dark");
+    assert_eq!(state.active_label(), "Vaelkeep Dark");
     let dark_kit = state.kit();
     assert!(dark_kit.c.text_base.luminance() > dark_kit.c.bg_base.luminance());
 
     // Switch live to Light preset.
     state.set_preset(ThemePreset::Light);
     assert_eq!(state.preset(), Some(ThemePreset::Light));
-    assert_eq!(state.active_label(), "Vaelguard Light");
+    assert_eq!(state.active_label(), "Vaelkeep Light");
     let light_kit = state.kit();
     assert!(light_kit.c.bg_base.luminance() > light_kit.c.text_base.luminance());
 
@@ -697,7 +697,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(backend.is_local_unlocked());
     assert_eq!(backend.unlock_slots().len(), 1);
 
-    // 2. Mark 2 local `.vgdb` is single-vault: `create_vault` is refused locally.
+    // 2. Mark 2 local `.vkdb` is single-vault: `create_vault` is refused locally.
     assert!(matches!(
         backend
             .create_vault("personal", "Personal", None, VaultKind::Personal)
@@ -743,7 +743,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
             UpdateSecretDto {
                 expected_row_version: secret_item.row_version,
                 value: Some(WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2"))),
-                fields: Some(vec![vaelguard_core::api::SecretFieldUpdateDto::set(field(
+                fields: Some(vec![vaelkeep_core::api::SecretFieldUpdateDto::set(field(
                     "db_password",
                     "s3cr3t-v2",
                     true,
@@ -757,8 +757,8 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert_eq!(updated_secret.row_version, secret_item.row_version + 1);
 
     // Top-level Certificate domain (Mark 2 `vault_cert`, not a secret kind).
-    let ec_body = vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
+    let ec_body = vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
         panic!("expected Unified key");
     };
     let ec_spki = ec_u.public_key.as_deref().unwrap();
@@ -916,7 +916,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(backup_path.exists());
 
     assert!(matches!(
-        backend.generate_litestream_config("s3://vaelguard-bucket/desktop"),
+        backend.generate_litestream_config("s3://vaelkeep-bucket/desktop"),
         Err(ClientError::InvalidInput(_))
     ));
 
@@ -936,10 +936,10 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .await
         .unwrap();
     let yaml = ls_backend
-        .generate_litestream_config("s3://vaelguard-bucket/desktop")
+        .generate_litestream_config("s3://vaelkeep-bucket/desktop")
         .unwrap();
     assert!(yaml.contains("dbs:"));
-    assert!(yaml.contains("s3://vaelguard-bucket/desktop"));
+    assert!(yaml.contains("s3://vaelkeep-bucket/desktop"));
     assert!(ls_backend.generate_litestream_config("ftp://bad").is_err());
     ls_backend.lock();
 
@@ -970,7 +970,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(restored_backend.is_local_unlocked());
     assert_eq!(restored_backend.vaults().len(), 1);
 
-    // 7. Remote vaelguard-server connect, lock/unlock, API keys, roles/members/audit & sync!
+    // 7. Remote vaelkeep-server connect, lock/unlock, API keys, roles/members/audit & sync!
     let (base_url, kek, server_handle) = spawn_live_server(dir.path()).await;
     let admin_pw = SecretText::new("OwnerPassword#2026!");
     restored_backend
@@ -1140,8 +1140,8 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
             .await
             .unwrap();
         let ec_body =
-            vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-        let vaelguard_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
+            vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+        let vaelkeep_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
             panic!("expected Unified key");
         };
         let cert_der =
@@ -1188,7 +1188,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(find_a11y_node(&tree, "header-bar").is_some());
     assert!(find_a11y_node(&tree, "mode-switcher").is_some());
     assert!(find_a11y_node(&tree, "status-badge").is_none());
-    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
+    assert!(find_a11y_node(&tree, "vkdb1-badge").is_none());
     let badge = find_a11y_node(&tree, "active-vault-badge").unwrap();
     assert_eq!(badge["name"], "Default");
     assert!(
@@ -1242,7 +1242,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.frame(0.0);
     assert_eq!(
         rt.state.backend.health_filter(),
-        vaelguard_desktop::backend::HealthFilter::ExpiringSoon
+        vaelkeep_desktop::backend::HealthFilter::ExpiringSoon
     );
     assert_eq!(rt.state.open_dropdown, OpenDropdown::None);
     assert!(rt.accessibility_action("sort-entries-trigger", Ak::Click, None));
@@ -1251,7 +1251,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.frame(0.0);
     assert_eq!(
         rt.state.backend.entry_sort(),
-        vaelguard_desktop::backend::EntrySort::Updated
+        vaelkeep_desktop::backend::EntrySort::Updated
     );
     let clear = rt.presented("clear-filters").unwrap().0;
     let pane = rt.presented("entry-list-pane").unwrap().0;
@@ -1355,7 +1355,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.update(|s, _| s.theme.set_preset(ThemePreset::Light));
     rt.frame(0.0);
     assert_eq!(rt.state.theme.preset(), Some(ThemePreset::Light));
-    assert_eq!(rt.state.theme.active_label(), "Vaelguard Light");
+    assert_eq!(rt.state.theme.active_label(), "Vaelkeep Light");
 
     rt.update(|s, _| s.theme.set_preset(ThemePreset::HighContrast));
     rt.settle_all();
@@ -1429,7 +1429,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     );
 
     let spec = app_spec();
-    assert_eq!(spec.title, "Vaelguard");
+    assert_eq!(spec.title, "Vaelkeep");
     assert_eq!(spec.size, (1280.0, 820.0));
 }
 fn make_test_png_4x4() -> Vec<u8> {
@@ -1445,14 +1445,14 @@ fn make_test_png_4x4() -> Vec<u8> {
     out
 }
 #[tokio::test]
-async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
+async fn backend_e2e_local_first_v2_multi_vkdb_rich_features_and_daemon() {
     let dir = tempdir().unwrap();
     let cfg_path = dir.path().join("app").join("cfg").join("config.json");
-    let db1 = dir.path().join("work.vgdb");
-    let db2 = dir.path().join("personal.vgdb");
+    let db1 = dir.path().join("work.vkdb");
+    let db2 = dir.path().join("personal.vkdb");
 
-    let pw1 = SecretBytes::from_slice(b"work-vgdb-passphrase-2026");
-    let pw2 = SecretBytes::from_slice(b"personal-vgdb-passphrase-2026");
+    let pw1 = SecretBytes::from_slice(b"work-vkdb-passphrase-2026");
+    let pw2 = SecretBytes::from_slice(b"personal-vkdb-passphrase-2026");
 
     let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x33; 32])));
     let fido = Arc::new(SoftwareFido2Provider::new(KeyBytes::new([0x77; 32])));
@@ -1468,10 +1468,10 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     backend.set_providers(Some(yk), Some(fido), Some(keyring.clone()));
     backend.load_config_from(&cfg_path).unwrap();
 
-    // 1. Pre-check anti-collapse invariant: rejecting before writing prevents orphan .vgdb files!
-    let orphan_db = dir.path().join("orphan-anti-collapse.vgdb");
+    // 1. Pre-check anti-collapse invariant: rejecting before writing prevents orphan .vkdb files!
+    let orphan_db = dir.path().join("orphan-anti-collapse.vkdb");
     let precheck_err = backend
-        .init_vgdb(
+        .init_vkdb(
             Some("orphan"),
             &orphan_db,
             "bad-combo",
@@ -1488,12 +1488,12 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(matches!(precheck_err, Err(ClientError::Forbidden)));
     assert!(
         !orphan_db.exists(),
-        "anti-collapse pre-check must prevent creating orphan .vgdb on disk"
+        "anti-collapse pre-check must prevent creating orphan .vkdb on disk"
     );
 
-    // Multi-.vgdb init (work + personal) with OS Keyring anti-collapse guard & password caching.
+    // Multi-.vkdb init (work + personal) with OS Keyring anti-collapse guard & password caching.
     backend
-        .init_vgdb(
+        .init_vkdb(
             Some("work"),
             &db1,
             "pw-keyring",
@@ -1517,9 +1517,9 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await;
     assert!(matches!(anti_collapse, Err(ClientError::Forbidden)));
 
-    // Second .vgdb (personal) with password-only + cached password in OS Keyring.
+    // Second .vkdb (personal) with password-only + cached password in OS Keyring.
     backend
-        .init_vgdb(
+        .init_vkdb(
             Some("personal"),
             &db2,
             "pw-cached",
@@ -1539,7 +1539,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(cfg_path.exists());
 
     // Switch back to "work" and unlock via Password + OsKeyring provider!
-    let switched_path = backend.switch_vgdb_profile("work").await.unwrap();
+    let switched_path = backend.switch_vkdb_profile("work").await.unwrap();
     assert_eq!(switched_path, db1);
     assert!(!backend.is_local_unlocked());
     backend
@@ -1562,7 +1562,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     let default_vault_id = backend.selected_vault_id().unwrap();
 
     // 2. Nested groups (create, rename, move, trash) + custom PNG icon import.
-    assert_eq!(vaelguard_core::BUILTIN_ICONS.len(), 16);
+    assert_eq!(vaelkeep_core::BUILTIN_ICONS.len(), 16);
     let g_root = backend
         .create_group(None, "Infra", Some("server"), None, 0)
         .await
@@ -1595,8 +1595,8 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
 
     // Mark 2: certificates are a top-level domain (no group membership); a group
     // rename must leave the Cert domain intact, carrying its parsed metadata.
-    let ec_body = vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
+    let ec_body = vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
         panic!("expected Unified key");
     };
     let cert_der = build_test_x509_cert_der(
@@ -1905,7 +1905,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .unwrap();
     assert!(!safe_res.compromised);
 
-    // 6. Agent Policy CRUD + show-once vgc_* token mint.
+    // 6. Agent Policy CRUD + show-once vkc_* token mint.
     backend
         .create_or_update_agent_policy(
             "ci-read",
@@ -1936,7 +1936,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .unwrap();
     let tok_id = issued.token_id;
     let raw_tok_copy = issued.raw_token.as_str().to_owned();
-    assert!(raw_tok_copy.starts_with("vgc_"));
+    assert!(raw_tok_copy.starts_with("vkc_"));
     assert!(!format!("{backend:?}").contains(&raw_tok_copy));
     let tok_rv = backend.agent_tokens()[0].row_version;
     backend.revoke_agent_token(tok_id, tok_rv).await.unwrap();
@@ -1944,11 +1944,11 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     backend.revoke_agent_policy(pol_id, pol_rv).await.unwrap();
     assert!(backend.agent_policies()[0].revoked_at.is_some());
 
-    // 7. age VGA2 Export / Import + .vgdb Merge into personal.vgdb.
+    // 7. age VKA2 Export / Import + .vkdb Merge into personal.vkdb.
     let age_id = AgeKey::generate().expect("generate age key");
     let age_recip = age_id.public_key.clone();
     let age_sec = SecretText::new(&age_id.private_key);
-    let age_path = dir.path().join("work-default.vga2.age");
+    let age_path = dir.path().join("work-default.vka2.age");
     backend
         .export_vault_age(
             &age_path,
@@ -1960,7 +1960,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(age_path.exists());
 
     // Switch to "personal" and unlock purely via cached password in OS Keyring!
-    backend.switch_vgdb_profile("personal").await.unwrap();
+    backend.switch_vkdb_profile("personal").await.unwrap();
     backend
         .unlock_with_factors(
             &db2, None, None, None, None, true, false, 1, false, None, false,
@@ -1977,7 +1977,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .unwrap();
     assert!(imp_report.created >= 3);
 
-    // Add a unique entry in personal.vgdb, then switch to work.vgdb and merge_vgdb_file!
+    // Add a unique entry in personal.vkdb, then switch to work.vkdb and merge_vkdb_file!
     backend
         .create_secret(flat_create(
             "personal/only-in-personal",
@@ -1990,7 +1990,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
 
-    backend.switch_vgdb_profile("work").await.unwrap();
+    backend.switch_vkdb_profile("work").await.unwrap();
     backend
         .unlock_with_factors(
             &db1,
@@ -2007,18 +2007,18 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         )
         .await
         .unwrap();
-    // Reject self-merge & symlinked source .vgdb.
+    // Reject self-merge & symlinked source .vkdb.
     let self_merge = backend
-        .merge_vgdb_file(&db1, Some(&pw1), None, None, MergeStrategy::KeepBoth, false)
+        .merge_vkdb_file(&db1, Some(&pw1), None, None, MergeStrategy::KeepBoth, false)
         .await;
     assert!(matches!(self_merge, Err(ClientError::InvalidInput(_))));
     #[cfg(unix)]
     {
-        let sym_vgdb = dir.path().join("sym-merge.vgdb");
-        std::os::unix::fs::symlink(&db2, &sym_vgdb).unwrap();
+        let sym_vkdb = dir.path().join("sym-merge.vkdb");
+        std::os::unix::fs::symlink(&db2, &sym_vkdb).unwrap();
         let sym_merge = backend
-            .merge_vgdb_file(
-                &sym_vgdb,
+            .merge_vkdb_file(
+                &sym_vkdb,
                 Some(&pw2),
                 None,
                 None,
@@ -2030,7 +2030,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     }
 
     let merge_report = backend
-        .merge_vgdb_file(
+        .merge_vkdb_file(
             &db2,
             Some(&pw2),
             None,
@@ -2088,9 +2088,9 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(!backend.all_vault_secrets().is_empty());
     assert_eq!(daemon.unlocked_db_paths().await.len(), 1);
 
-    // Reject merge_vgdb_file while in daemon-only mode without direct local unlock.
+    // Reject merge_vkdb_file while in daemon-only mode without direct local unlock.
     let daemon_merge_err = backend
-        .merge_vgdb_file(&db1, Some(&pw1), None, None, MergeStrategy::KeepBoth, false)
+        .merge_vkdb_file(&db1, Some(&pw1), None, None, MergeStrategy::KeepBoth, false)
         .await;
     assert!(matches!(
         daemon_merge_err,
@@ -2120,7 +2120,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
 #[test]
 fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("ui-v2.vgdb");
+    let db_path = dir.path().join("ui-v2.vkdb");
     let pw = SecretBytes::from_slice(b"ui-v2-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -2133,7 +2133,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     let mut backend = DesktopBackend::new();
     let (vault_id, login_id, pk_id, pk_priv_hex) = rt_tokio.block_on(async {
         backend
-            .init_vgdb(
+            .init_vkdb(
                 None,
                 &db_path,
                 "primary",
@@ -2262,7 +2262,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
         "AccessKit must NEVER expose generated password"
     );
 
-    // 3. Agent Policies panel -> create policy + mint show-once vgc_* token -> assert ZERO plaintext in AccessKit!
+    // 3. Agent Policies panel -> create policy + mint show-once vkc_* token -> assert ZERO plaintext in AccessKit!
     click_tools_item(&mut rt, "agent-policies-btn");
     rt.update(|s, _| {
         s.policy_name_edit.replace_text("ci-deploy");
@@ -2272,7 +2272,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     rt.frame(0.0);
     assert!(rt.accessibility_action("mint-agent-token-btn", Ak::Click, None));
     rt.frame(0.0);
-    let vgc_plain = rt
+    let vkc_plain = rt
         .state
         .backend
         .last_issued_agent_token()
@@ -2280,12 +2280,12 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
         .raw_token
         .as_str()
         .to_owned();
-    assert!(vgc_plain.starts_with("vgc_"));
+    assert!(vkc_plain.starts_with("vkc_"));
     let tree_agent = rt.accessibility_json();
     assert!(find_a11y_node(&tree_agent, "issued-agent-token-box").is_some());
     assert!(
-        !tree_agent.to_string().contains(&vgc_plain),
-        "AccessKit must NEVER expose show-once vgc_* token"
+        !tree_agent.to_string().contains(&vkc_plain),
+        "AccessKit must NEVER expose show-once vkc_* token"
     );
 
     // 4. Full headless GPU render of the v2 UI.
@@ -2308,7 +2308,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     let pixels = target.read(&gpu.device);
     assert_eq!(pixels.len(), 1280 * 820 * 4);
 
-    // 5. Populate revealed secret + TOTP + active_copy + generated password + vgc_* token together,
+    // 5. Populate revealed secret + TOTP + active_copy + generated password + vkc_* token together,
     // then call on_lock() and assert EVERY SINGLE ONE is wiped!
     assert!(rt.accessibility_action(&login_key, Ak::Click, None));
     rt.frame(0.0);
@@ -2344,7 +2344,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
             .replace_text("AGE-SECRET-KEY-1QQQQQQQQQQQQ");
         s.age_import_ssh_path_edit
             .replace_text("/tmp/id_ed25519_tmp");
-        s.merge_vgdb_passphrase_edit.replace_text("merge-vgdb-pass");
+        s.merge_vkdb_passphrase_edit.replace_text("merge-vkdb-pass");
         s.remote_auth_secret_edit.replace_text("remote-auth-pass");
         s.remote_unlock_secret_edit
             .replace_text("remote-unlock-key");
@@ -2377,7 +2377,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     assert!(rt.state.age_export_passphrase_edit.text.is_empty());
     assert!(rt.state.age_import_secret_edit.text.is_empty());
     assert!(rt.state.age_import_ssh_path_edit.text.is_empty());
-    assert!(rt.state.merge_vgdb_passphrase_edit.text.is_empty());
+    assert!(rt.state.merge_vkdb_passphrase_edit.text.is_empty());
     assert!(rt.state.remote_auth_secret_edit.text.is_empty());
     assert!(rt.state.remote_unlock_secret_edit.text.is_empty());
     let _ = vault_id;
@@ -2385,8 +2385,8 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
 #[test]
 fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     let dir = tempdir().unwrap();
-    let db_main = dir.path().join("main-ui.vgdb");
-    let db_other = dir.path().join("other-ui.vgdb");
+    let db_main = dir.path().join("main-ui.vkdb");
+    let db_other = dir.path().join("other-ui.vkdb");
     let pw = SecretBytes::from_slice(b"ui-v2-extra-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -2396,11 +2396,11 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
             .unwrap(),
     );
 
-    // Prepare secondary .vgdb for merge UI testing.
+    // Prepare secondary .vkdb for merge UI testing.
     let mut other_backend = DesktopBackend::new();
     rt_tokio.block_on(async {
         other_backend
-            .init_vgdb(
+            .init_vkdb(
                 None,
                 &db_other,
                 "primary",
@@ -2429,12 +2429,12 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
         other_backend.lock();
     });
 
-    // Initialize main .vgdb with a Login (TOTP + HOTP) and a second secret.
-    // Mark 2 local `.vgdb` is single-vault: a second local vault is refused.
+    // Initialize main .vkdb with a Login (TOTP + HOTP) and a second secret.
+    // Mark 2 local `.vkdb` is single-vault: a second local vault is refused.
     let mut backend = DesktopBackend::new();
     let (v1_id, login_id, secret_id) = rt_tokio.block_on(async {
         backend
-            .init_vgdb(
+            .init_vkdb(
                 None,
                 &db_main,
                 "primary",
@@ -2567,8 +2567,8 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     rt.update(|s, _| s.backend.set_group_filter(None));
     rt.frame(0.0);
 
-    // C. .age (VGA2) export/import + .vgdb merge via UI.
-    let age_out = dir.path().join("ui-export.vga2.age");
+    // C. .age (VKA2) export/import + .vkdb merge via UI.
+    let age_out = dir.path().join("ui-export.vka2.age");
     click_tools_item(&mut rt, "import-export-merge-btn");
     rt.update(|s, _tx| {
         s.age_export_mode_idx = 2;
@@ -2580,9 +2580,9 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
         s.age_import_path_edit
             .replace_text(age_out.to_str().unwrap());
         s.age_import_secret_edit.replace_text("age-ui-passphrase");
-        s.merge_vgdb_path_edit
+        s.merge_vkdb_path_edit
             .replace_text(db_other.to_str().unwrap());
-        s.merge_vgdb_passphrase_edit
+        s.merge_vkdb_passphrase_edit
             .replace_text("ui-v2-extra-passphrase-2026");
     });
     assert!(rt.accessibility_action("export-age-btn", Ak::Click, None));
@@ -2595,9 +2595,9 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(rt.state.age_import_secret_edit.text.is_empty());
     assert!(rt.state.backend.last_merge_report().is_some());
 
-    assert!(rt.accessibility_action("merge-vgdb-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("merge-vkdb-btn", Ak::Click, None));
     rt.frame(0.0);
-    assert!(rt.state.merge_vgdb_passphrase_edit.text.is_empty());
+    assert!(rt.state.merge_vkdb_passphrase_edit.text.is_empty());
     assert!(
         rt.state
             .backend
@@ -2688,7 +2688,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
 #[test]
 fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("search-perf.vgdb");
+    let db_path = dir.path().join("search-perf.vkdb");
     let pw = SecretBytes::from_slice(b"search-perf-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -2701,7 +2701,7 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     let mut backend = DesktopBackend::new();
     let (_vault_id, folder_id) = rt_tokio.block_on(async {
         backend
-            .init_vgdb(
+            .init_vkdb(
                 None,
                 &db_path,
                 "primary",
@@ -2847,9 +2847,9 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
 }
 #[test]
 fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade() {
-    use vaelguard_client::list_unlock_slot_hints;
-    use vaelguard_core::LocalFactorKind;
-    use vaelguard_seal::LocalFactorInput;
+    use vaelkeep_client::list_unlock_slot_hints;
+    use vaelkeep_core::LocalFactorKind;
+    use vaelkeep_seal::LocalFactorInput;
 
     let dir = tempdir().unwrap();
     let rt_tokio = Arc::new(
@@ -2862,20 +2862,20 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
     let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x44; 32])));
     let fido = Arc::new(SoftwareFido2Provider::new(KeyBytes::new([0x88; 32])));
 
-    // 1. Pre-validation & missing hardware factors MUST fail closed BEFORE creating any .vgdb on disk.
+    // 1. Pre-validation & missing hardware factors MUST fail closed BEFORE creating any .vkdb on disk.
     //    Mark 2: YubiKey enrollment at init is unsupported (domain-bound challenge depends on the
     //    sealed slot manifest) and FIDO2 enrollment requires pre-evaluated PRF factor bytes.
-    let orphan_no_yk = dir.path().join("orphan-no-yk.vgdb");
-    let orphan_bad_alias = dir.path().join("orphan-bad-alias.vgdb");
-    let orphan_short_pw = dir.path().join("orphan-short-pw.vgdb");
-    let orphan_missing_fido_cid = dir.path().join("orphan-missing-fido.vgdb");
+    let orphan_no_yk = dir.path().join("orphan-no-yk.vkdb");
+    let orphan_bad_alias = dir.path().join("orphan-bad-alias.vkdb");
+    let orphan_short_pw = dir.path().join("orphan-short-pw.vkdb");
+    let orphan_missing_fido_cid = dir.path().join("orphan-missing-fido.vkdb");
     let strong_pw = SecretBytes::from_slice(b"hardware-enforced-pass-2026");
     let short_pw = SecretBytes::from_slice(b"short");
 
     rt_tokio.block_on(async {
         let mut no_hw_backend = DesktopBackend::new();
         let bad_alias_err = no_hw_backend
-            .init_vgdb_with_factors(
+            .init_vkdb_with_factors(
                 Some("bad alias!"),
                 &orphan_bad_alias,
                 "primary",
@@ -2897,7 +2897,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
         assert!(!orphan_bad_alias.exists());
 
         let short_pw_err = no_hw_backend
-            .init_vgdb_with_factors(
+            .init_vkdb_with_factors(
                 Some("ok-alias"),
                 &orphan_short_pw,
                 "primary",
@@ -2919,7 +2919,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
         assert!(!orphan_short_pw.exists());
 
         let missing_fido_err = no_hw_backend
-            .init_vgdb_with_factors(
+            .init_vkdb_with_factors(
                 Some("fido"),
                 &orphan_missing_fido_cid,
                 "primary",
@@ -2942,7 +2942,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
 
         let mut no_yk_backend = DesktopBackend::new();
         let no_yk_err = no_yk_backend
-            .init_vgdb_with_factors(
+            .init_vkdb_with_factors(
                 Some("yk"),
                 &orphan_no_yk,
                 "primary",
@@ -2966,12 +2966,12 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
         );
         assert!(
             !orphan_no_yk.exists(),
-            "failed YubiKey create must leave zero orphan .vgdb files"
+            "failed YubiKey create must leave zero orphan .vkdb files"
         );
     });
 
     // 2. UI hardware create attempts fail closed (never silently creating a 1FA DB).
-    let hw_db = dir.path().join("hw-ui-created.vgdb");
+    let hw_db = dir.path().join("hw-ui-created.vkdb");
     let mut backend = DesktopBackend::new();
     backend.set_providers(Some(yk.clone()), Some(fido.clone()), None);
     let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
@@ -2979,7 +2979,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
     rt.frame(0.0);
 
     // Invalid FIDO2 hex in UI fails cleanly before touching disk.
-    let invalid_hex_db = dir.path().join("invalid-hex.vgdb");
+    let invalid_hex_db = dir.path().join("invalid-hex.vkdb");
     rt.update(|s, _| {
         s.local_db_path_edit
             .replace_text(invalid_hex_db.to_str().unwrap());
@@ -3020,7 +3020,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
         let mut hw_backend = DesktopBackend::new();
         hw_backend.set_providers(Some(yk.clone()), Some(fido.clone()), None);
         hw_backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &hw_db,
                 "primary",
@@ -3036,7 +3036,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
                 1,
                 true,
                 Some(&cred_id),
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .expect("password+FIDO2 PRF enrollment succeeds");
@@ -3056,7 +3056,7 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
 
     // 4. Direct-factor unlock with the enrolled PRF bytes succeeds; wrong hardware fails closed.
     rt_tokio.block_on(async {
-        let direct = vaelguard_client::LocalVaultClient::unlock_with_options(
+        let direct = vaelkeep_client::LocalVaultClient::unlock_with_options(
             &hw_db,
             None,
             &[
@@ -3156,8 +3156,8 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
 fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     let dir = tempdir().unwrap();
     let cfg_path = dir.path().join("app").join("cfg").join("config.json");
-    let db1 = dir.path().join("wipe-one.vgdb");
-    let db2 = dir.path().join("wipe-two.vgdb");
+    let db1 = dir.path().join("wipe-one.vkdb");
+    let db2 = dir.path().join("wipe-two.vkdb");
     let pw = SecretBytes::from_slice(b"unified-wipe-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -3189,7 +3189,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     let (_v1_id, login_id) = rt_tokio.block_on(async {
         backend.load_config_from(&cfg_path).unwrap();
         backend
-            .init_vgdb(
+            .init_vkdb(
                 Some("one"),
                 &db1,
                 "primary",
@@ -3218,7 +3218,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         login_dto.username = Some("alice@corp".to_owned());
         let item = backend.create_secret(login_dto).await.unwrap();
         backend
-            .init_vgdb(
+            .init_vkdb(
                 Some("two"),
                 &db2,
                 "primary",
@@ -3233,7 +3233,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             )
             .await
             .unwrap();
-        backend.switch_vgdb_profile("one").await.unwrap();
+        backend.switch_vkdb_profile("one").await.unwrap();
         backend
             .unlock_with_factors(
                 &db1,
@@ -3470,12 +3470,12 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("io-hardening.vgdb");
+    let db_path = dir.path().join("io-hardening.vkdb");
     let pw = SecretBytes::from_slice(b"io-hardening-passphrase-2026");
 
     let mut backend = DesktopBackend::new();
     backend
-        .init_vgdb(
+        .init_vkdb(
             None,
             &db_path,
             "primary",
@@ -3526,7 +3526,7 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
         & 0o777;
     assert_eq!(mode, 0o600);
 
-    // 2. Multi-level symlink ancestor checks on read, write, icon import, and merge_vgdb_file.
+    // 2. Multi-level symlink ancestor checks on read, write, icon import, and merge_vkdb_file.
     let sym_root = dir.path().join("sym-ancestor");
     symlink(dir.path().join("real"), &sym_root).unwrap();
     let sym_nested_src = sym_root.join("nested").join("big-secret.bin");
@@ -3558,11 +3558,11 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
         "import_custom_icon_file must reject symlinked multi-level ancestor"
     );
 
-    // 3. merge_vgdb_file: symlink ancestor checks on src_path & src_keyfile_path + 256 MiB cap.
-    let other_db = real_dir.join("other.vgdb");
+    // 3. merge_vkdb_file: symlink ancestor checks on src_path & src_keyfile_path + 256 MiB cap.
+    let other_db = real_dir.join("other.vkdb");
     let mut other_b = DesktopBackend::new();
     other_b
-        .init_vgdb(
+        .init_vkdb(
             None,
             &other_db,
             "p",
@@ -3580,8 +3580,8 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
     other_b.lock();
 
     let merge_sym_src_err = backend
-        .merge_vgdb_file(
-            &sym_root.join("nested").join("other.vgdb"),
+        .merge_vkdb_file(
+            &sym_root.join("nested").join("other.vkdb"),
             Some(&pw),
             None,
             None,
@@ -3597,7 +3597,7 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
     let keyfile = real_dir.join("src.key");
     std::fs::write(&keyfile, [0x77u8; 64]).unwrap();
     let merge_sym_kf_err = backend
-        .merge_vgdb_file(
+        .merge_vkdb_file(
             &other_db,
             Some(&pw),
             Some(&sym_root.join("nested").join("src.key")),
@@ -3611,13 +3611,13 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
         Err(ClientError::InvalidInput(_))
     ));
 
-    // Oversized (> 256 MiB) source .vgdb file rejected before opening SQLite.
-    let oversized_db = real_dir.join("oversized.vgdb");
+    // Oversized (> 256 MiB) source .vkdb file rejected before opening SQLite.
+    let oversized_db = real_dir.join("oversized.vkdb");
     let f = std::fs::File::create(&oversized_db).unwrap();
     f.set_len(256 * 1024 * 1024 + 1).unwrap();
     drop(f);
     let oversized_err = backend
-        .merge_vgdb_file(
+        .merge_vkdb_file(
             &oversized_db,
             Some(&pw),
             None,
@@ -3631,14 +3631,14 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
             oversized_err,
             Err(ClientError::InvalidInput("file exceeds size bound"))
         ),
-        "merge_vgdb_file must enforce 256 MiB size cap, got {oversized_err:?}"
+        "merge_vkdb_file must enforce 256 MiB size cap, got {oversized_err:?}"
     );
 }
 #[test]
-fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
+fn m4_default_vkdb1_creation_writes_vkdb1_zero_sidecars_and_reloads() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("default-vgdb1.vgdb");
-    let pw = SecretBytes::from_slice(b"default-vgdb1-passphrase-2026");
+    let db_path = dir.path().join("default-vkdb1.vkdb");
+    let pw = SecretBytes::from_slice(b"default-vkdb1-passphrase-2026");
 
     let rt_tokio = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -3655,17 +3655,17 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Default UI create without checking FIPS Mode creates a VGDB1\0 container with zero -wal/-shm.
+    // Default UI create without checking FIPS Mode creates a VKDB1\0 container with zero -wal/-shm.
     rt.update(|s, _| {
         s.local_db_path_edit.replace_text(db_path.to_str().unwrap());
         s.local_passphrase_edit
-            .replace_text("default-vgdb1-passphrase-2026");
+            .replace_text("default-vkdb1-passphrase-2026");
     });
     assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
     rt.frame(0.0);
 
     assert!(rt.state.backend.is_local_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(!rt.state.backend.is_fips_mode());
     assert_eq!(
         rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
@@ -3674,10 +3674,10 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
 
     // Normal encrypted state is quiet; exceptional FIPS sessions still get a badge.
     let tree = rt.accessibility_json();
-    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
+    assert!(find_a11y_node(&tree, "vkdb1-badge").is_none());
     assert!(find_a11y_node(&tree, "fips-badge").is_none());
 
-    // Create a secret entry, then lock and verify VGDB1\0 magic and zero -wal/-shm sidecars.
+    // Create a secret entry, then lock and verify VKDB1\0 magic and zero -wal/-shm sidecars.
     rt_tokio.block_on(async {
         rt.state
             .backend
@@ -3697,43 +3697,43 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
 
     assert_eq!(
         sniff_container_format(&db_path).unwrap(),
-        DetectedContainer::Vgdb1
+        DetectedContainer::Vkdb1
     );
     let magic = std::fs::read(&db_path).unwrap();
-    assert_eq!(&magic[..6], b"VGDB1\0");
-    assert!(!dir.path().join("default-vgdb1.vgdb-wal").exists());
-    assert!(!dir.path().join("default-vgdb1.vgdb-shm").exists());
+    assert_eq!(&magic[..6], b"VKDB1\0");
+    assert!(!dir.path().join("default-vkdb1.vkdb-wal").exists());
+    assert!(!dir.path().join("default-vkdb1.vkdb-shm").exists());
 
     // Reload via UI unlock and verify item persists and require_fips=true refuses non-FIPS DB.
     rt.update(|s, _| {
         s.local_db_path_edit.replace_text(db_path.to_str().unwrap());
         s.local_passphrase_edit
-            .replace_text("default-vgdb1-passphrase-2026");
+            .replace_text("default-vkdb1-passphrase-2026");
     });
     assert!(rt.accessibility_action("unlock-local-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.state.backend.is_local_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(!rt.state.backend.is_fips_mode());
     assert_eq!(rt.state.backend.all_vault_secrets().len(), 1);
     assert_eq!(rt.state.backend.all_vault_secrets()[0].key, "prod/db");
 
-    // Standard VGDB1 must also reject Litestream YAML generation (UI disabled + backend error).
+    // Standard VKDB1 must also reject Litestream YAML generation (UI disabled + backend error).
     click_tools_item(&mut rt, "backup-sync-btn");
     let std_backup_tree = rt.accessibility_json();
-    assert!(find_a11y_node(&std_backup_tree, "litestream-vgdb1-disabled-notice").is_some());
+    assert!(find_a11y_node(&std_backup_tree, "litestream-vkdb1-disabled-notice").is_some());
     assert!(has_a11y_state(
         find_a11y_node(&std_backup_tree, "gen-litestream-btn").unwrap(),
         "disabled"
     ));
-    let litestream_vgdb1_err = rt
+    let litestream_vkdb1_err = rt
         .state
         .backend
         .generate_litestream_config("s3://valid-bucket/path")
-        .expect_err("generate_litestream_config must refuse standard VGDB1");
-    assert!(matches!(litestream_vgdb1_err, ClientError::InvalidInput(_)));
+        .expect_err("generate_litestream_config must refuse standard VKDB1");
+    assert!(matches!(litestream_vkdb1_err, ClientError::InvalidInput(_)));
 
-    // require_fips unlock must refuse standard non-FIPS VGDB1 with FipsDisallowed.
+    // require_fips unlock must refuse standard non-FIPS VKDB1 with FipsDisallowed.
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
     rt_tokio.block_on(async {
@@ -3754,7 +3754,7 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
                 true,
             )
             .await
-            .expect_err("require_fips must refuse non-FIPS VGDB1");
+            .expect_err("require_fips must refuse non-FIPS VKDB1");
         assert!(matches!(err, ClientError::FipsDisallowed(_)));
     });
 
@@ -3763,7 +3763,7 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
 #[test]
 fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     let dir = tempdir().unwrap();
-    let fips_db = dir.path().join("fips-vault.vgdb");
+    let fips_db = dir.path().join("fips-vault.vkdb");
     let pw = SecretBytes::from_slice(b"fips-desktop-passphrase-2026");
     let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x55; 32])));
 
@@ -3775,12 +3775,12 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     );
 
     // 1. Pre-create check: FIPS + YubiKey MUST refuse BEFORE touching disk.
-    let yk_orphan = dir.path().join("fips-yk-orphan.vgdb");
+    let yk_orphan = dir.path().join("fips-yk-orphan.vkdb");
     rt_tokio.block_on(async {
         let mut b = DesktopBackend::new();
         b.set_providers(Some(yk.clone()), None, None);
         let err = b
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &yk_orphan,
                 "primary",
@@ -3796,7 +3796,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Fips,
+                VkdbContainerMode::Vkdb1Fips,
             )
             .await
             .expect_err("FIPS init with YubiKey must fail with FipsDisallowed");
@@ -3830,7 +3830,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.state.backend.is_local_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(rt.state.backend.is_fips_mode());
     assert_eq!(
         rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
@@ -3838,11 +3838,11 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     );
 
     let probe = DesktopBackend::probe_container(&fips_db).unwrap();
-    assert!(probe.is_vgdb1);
+    assert!(probe.is_vkdb1);
     assert!(probe.fips_mode);
     assert_eq!(
         probe.cipher_suite,
-        Some(Vgdb1CipherSuite::Aes256CtrHmacSha256)
+        Some(Vkdb1CipherSuite::Aes256CtrHmacSha256)
     );
 
     // Lock and re-unlock with require_fips-strict unlock checkbox!
@@ -3868,7 +3868,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     // 3. FIPS remains prominent; normal encryption has no redundant badge.
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y_node(&tree, "fips-badge").unwrap()["name"], "FIPS");
-    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
+    assert!(find_a11y_node(&tree, "vkdb1-badge").is_none());
 
     // 4. Verify UI disabled notices across Generator (HIBP), Import/Export (age), and Backup/Sync.
     click_tools_item(&mut rt, "generator-btn");
@@ -4049,12 +4049,12 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
             .await
             .expect("SHA-256 compute_totp succeeds in FIPS mode");
 
-        // merge_vgdb_file refuses non-FIPS -> FIPS with FipsDisallowed, and allows FIPS -> FIPS!
-        let std_src = dir.path().join("nonfips-merge-src.vgdb");
-        let fips_src = dir.path().join("fips-merge-src.vgdb");
+        // merge_vkdb_file refuses non-FIPS -> FIPS with FipsDisallowed, and allows FIPS -> FIPS!
+        let std_src = dir.path().join("nonfips-merge-src.vkdb");
+        let fips_src = dir.path().join("fips-merge-src.vkdb");
         let mut aux_b = DesktopBackend::new();
         aux_b
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &std_src,
                 "p",
@@ -4070,13 +4070,13 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
         aux_b.lock();
         let merge_nonfips_err = b
-            .merge_vgdb_file(
+            .merge_vkdb_file(
                 &std_src,
                 Some(&pw),
                 None,
@@ -4089,7 +4089,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         assert!(matches!(merge_nonfips_err, ClientError::FipsDisallowed(_)));
 
         aux_b
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &fips_src,
                 "p",
@@ -4105,7 +4105,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Fips,
+                VkdbContainerMode::Vkdb1Fips,
             )
             .await
             .unwrap();
@@ -4122,7 +4122,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
             .unwrap();
         aux_b.lock();
         let merge_fips_rep = b
-            .merge_vgdb_file(
+            .merge_vkdb_file(
                 &fips_src,
                 Some(&pw),
                 None,
@@ -4170,7 +4170,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
                 .value
                 .replace_text("otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP");
         } else {
-            let mut draft = vaelguard_desktop::CustomFieldDraft::new_user(true);
+            let mut draft = vaelkeep_desktop::CustomFieldDraft::new_user(true);
             draft.name.replace_text("totp");
             draft.type_hint = FieldTypeHint::Totp;
             draft
@@ -4285,7 +4285,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     });
     rt.frame(0.0);
     assert!(rt.state.backend.is_daemon_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(rt.state.backend.is_fips_mode());
     assert_eq!(
         rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
@@ -4296,17 +4296,17 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         find_a11y_node(&daemon_tree, "fips-badge").unwrap()["name"],
         "FIPS"
     );
-    assert!(find_a11y_node(&daemon_tree, "vgdb1-badge").is_none());
+    assert!(find_a11y_node(&daemon_tree, "vkdb1-badge").is_none());
 
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
     rt_tokio.block_on(daemon.shutdown());
 }
 #[test]
-fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
+fn m4_upgrade_legacy_plaintext_vkdb_standard_and_fips_e2e() {
     let dir = tempdir().unwrap();
-    let plain_std_db = dir.path().join("legacy-std.vgdb");
-    let plain_fips_db = dir.path().join("legacy-fips.vgdb");
+    let plain_std_db = dir.path().join("legacy-std.vkdb");
+    let plain_fips_db = dir.path().join("legacy-fips.vkdb");
     let pw = SecretBytes::from_slice(b"legacy-upgrade-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -4316,10 +4316,10 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             .unwrap(),
     );
 
-    // 1. Create two legacy plaintext SQLite .vgdb files via PlainSqlite container mode.
+    // 1. Create two legacy plaintext SQLite .vkdb files via PlainSqlite container mode.
     rt_tokio.block_on(async {
         let mut b1 = DesktopBackend::new();
-        b1.init_vgdb_with_factors_and_options(
+        b1.init_vkdb_with_factors_and_options(
             None,
             &plain_std_db,
             "primary",
@@ -4335,7 +4335,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             1,
             false,
             None,
-            VgdbContainerMode::PlainSqlite,
+            VkdbContainerMode::PlainSqlite,
         )
         .await
         .unwrap();
@@ -4352,7 +4352,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         b1.lock();
 
         let mut b2 = DesktopBackend::new();
-        b2.init_vgdb_with_factors_and_options(
+        b2.init_vkdb_with_factors_and_options(
             None,
             &plain_fips_db,
             "primary",
@@ -4368,7 +4368,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             1,
             false,
             None,
-            VgdbContainerMode::PlainSqlite,
+            VkdbContainerMode::PlainSqlite,
         )
         .await
         .unwrap();
@@ -4394,7 +4394,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         DetectedContainer::PlainSqlite
     );
 
-    // 2. Open legacy DB in UI, see legacy-sqlite-badge + seal-legacy-vgdb-btn, and upgrade to standard VGDB1!
+    // 2. Open legacy DB in UI, see legacy-sqlite-badge + seal-legacy-vkdb-btn, and upgrade to standard VKDB1!
     let mut backend = DesktopBackend::new();
     rt_tokio.block_on(async {
         backend
@@ -4415,7 +4415,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             .unwrap();
     });
     assert!(backend.is_legacy_plaintext_open());
-    assert!(!backend.is_vgdb1_container());
+    assert!(!backend.is_vkdb1_container());
 
     let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
     let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
@@ -4434,27 +4434,27 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
     let unlock_tree = rt.accessibility_json();
     assert!(find_a11y_node(&unlock_tree, "legacy-upgrade-card").is_some());
     assert!(find_a11y_node(&unlock_tree, "upgrade-to-fips-checkbox").is_some());
-    assert!(find_a11y_node(&unlock_tree, "seal-legacy-vgdb-btn").is_some());
+    assert!(find_a11y_node(&unlock_tree, "seal-legacy-vkdb-btn").is_some());
 
     rt.update(|s, _| {
         s.local_passphrase_edit
             .replace_text("legacy-upgrade-passphrase-2026");
     });
-    assert!(rt.accessibility_action("seal-legacy-vgdb-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("seal-legacy-vkdb-btn", Ak::Click, None));
     rt.frame(0.0);
 
     assert!(rt.state.backend.is_local_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(!rt.state.backend.is_fips_mode());
     assert!(!rt.state.backend.is_legacy_plaintext_open());
     assert_eq!(
         sniff_container_format(&plain_std_db).unwrap(),
-        DetectedContainer::Vgdb1
+        DetectedContainer::Vkdb1
     );
     assert_eq!(rt.state.backend.all_vault_secrets().len(), 1);
     assert_eq!(rt.state.backend.all_vault_secrets()[0].key, "legacy/secret");
 
-    // 3. Upgrade second legacy plaintext DB to FIPS VGDB1 via UI checkbox + seal-legacy-vgdb-btn!
+    // 3. Upgrade second legacy plaintext DB to FIPS VKDB1 via UI checkbox + seal-legacy-vkdb-btn!
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
     rt.update(|s, _| {
@@ -4475,11 +4475,11 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
     });
     assert!(rt.accessibility_action("upgrade-to-fips-checkbox", Ak::Click, None));
     rt.frame(0.0);
-    assert!(rt.accessibility_action("seal-legacy-vgdb-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("seal-legacy-vkdb-btn", Ak::Click, None));
     rt.frame(0.0);
 
     assert!(rt.state.backend.is_local_unlocked());
-    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_vkdb1_container());
     assert!(rt.state.backend.is_fips_mode());
     assert_eq!(
         rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
@@ -4490,14 +4490,14 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         find_a11y_node(&fips_tree, "fips-badge").unwrap()["name"],
         "FIPS"
     );
-    assert!(find_a11y_node(&fips_tree, "vgdb1-badge").is_none());
+    assert!(find_a11y_node(&fips_tree, "vkdb1-badge").is_none());
 
     let probe = DesktopBackend::probe_container(&plain_fips_db).unwrap();
-    assert!(probe.is_vgdb1);
+    assert!(probe.is_vkdb1);
     assert!(probe.fips_mode);
     assert_eq!(
         probe.cipher_suite,
-        Some(Vgdb1CipherSuite::Aes256CtrHmacSha256)
+        Some(Vkdb1CipherSuite::Aes256CtrHmacSha256)
     );
 
     // Verify upgraded FIPS DB reloads cleanly with require_fips = true and preserves items.
@@ -4527,12 +4527,12 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
     });
 
     // 4. Plaintext DB containing an Ed25519 SSH key refuses FIPS upgrade with FipsDisallowed,
-    //    leaving the plaintext DB intact and allowing standard VGDB1 upgrade.
-    let plain_bad_db = dir.path().join("legacy-nonfips-item.vgdb");
+    //    leaving the plaintext DB intact and allowing standard VKDB1 upgrade.
+    let plain_bad_db = dir.path().join("legacy-nonfips-item.vkdb");
     rt_tokio.block_on(async {
         let mut bad_b = DesktopBackend::new();
         bad_b
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &plain_bad_db,
                 "primary",
@@ -4548,7 +4548,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::PlainSqlite,
+                VkdbContainerMode::PlainSqlite,
             )
             .await
             .unwrap();
@@ -4559,7 +4559,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         bad_b.lock();
 
         let fips_err = bad_b
-            .seal_plaintext_vgdb_with_options(
+            .seal_plaintext_vkdb_with_options(
                 &plain_bad_db,
                 None,
                 Some(&pw),
@@ -4577,7 +4577,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         );
 
         bad_b
-            .seal_plaintext_vgdb_with_options(
+            .seal_plaintext_vkdb_with_options(
                 &plain_bad_db,
                 None,
                 Some(&pw),
@@ -4587,17 +4587,17 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
                 None,
             )
             .await
-            .expect("standard VGDB1 upgrade succeeds");
-        assert!(bad_b.is_vgdb1_container());
+            .expect("standard VKDB1 upgrade succeeds");
+        assert!(bad_b.is_vkdb1_container());
         assert!(!bad_b.is_fips_mode());
     });
 }
 #[test]
 fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
-    use vaelguard_core::api::{CreateKeyDto, UpdateKeyDto};
+    use vaelkeep_core::api::{CreateKeyDto, UpdateKeyDto};
 
     let dir = tempdir().unwrap();
-    let fips_db = dir.path().join("fips-remote-guard.vgdb");
+    let fips_db = dir.path().join("fips-remote-guard.vkdb");
     let pw = SecretBytes::from_slice(b"fips-remote-guard-passphrase-2026");
 
     let rt_tokio = tokio::runtime::Builder::new_current_thread()
@@ -4608,7 +4608,7 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
     rt_tokio.block_on(async {
         let mut backend = DesktopBackend::new();
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 None,
                 &fips_db,
                 "primary",
@@ -4624,7 +4624,7 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Fips,
+                VkdbContainerMode::Vkdb1Fips,
             )
             .await
             .expect("init fips db");
@@ -4776,7 +4776,7 @@ fn build_test_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> V
 #[test]
 fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("m4-nav.vgdb");
+    let db_path = dir.path().join("m4-nav.vkdb");
     let pw = SecretBytes::from_slice(b"m4-nav-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -4792,7 +4792,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
         .unwrap();
     let (_vid, platform_id, staging_id, depth8_id) = rt_tokio.block_on(async {
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 Some("nav"),
                 &db_path,
                 "primary",
@@ -4808,7 +4808,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
@@ -4995,7 +4995,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     rt.update(|s, _| s.open_dropdown = OpenDropdown::None);
     rt.frame(0.0);
 
-    // 4. Derived canonical `vg://` preview in Entry Editor (Tree addressing).
+    // 4. Derived canonical `vk://` preview in Entry Editor (Tree addressing).
     assert!(rt.accessibility_action(&format!("group-{staging_id}"), Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
@@ -5006,7 +5006,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     rt.frame(0.0);
     // Preview text is `a11y_hidden` in Mark 2; assert the presented node and
     // the backend-derived canonical preview it renders.
-    assert!(rt.presented("editor-vg-uri-preview").is_some());
+    assert!(rt.presented("editor-vk-uri-preview").is_some());
     assert_eq!(
         rt.state
             .backend
@@ -5017,7 +5017,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     // Root-level derived preview omits prefix.
     rt.update(|s, _| s.editor.group_id = None);
     rt.frame(0.0);
-    assert!(rt.presented("editor-vg-uri-preview").is_some());
+    assert!(rt.presented("editor-vk-uri-preview").is_some());
     assert_eq!(
         rt.state.backend.preview_key_path(None, "billing-webhook"),
         "billing-webhook"
@@ -5058,7 +5058,7 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
 #[test]
 fn m4_tags_custom_fields_urls_notes_pwgen_modal_and_draft_preservation() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("m4-editor.vgdb");
+    let db_path = dir.path().join("m4-editor.vkdb");
     let pw = SecretBytes::from_slice(b"m4-editor-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -5074,7 +5074,7 @@ fn m4_tags_custom_fields_urls_notes_pwgen_modal_and_draft_preservation() {
         .unwrap();
     let _vid = rt_tokio.block_on(async {
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 Some("ed"),
                 &db_path,
                 "primary",
@@ -5090,7 +5090,7 @@ fn m4_tags_custom_fields_urls_notes_pwgen_modal_and_draft_preservation() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
@@ -5216,7 +5216,7 @@ fn m4_tags_custom_fields_urls_notes_pwgen_modal_and_draft_preservation() {
 #[test]
 fn m4_login_mandatory_username_otp_and_inline_passkeys() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("m4-login.vgdb");
+    let db_path = dir.path().join("m4-login.vkdb");
     let pw = SecretBytes::from_slice(b"m4-login-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -5232,7 +5232,7 @@ fn m4_login_mandatory_username_otp_and_inline_passkeys() {
         .unwrap();
     rt_tokio.block_on(async {
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 Some("login"),
                 &db_path,
                 "primary",
@@ -5248,7 +5248,7 @@ fn m4_login_mandatory_username_otp_and_inline_passkeys() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
@@ -5379,7 +5379,7 @@ fn m4_login_mandatory_username_otp_and_inline_passkeys() {
 #[test]
 fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("m4-keys-certs.vgdb");
+    let db_path = dir.path().join("m4-keys-certs.vkdb");
     let pw = SecretBytes::from_slice(b"m4-keys-certs-passphrase-2026");
 
     let rt_tokio = Arc::new(
@@ -5395,7 +5395,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
         .unwrap();
     rt_tokio.block_on(async {
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 Some("kc"),
                 &db_path,
                 "primary",
@@ -5411,7 +5411,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
@@ -5465,7 +5465,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
         .find(|k| k.id == ssh_key_id)
         .unwrap()
         .clone();
-    let pub_line = vaelguard_desktop::format_public_key_bytes(
+    let pub_line = vaelkeep_desktop::format_public_key_bytes(
         key_summary.key_usage,
         key_summary.key_kind,
         &key_summary.public_blob.as_ref().unwrap().0,
@@ -5490,15 +5490,15 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
 
     // 2. Encrypted PFX Certificate import -> top-level Cert + paired Key!
     let gen_ec_body =
-        vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(ref gen_ec) = gen_ec_body.format else {
+        vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(ref gen_ec) = gen_ec_body.format else {
         panic!("expected Unified key");
     };
     let ec_spki = gen_ec.public_key.as_deref().unwrap();
     let ec_pkcs8 = gen_ec.private_key.as_ref().unwrap();
     let cert_der = build_test_x509_cert_der(ec_spki, "api.internal", &[0x01, 0x02]);
     let pfx_path = dir.path().join("api-internal.pfx");
-    let pfx_bytes = vaelguard_seal::create_pfx_with_iterations(
+    let pfx_bytes = vaelkeep_seal::create_pfx_with_iterations(
         ec_pkcs8.expose(),
         &cert_der,
         &[],
@@ -5552,7 +5552,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
     // 3. Re-import a second PFX with a different passphrase -> second cert created.
     let cert_der_2 = build_test_x509_cert_der(ec_spki, "api2.internal", &[0x03, 0x04]);
     let pfx_path_2 = dir.path().join("api2-internal.pfx");
-    let pfx_bytes_2 = vaelguard_seal::create_pfx_with_iterations(
+    let pfx_bytes_2 = vaelkeep_seal::create_pfx_with_iterations(
         ec_pkcs8.expose(),
         &cert_der_2,
         &[],
@@ -5599,7 +5599,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
     assert!(rt.accessibility_action("cert-export-btn", Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _| {
-        s.export_modal.format = vaelguard_client::KeyOrCertExportFormat::CertPem;
+        s.export_modal.format = vaelkeep_client::KeyOrCertExportFormat::CertPem;
         s.export_modal
             .dest_path_edit
             .replace_text(export_pem_path.to_str().unwrap());
@@ -5685,7 +5685,7 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
     assert!(matches!(
         rt.state.active_modal,
         ActiveModal::ConfirmDestructive(
-            vaelguard_desktop::state::DestructiveAction::RestoreVersion { .. }
+            vaelkeep_desktop::state::DestructiveAction::RestoreVersion { .. }
         )
     ));
     assert_eq!(rt.state.backend.selected_versions().len(), 2);
@@ -5712,16 +5712,14 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
 
     // Compatible key kinds under FIPS exclude Ed25519 / X25519 (Symmetric allowed, EcP256 allowed)!
     assert!(
-        !vaelguard_desktop::compatible_key_kinds(KeyUsage::Ssh, true).contains(&KeyKind::Ed25519)
+        !vaelkeep_desktop::compatible_key_kinds(KeyUsage::Ssh, true).contains(&KeyKind::Ed25519)
     );
-    assert!(
-        vaelguard_desktop::compatible_key_kinds(KeyUsage::Ssh, true).contains(&KeyKind::EcP256)
-    );
+    assert!(vaelkeep_desktop::compatible_key_kinds(KeyUsage::Ssh, true).contains(&KeyKind::EcP256));
 }
 #[test]
 fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
     let dir = tempdir().unwrap();
-    let db_path = dir.path().join("ui-review.vgdb");
+    let db_path = dir.path().join("ui-review.vkdb");
     let rt_tokio = Arc::new(tokio::runtime::Runtime::new().unwrap());
     let pw = SecretBytes::from_slice(b"review-master-pass-2026");
 
@@ -5742,7 +5740,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
         ssh_secret_id,
     ) = rt_tokio.block_on(async {
         backend
-            .init_vgdb_with_factors_and_options(
+            .init_vkdb_with_factors_and_options(
                 Some("ui-review-vault-with-very-long-name-for-truncation-check"),
                 &db_path,
                 "primary",
@@ -5758,7 +5756,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
                 1,
                 false,
                 None,
-                VgdbContainerMode::Vgdb1Default,
+                VkdbContainerMode::Vkdb1Default,
             )
             .await
             .unwrap();
@@ -5809,14 +5807,14 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
                         &ssh_value_bytes,
                     ))),
                     fields: Some(vec![
-                        vaelguard_core::api::SecretFieldUpdateDto::keep("public_key"),
-                        vaelguard_core::api::SecretFieldUpdateDto::set(field(
+                        vaelkeep_core::api::SecretFieldUpdateDto::keep("public_key"),
+                        vaelkeep_core::api::SecretFieldUpdateDto::set(field(
                             "api_pin",
                             "9944",
                             true,
                             FieldTypeHint::Password,
                         )),
-                        vaelguard_core::api::SecretFieldUpdateDto::set(field(
+                        vaelkeep_core::api::SecretFieldUpdateDto::set(field(
                             "owner",
                             "platform-sre",
                             false,
@@ -5842,8 +5840,8 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
 
         // 2. Binary DER certificate linked via `cert.key_id` to the top-level key.
         let gen_ec_body =
-            vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-        let vaelguard_core::KeyBodyFormat::Unified(ref ec_u) = gen_ec_body.format else {
+            vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+        let vaelkeep_core::KeyBodyFormat::Unified(ref ec_u) = gen_ec_body.format else {
             panic!("expected Unified EC key");
         };
         let der_bytes = build_test_x509_cert_der(
@@ -6339,7 +6337,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
             .backend
             .update_cert(
                 cert_id,
-                vaelguard_core::api::UpdateCertDto {
+                vaelkeep_core::api::UpdateCertDto {
                     expected_row_version: rv,
                     name: Some("DER Service Cert v2".to_owned()),
                     description: None,
@@ -6418,7 +6416,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
     assert!(matches!(
         rt.state.active_modal,
         ActiveModal::ConfirmDestructive(
-            vaelguard_desktop::state::DestructiveAction::RevokeKey { .. }
+            vaelkeep_desktop::state::DestructiveAction::RevokeKey { .. }
         )
     ));
     assert!(rt.accessibility_action("modal-cancel-destructive-btn", Ak::Click, None));
@@ -6468,7 +6466,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
     assert!(matches!(
         rt.state.active_modal,
         ActiveModal::ConfirmDestructive(
-            vaelguard_desktop::state::DestructiveAction::TrashSecret { .. }
+            vaelkeep_desktop::state::DestructiveAction::TrashSecret { .. }
         )
     ));
     assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
@@ -6511,7 +6509,7 @@ fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
     assert!(matches!(
         rt.state.active_modal,
         ActiveModal::ConfirmDestructive(
-            vaelguard_desktop::state::DestructiveAction::TrashGroup { .. }
+            vaelkeep_desktop::state::DestructiveAction::TrashGroup { .. }
         )
     ));
     assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
@@ -6689,17 +6687,17 @@ fn m4_remote_mode_payload_keygen_passphrase_and_bg_busy_offload() {
 }
 #[tokio::test]
 async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
-    use vaelguard_core::api::{CreateVaultDto, MemberShareCreateDto};
-    use vaelguard_desktop::CustomFieldDraft;
+    use vaelkeep_core::api::{CreateVaultDto, MemberShareCreateDto};
+    use vaelkeep_desktop::CustomFieldDraft;
 
     let dir = tempdir().unwrap();
     let pw = SecretBytes::from_slice(b"mark2-feature-passphrase-2026");
 
-    // --- Local single-vault `.vgdb`: `create_vault` is refused. ---
-    let db_path = dir.path().join("feature.vgdb");
+    // --- Local single-vault `.vkdb`: `create_vault` is refused. ---
+    let db_path = dir.path().join("feature.vkdb");
     let mut backend = DesktopBackend::new();
     backend
-        .init_vgdb(
+        .init_vkdb(
             None,
             &db_path,
             "primary",
@@ -6796,7 +6794,7 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
             .template_for(secret_type, 1)
             .expect("template cached after list")
             .clone();
-        let editor = vaelguard_desktop::EntryEditorState::new_create(
+        let editor = vaelkeep_desktop::EntryEditorState::new_create(
             secret_type,
             None,
             SecretViewMode::Tree,
@@ -6918,8 +6916,8 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
         .unwrap();
 
     // Top-level cert/key CRUD in the local vault.
-    let ec_body = vaelguard_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
+    let ec_body = vaelkeep_seal::generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+    let vaelkeep_core::KeyBodyFormat::Unified(ref ec_u) = ec_body.format else {
         panic!("expected Unified key");
     };
     let cert_der = build_test_x509_cert_der(
@@ -7071,11 +7069,11 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
     let scope_id = me.scope_id;
     let owner_principal = me.principal_id;
     let slot_aad =
-        vaelguard_seal::ContextAad::wrapped_response(scope_id, Id::now_v7(), 0).expect("slot aad");
-    let slot_wrapped = vaelguard_seal::VgEnvelope::seal(
-        &vaelguard_seal::SealConfig::symmetric_default(),
-        vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7_u8; 32])),
-        &vaelguard_seal::HeaderExt::default(),
+        vaelkeep_seal::ContextAad::wrapped_response(scope_id, Id::now_v7(), 0).expect("slot aad");
+    let slot_wrapped = vaelkeep_seal::VkEnvelope::seal(
+        &vaelkeep_seal::SealConfig::symmetric_default(),
+        vaelkeep_seal::KeyMaterial::Symmetric(&KeyBytes::new([7_u8; 32])),
+        &vaelkeep_seal::HeaderExt::default(),
         &slot_aad,
         &[9_u8; 32],
     )
@@ -7095,7 +7093,7 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
             vault_kind: Some(VaultKind::Personal),
             encryption_mode: Some(EncryptionMode::ClientE2eeDouble),
             current_inner_key_id: Some(inner_key_id),
-            initial_slots: vec![vaelguard_core::api::CreateKeySlotDto {
+            initial_slots: vec![vaelkeep_core::api::CreateKeySlotDto {
                 id: None,
                 principal_kind: PrincipalKind::User,
                 principal_id: owner_principal,
@@ -7204,7 +7202,7 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
     let leased_status = backend.refresh_ssh_agent_status().await.unwrap();
     assert!(
         leased_status.local_identities >= 1,
-        "leased local .vgdb must expose its ssh identity to the agent: {leased_status:?}"
+        "leased local .vkdb must expose its ssh identity to the agent: {leased_status:?}"
     );
 
     // Attach the ServerSealed remote vault; ClientE2eeDouble attach refused.
@@ -7266,7 +7264,7 @@ async fn mark2_dual_views_templates_certs_keys_member_shares_and_ssh_agent() {
     server_handle.abort();
 }
 
-fn click_vault_option(rt: &mut Runtime<DesktopApp>, vault_id: vaelguard_core::Id) {
+fn click_vault_option(rt: &mut Runtime<DesktopApp>, vault_id: vaelkeep_core::Id) {
     let idx = rt
         .state
         .backend
@@ -7285,8 +7283,8 @@ fn click_vault_option(rt: &mut Runtime<DesktopApp>, vault_id: vaelguard_core::Id
 
 #[test]
 fn terra_astra_vault_selector_manager_search_scope_and_group_menu() {
-    use vaelguard_core::api::UpdateVaultDto;
-    use vaelguard_desktop::GroupScope;
+    use vaelkeep_core::api::UpdateVaultDto;
+    use vaelkeep_desktop::GroupScope;
 
     let dir = tempdir().unwrap();
     let rt_tokio = Arc::new(tokio::runtime::Runtime::new().unwrap());

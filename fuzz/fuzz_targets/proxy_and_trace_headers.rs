@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use axum::http::{HeaderMap, HeaderValue};
 use libfuzzer_sys::fuzz_target;
-use vaelguard_server::{
+use vaelkeep_server::{
     CidrNet, TrustedProxySet, parse_forwarded_for_str, parse_forwarded_ip_token,
     parse_forwarded_proto, parse_traceparent, parse_tracestate, parse_x_forwarded_for_str,
 };

@@ -1,5 +1,5 @@
 //! Mark 2 named-policy parity: canonical alias enforcement, per-capability
-//! surfaces (reveal, vg:// resolve, field reveal, versions, downloads,
+//! surfaces (reveal, vk:// resolve, field reveal, versions, downloads,
 //! ssh-sign, shares, search), tag-conjunction and field narrowing, explicit
 //! denies on canonical targets, and uniform 404s for unprivileged callers.
 #![forbid(unsafe_code)]
@@ -14,8 +14,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
-use vaelguard_server::{BuiltApp, ServerConfig, Settings, app_with_handles};
+use vaelkeep_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelkeep_server::{BuiltApp, ServerConfig, Settings, app_with_handles};
 
 const PASSWORD: &str = "policy-test-passphrase-123";
 
@@ -275,17 +275,17 @@ async fn get_secret(client: &mut Client, vault_id: &str, secret_id: &str) -> Val
 }
 
 fn ssh_private_pem() -> String {
-    let body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
+    let body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
         CoreKeyUsage::Ssh,
         "policy@host",
         false,
     )
     .unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key")
     };
-    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .unwrap()
         .to_string()
 }
@@ -294,7 +294,7 @@ async fn resolve(client: &mut Client, uri: &str) -> Value {
     client
         .ok(
             Method::POST,
-            "/api/v1/vg/resolve",
+            "/api/v1/vk/resolve",
             Some(json!({"uri":uri})),
             StatusCode::OK,
         )
@@ -655,38 +655,38 @@ async fn alias_and_capability_parity_with_explicit_denies() {
     let mut alice = Client::new(built.router.clone());
     alice.login("alice@example.test").await;
 
-    let r = resolve(&mut alice, &format!("vg://{slug}/login-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/login-item#password")).await;
     assert_eq!(r["canonical_target"], "value");
     assert_eq!(
         b64_decode(r["value_bytes"].as_str().unwrap()),
         b"login-pass"
     );
-    let r = resolve(&mut alice, &format!("vg://{slug}/wifi-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/wifi-item#password")).await;
     assert_eq!(r["canonical_target"], "value");
     assert_eq!(b64_decode(r["value_bytes"].as_str().unwrap()), b"wifi-pass");
-    let r = resolve(&mut alice, &format!("vg://{slug}/db-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/db-item#password")).await;
     assert_eq!(r["canonical_target"], "value");
     assert_eq!(b64_decode(r["value_bytes"].as_str().unwrap()), b"db-pass");
-    let r = resolve(&mut alice, &format!("vg://{slug}/ssh-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/ssh-item#password")).await;
     assert_eq!(r["canonical_target"], "passphrase", "{r}");
     assert_eq!(r["value_text"], "ssh-passphrase");
-    let r = resolve(&mut alice, &format!("vg://{slug}/ssh-item#private_key")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/ssh-item#private_key")).await;
     assert_eq!(r["canonical_target"], "value");
     let priv_bytes = b64_decode(r["value_bytes"].as_str().unwrap());
     assert!(String::from_utf8_lossy(&priv_bytes).contains("BEGIN OPENSSH"));
-    let r = resolve(&mut alice, &format!("vg://{slug}/card-item#csv")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/card-item#csv")).await;
     assert_eq!(r["canonical_target"], "cvv", "{r}");
     assert_eq!(r["value_text"], "123");
-    let r = resolve(&mut alice, &format!("vg://{slug}/card-item#number")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/card-item#number")).await;
     assert_eq!(r["canonical_target"], "value");
     assert_eq!(
         b64_decode(r["value_bytes"].as_str().unwrap()),
         b"4111111111111111"
     );
-    let r = resolve(&mut alice, &format!("vg://{slug}/device-item#user")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/device-item#user")).await;
     assert_eq!(r["canonical_target"], "username", "{r}");
     assert_eq!(r["value_text"], "root");
-    let r = resolve(&mut alice, &format!("vg://{slug}/device-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/device-item#password")).await;
     assert_eq!(r["canonical_target"], "value");
     assert_eq!(
         b64_decode(r["value_bytes"].as_str().unwrap()),
@@ -776,7 +776,7 @@ async fn alias_and_capability_parity_with_explicit_denies() {
             StatusCode::CREATED,
         )
         .await;
-    assert!(share["token"].as_str().unwrap().starts_with("vgs_"));
+    assert!(share["token"].as_str().unwrap().starts_with("vks_"));
 
     // --- Bob: field_keys narrowing (notes only), no history/download/sign/share
     let mut bob = Client::new(built.router.clone());
@@ -799,8 +799,8 @@ async fn alias_and_capability_parity_with_explicit_denies() {
         ),
         (
             Method::POST,
-            "/api/v1/vg/resolve".to_owned(),
-            Some(json!({"uri":format!("vg://{slug}/login-item#password")})),
+            "/api/v1/vk/resolve".to_owned(),
+            Some(json!({"uri":format!("vk://{slug}/login-item#password")})),
         ),
         (
             Method::GET,
@@ -1048,8 +1048,8 @@ async fn alias_and_capability_parity_with_explicit_denies() {
             Some(json!({})),
         ),
         (
-            "/api/v1/vg/resolve".to_owned(),
-            Some(json!({"uri":format!("vg://{slug}/login-item#password")})),
+            "/api/v1/vk/resolve".to_owned(),
+            Some(json!({"uri":format!("vk://{slug}/login-item#password")})),
         ),
         (
             format!("/api/v1/vaults/{vault_id}/secrets/{login_id}/fields/password/reveal"),
@@ -1061,7 +1061,7 @@ async fn alias_and_capability_parity_with_explicit_denies() {
         assert!(!value.to_string().contains("login-pass"));
     }
     // The deny is narrowed to login secrets: wifi #password still resolves.
-    let r = resolve(&mut alice, &format!("vg://{slug}/wifi-item#password")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/wifi-item#password")).await;
     assert_eq!(r["canonical_target"], "value");
 
     // --- Explicit Deny on canonical `cvv` blocks the `#csv` alias ------------
@@ -1077,8 +1077,8 @@ async fn alias_and_capability_parity_with_explicit_denies() {
     .await;
     for (path, body) in [
         (
-            "/api/v1/vg/resolve".to_owned(),
-            Some(json!({"uri":format!("vg://{slug}/card-item#csv")})),
+            "/api/v1/vk/resolve".to_owned(),
+            Some(json!({"uri":format!("vk://{slug}/card-item#csv")})),
         ),
         (
             format!("/api/v1/vaults/{vault_id}/secrets/{card_id}/fields/cvv/reveal"),
@@ -1088,7 +1088,7 @@ async fn alias_and_capability_parity_with_explicit_denies() {
         let (status, _h, value) = alice.call(Method::POST, &path, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {value}");
     }
-    let r = resolve(&mut alice, &format!("vg://{slug}/card-item#number")).await;
+    let r = resolve(&mut alice, &format!("vk://{slug}/card-item#number")).await;
     assert_eq!(r["canonical_target"], "value");
 }
 

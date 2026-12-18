@@ -1,6 +1,6 @@
 //! Data-driven entry editor (Create / NewVersion) rendered from
 //! `TemplateDto` descriptors. Addressing is Tree (`group_id` + `leaf_key`
-//! with a live `vg://` preview) or Flat K/V (full `key`). Validation errors
+//! with a live `vk://` preview) or Flat K/V (full `key`). Validation errors
 //! preserve every draft input.
 
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use rune_kit::{
     ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit, SegmentedControl, Select,
     SelectAppearance,
 };
-use vaelguard_core::api::TemplateDto;
-use vaelguard_core::{BUILTIN_ICONS, FieldTypeHint, SecretKey, VaultSlug, VgAuthority, VgUri};
+use vaelkeep_core::api::TemplateDto;
+use vaelkeep_core::{BUILTIN_ICONS, FieldTypeHint, SecretKey, VaultSlug, VkAuthority, VkUri};
 
 use crate::backend::{PasskeyAlg, generate_passkey_body};
 use crate::state::{
@@ -56,7 +56,7 @@ fn hint_label(hint: FieldTypeHint) -> &'static str {
 
 fn available_templates(s: &DesktopApp) -> Vec<TemplateDto> {
     if s.templates.is_empty() {
-        vaelguard_core::builtin_templates()
+        vaelkeep_core::builtin_templates()
             .iter()
             .map(TemplateDto::from_manifest)
             .collect()
@@ -65,13 +65,13 @@ fn available_templates(s: &DesktopApp) -> Vec<TemplateDto> {
     }
 }
 
-/// Canonical `vg://<vault_slug>/<encoded_key>` preview for the editor.
+/// Canonical `vk://<vault_slug>/<encoded_key>` preview for the editor.
 ///
-/// The key is validated and percent-encoded through [`VgUri`] so the
+/// The key is validated and percent-encoded through [`VkUri`] so the
 /// preview is byte-identical to the address that will resolve after save.
 /// While the draft key is still invalid (or no vault is selected yet) the
-/// plain `vg://<key>` form is shown instead of hiding the preview.
-fn canonical_vg_preview(slug: Option<&str>, key: &str) -> String {
+/// plain `vk://<key>` form is shown instead of hiding the preview.
+fn canonical_vk_preview(slug: Option<&str>, key: &str) -> String {
     let key = key.trim().trim_matches('/');
     if key.is_empty() {
         return String::new();
@@ -79,11 +79,11 @@ fn canonical_vg_preview(slug: Option<&str>, key: &str) -> String {
     if let Some(slug) = slug
         && let (Ok(slug), Ok(secret_key)) = (VaultSlug::parse(slug), SecretKey::parse(key))
     {
-        return VgUri::new(VgAuthority::Vault(slug), secret_key, None).to_string();
+        return VkUri::new(VkAuthority::Vault(slug), secret_key, None).to_string();
     }
     match slug.filter(|s| !s.is_empty()) {
-        Some(slug) => format!("vg://{slug}/{key}"),
-        None => format!("vg://{key}"),
+        Some(slug) => format!("vk://{slug}/{key}"),
+        None => format!("vk://{key}"),
     }
 }
 
@@ -288,7 +288,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             let preview = if leaf.is_empty() {
                 String::new()
             } else {
-                canonical_vg_preview(
+                canonical_vk_preview(
                     s.backend.selected_vault().map(|v| v.slug.as_str()),
                     &s.backend.preview_key_path(s.editor.group_id, &leaf),
                 )
@@ -346,7 +346,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             if !preview.is_empty() {
                 body = body.child(
                     text(preview)
-                        .key("editor-vg-uri-preview")
+                        .key("editor-vk-uri-preview")
                         .role("status")
                         .label("Canonical vault address preview")
                         .font(k.ty.small.mono())
@@ -374,11 +374,11 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             );
             if !key_text.is_empty() {
                 body = body.child(
-                    text(canonical_vg_preview(
+                    text(canonical_vk_preview(
                         s.backend.selected_vault().map(|v| v.slug.as_str()),
                         &key_text,
                     ))
-                    .key("editor-vg-uri-preview")
+                    .key("editor-vk-uri-preview")
                     .role("status")
                     .label("Canonical vault address preview")
                     .font(k.ty.small.mono())
@@ -853,7 +853,7 @@ fn build_editor_icon_row(s: &DesktopApp, k: &Kit) -> El {
         let slug_owned = slug.to_owned();
         grid = grid.child(
             Button::new(slug)
-                .icon(super::builtin_svg_icon(slug))
+                .icon(super::builtin_svk_icon(slug))
                 .variant(if active {
                     ButtonVariant::Contrast
                 } else {

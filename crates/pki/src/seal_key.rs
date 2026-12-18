@@ -1,7 +1,7 @@
 use crate::{KeyBytes, PkiError};
-use vaelguard_core::Id;
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+use vaelkeep_core::Id;
+use vaelkeep_seal::{
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VkEnvelope,
 };
 /// Seal a CA private key using scope/CA/purpose-bound AAD.
 ///
@@ -9,14 +9,14 @@ use vaelguard_seal::{
 /// Returns [`PkiError::Seal`] if AAD construction or encryption fails.
 pub fn seal_ca_key(
     key: &KeyBytes,
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     scope_id: Id,
     ca_id: Id,
     purpose: &str,
     fips_mode: bool,
 ) -> Result<Vec<u8>, PkiError> {
     let aad = ContextAad::pki_ca_key(scope_id, ca_id, purpose).map_err(|_| PkiError::Seal)?;
-    VgEnvelope::seal(
+    VkEnvelope::seal(
         &if fips_mode {
             SealConfig::symmetric_fips()
         } else {
@@ -35,13 +35,13 @@ pub fn seal_ca_key(
 /// Returns [`PkiError::Seal`] for malformed envelopes, wrong keys, or mismatched AAD.
 pub fn open_ca_key(
     envelope: &[u8],
-    kek: &vaelguard_core::KeyBytes,
+    kek: &vaelkeep_core::KeyBytes,
     scope_id: Id,
     ca_id: Id,
     purpose: &str,
 ) -> Result<KeyBytes, PkiError> {
     let aad = ContextAad::pki_ca_key(scope_id, ca_id, purpose).map_err(|_| PkiError::Seal)?;
-    let (_, bytes) = VgEnvelope::open(
+    let (_, bytes) = VkEnvelope::open(
         KeyMaterial::Symmetric(kek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),

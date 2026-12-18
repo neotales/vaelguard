@@ -1,6 +1,6 @@
-//! Multi-`.vgdb` profiles, shared daemon + dedicated `ssh-agent` controls,
+//! Multi-`.vkdb` profiles, shared daemon + dedicated `ssh-agent` controls,
 //! multi-factor init/unlock, Mark 2 groups/icons/attachments, password
-//! generator, `VGA2` age export/import, `.vgdb` merge, agent policies/tokens,
+//! generator, `VKA2` age export/import, `.vkdb` merge, agent policies/tokens,
 //! backup/Litestream, remote server, and cloud sync.
 
 use std::fmt::Write as _;
@@ -8,33 +8,33 @@ use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
-use vaelguard_client::{
+use vaelkeep_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, DbProfile, Fido2PrfProvider,
-    Fido2TokenCliProvider, InitVgdbOptions, KeyringPurpose, LocalVaultClient, MergeReport,
+    Fido2TokenCliProvider, InitVkdbOptions, KeyringPurpose, LocalVaultClient, MergeReport,
     MergeStrategy, OsKeyringProvider, ProviderUnlockInputs, RemoteClient, SyncReport,
-    SystemKeyringProvider, UnlockSlotHint, VgdbContainerMode, YkmanCliProvider, YubiKeyProvider,
+    SystemKeyringProvider, UnlockSlotHint, VkdbContainerMode, YkmanCliProvider, YubiKeyProvider,
     check_password_offline_for_mode, export_vault_age as client_export_vault_age,
     generate_litestream_config, import_vault_age as client_import_vault_age,
-    list_unlock_slot_hints, list_unlock_slot_hints_with_options, merge_vgdb_with_options,
+    list_unlock_slot_hints, list_unlock_slot_hints_with_options, merge_vkdb_with_options,
     sidecar_lock_path, store_unlock_password_in_keyring, sync_vault,
     unlock_with_required_providers_with_options, upsert_slot_factor_hint, validate_config_path,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     AttachmentMetaDto, CreateApiKeyRequestDto, CreateGroupDto, ParentIdPatch, SystemStatusDto,
     UpdateGroupDto,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     GrantEffect, Id, KeyBytes, LocalFactorKind, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, SecretBytes,
     SecretText, Timestamp, VaultAgentPolicy, VaultIcon, VaultLocalUnlockSlot, VaultSlug,
     floor_micros, validate_agent_policy,
 };
-use vaelguard_daemon::{
+use vaelkeep_daemon::{
     DaemonClient, DaemonRequest, DaemonResponse, PingStatus, PolicyUpsertInput, SshAgentStatus,
     WireFactorInput,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     BreachResult, GeneratedSecret, LocalFactorInput, LocalPasswordParams, PassphraseGenConfig,
-    PasswordGenConfig, Vgdb1CipherSuite, generate_passphrase, generate_password,
+    PasswordGenConfig, Vkdb1CipherSuite, generate_passphrase, generate_password,
 };
 
 use super::{
@@ -46,10 +46,10 @@ use super::{
 
 impl DesktopBackend {
     // -----------------------------------------------------------------------
-    // Multi-.vgdb Configuration Profiles (`config.json`)
+    // Multi-.vkdb Configuration Profiles (`config.json`)
     // -----------------------------------------------------------------------
 
-    pub fn attach_vgdb(
+    pub fn attach_vkdb(
         &mut self,
         alias: &str,
         path: impl AsRef<Path>,
@@ -86,11 +86,11 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Remove a `.vgdb` profile alias from [`vaelguard_client::VaelguardConfig`].
+    /// Remove a `.vkdb` profile alias from [`vaelkeep_client::VaelkeepConfig`].
     ///
     /// # Errors
     /// Returns [`ClientError::NotFound`] if the alias does not exist, or [`ClientError`] on save error.
-    pub fn remove_vgdb_profile(&mut self, alias: &str) -> Result<(), ClientError> {
+    pub fn remove_vkdb_profile(&mut self, alias: &str) -> Result<(), ClientError> {
         if self.config.databases.remove(alias).is_none() {
             return Err(ClientError::NotFound);
         }
@@ -111,12 +111,12 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Switch the active `.vgdb` profile, locking the previous direct session, wiping all
+    /// Switch the active `.vkdb` profile, locking the previous direct session, wiping all
     /// transient secrets, and checking whether the shared daemon already holds the target unlocked.
     ///
     /// # Errors
     /// Returns [`ClientError::NotFound`] if `alias` is unknown.
-    pub async fn switch_vgdb_profile(&mut self, alias: &str) -> Result<PathBuf, ClientError> {
+    pub async fn switch_vkdb_profile(&mut self, alias: &str) -> Result<PathBuf, ClientError> {
         let profile = self
             .config
             .databases
@@ -148,10 +148,10 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Shared Local Daemon Connection (`vaelguard-daemon`)
+    // Shared Local Daemon Connection (`vaelkeep-daemon`)
     // -----------------------------------------------------------------------
 
-    /// Connect to a running `vaelguard-daemon` via `DaemonClient::connect_human` (or `connect_human_default`).
+    /// Connect to a running `vaelkeep-daemon` via `DaemonClient::connect_human` (or `connect_human_default`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on missing `daemon.token`, socket unavailability, or peer UID mismatch.
@@ -195,7 +195,7 @@ impl DesktopBackend {
         Ok(ping)
     }
 
-    /// Disconnect from `vaelguard-daemon` (without shutting down the daemon itself) and lock
+    /// Disconnect from `vaelkeep-daemon` (without shutting down the daemon itself) and lock
     /// the local session so all cached vault/policy/icon state is cleared.
     pub fn disconnect_daemon(&mut self) {
         self.daemon = None;
@@ -230,7 +230,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Place a secret on the shared `vaelguard-daemon` timed clipboard (`daemon.sock`).
+    /// Place a secret on the shared `vaelkeep-daemon` timed clipboard (`daemon.sock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if daemon is disconnected or IPC fails.
@@ -253,7 +253,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Clear the shared `vaelguard-daemon` timed clipboard immediately.
+    /// Clear the shared `vaelkeep-daemon` timed clipboard immediately.
     ///
     /// # Errors
     /// Returns [`ClientError`] if daemon is disconnected or IPC fails.
@@ -270,7 +270,7 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Local Single-Vault `.vgdb` Init & Multi-Factor Unlock
+    // Local Single-Vault `.vkdb` Init & Multi-Factor Unlock
     // -----------------------------------------------------------------------
 
     /// Initialize a brand-new `local_single_user` SQLite vault file with 1..=8 AND-combined factors.
@@ -332,12 +332,12 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Initialize a brand-new `.vgdb` database via [`LocalVaultClient::init_vgdb`].
+    /// Initialize a brand-new `.vkdb` database via [`LocalVaultClient::init_vkdb`].
     ///
     /// # Errors
     /// Returns [`ClientError`] on invalid factors, anti-collapse refusal, or DB/config error.
     #[allow(clippy::too_many_arguments)]
-    pub async fn init_vgdb(
+    pub async fn init_vkdb(
         &mut self,
         alias: Option<&str>,
         path: impl AsRef<Path>,
@@ -351,7 +351,7 @@ impl DesktopBackend {
         password_params: LocalPasswordParams,
         litestream_managed: bool,
     ) -> Result<(), ClientError> {
-        self.init_vgdb_with_factors(
+        self.init_vkdb_with_factors(
             alias,
             path,
             slot_label,
@@ -371,12 +371,12 @@ impl DesktopBackend {
         .await
     }
 
-    /// Initialize a brand-new `.vgdb` database with optional hardware enrollment.
+    /// Initialize a brand-new `.vkdb` database with optional hardware enrollment.
     ///
     /// # Errors
     /// Returns [`ClientError`] on validation, anti-collapse, hardware provider, or DB/config error.
     #[allow(clippy::too_many_arguments)]
-    pub async fn init_vgdb_with_factors(
+    pub async fn init_vkdb_with_factors(
         &mut self,
         alias: Option<&str>,
         path: impl AsRef<Path>,
@@ -395,11 +395,11 @@ impl DesktopBackend {
         fido2_credential_id: Option<&[u8]>,
     ) -> Result<(), ClientError> {
         let container = if litestream_managed {
-            VgdbContainerMode::PlainSqlite
+            VkdbContainerMode::PlainSqlite
         } else {
-            VgdbContainerMode::Vgdb1Default
+            VkdbContainerMode::Vkdb1Default
         };
-        self.init_vgdb_with_factors_and_options(
+        self.init_vkdb_with_factors_and_options(
             alias,
             path,
             slot_label,
@@ -420,7 +420,7 @@ impl DesktopBackend {
         .await
     }
 
-    /// Initialize a brand-new `.vgdb` database with explicit [`VgdbContainerMode`] and optional
+    /// Initialize a brand-new `.vkdb` database with explicit [`VkdbContainerMode`] and optional
     /// hardware enrollment.
     ///
     /// Mark 2 note: hardware YubiKey enrollment at init is unsupported (the
@@ -432,7 +432,7 @@ impl DesktopBackend {
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] on disallowed FIPS options/factors, or [`ClientError`].
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    pub async fn init_vgdb_with_factors_and_options(
+    pub async fn init_vkdb_with_factors_and_options(
         &mut self,
         alias: Option<&str>,
         path: impl AsRef<Path>,
@@ -449,15 +449,15 @@ impl DesktopBackend {
         yubikey_slot: u8,
         use_fido2_factor: bool,
         fido2_credential_id: Option<&[u8]>,
-        container: VgdbContainerMode,
+        container: VkdbContainerMode,
     ) -> Result<(), ClientError> {
-        let is_fips = container == VgdbContainerMode::Vgdb1Fips;
+        let is_fips = container == VkdbContainerMode::Vkdb1Fips;
         if is_fips && use_yubikey_factor {
             return Err(ClientError::FipsDisallowed(
                 "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
             ));
         }
-        if litestream_managed && container != VgdbContainerMode::PlainSqlite {
+        if litestream_managed && container != VkdbContainerMode::PlainSqlite {
             if is_fips {
                 return Err(ClientError::FipsDisallowed(
                     "litestream is disallowed in FIPS mode",
@@ -574,20 +574,20 @@ impl DesktopBackend {
             .as_ref()
             .is_some_and(|lp| std::fs::symlink_metadata(lp).is_ok());
         let init_res = async {
-            let client = LocalVaultClient::init_vgdb_with_options(
+            let client = LocalVaultClient::init_vkdb_with_options(
                 path_ref,
                 slot_label_trimmed,
                 &factors,
                 password_params,
-                InitVgdbOptions {
+                InitVkdbOptions {
                     container,
                     litestream_managed,
-                    ..InitVgdbOptions::default()
+                    ..InitVkdbOptions::default()
                 },
             )
             .await?;
 
-            // `active_slot_id` is unset for header-slot (VGDB1) clients;
+            // `active_slot_id` is unset for header-slot (VKDB1) clients;
             // fall back to the first listed unlock slot so the FIDO2
             // credential hint is actually persisted.
             let hint_slot_id = match client.active_slot_id() {
@@ -600,7 +600,7 @@ impl DesktopBackend {
             };
             if let Some(f_idx) = fido_factor_idx
                 && let Some(cred_id) = fido2_credential_id
-                && container.is_encrypted_vgdb1()
+                && container.is_encrypted_vkdb1()
                 && let Some(slot_id) = hint_slot_id
             {
                 let mut cred_hex = String::with_capacity(cred_id.len() * 2);
@@ -612,7 +612,7 @@ impl DesktopBackend {
                     slot_id,
                     f_idx,
                     LocalFactorKind::Fido2HmacSecret,
-                    &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
+                    &format!(r#"{{"rp_id":"vaelkeep.local","credential_id":"{cred_hex}"}}"#),
                 )
                 .await;
                 // Header hints reach disk only on the next persister snapshot;
@@ -690,7 +690,7 @@ impl DesktopBackend {
 
         if let Some(al) = clean_alias {
             let default_slug = self.selected_vault().map(|v| v.slug.clone());
-            self.attach_vgdb(al, path_ref, default_slug.as_deref(), litestream_managed)?;
+            self.attach_vkdb(al, path_ref, default_slug.as_deref(), litestream_managed)?;
             self.active_db_alias = Some(al.to_owned());
             self.config.active_db = Some(al.to_owned());
             if self.config_path.is_some() {
@@ -750,7 +750,7 @@ impl DesktopBackend {
         .await
     }
 
-    /// Open and unlock an existing `.vgdb` / SQLite vault file with optional `require_fips` enforcement.
+    /// Open and unlock an existing `.vkdb` / SQLite vault file with optional `require_fips` enforcement.
     ///
     /// # Errors
     /// Returns [`ClientError`] on FIPS policy violation, auth failure, or I/O error.
@@ -828,7 +828,7 @@ impl DesktopBackend {
         self.sync_local_clipboard_digest_mode().await;
         self.refresh_active().await?;
         if let Some(al) = alias.map(str::trim).filter(|s| !s.is_empty()) {
-            self.attach_vgdb(al, &path, None, litestream_managed)?;
+            self.attach_vkdb(al, &path, None, litestream_managed)?;
             self.active_db_alias = Some(al.to_owned());
             self.config.active_db = Some(al.to_owned());
             if self.config_path.is_some() {
@@ -838,7 +838,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Unlock an existing `.vgdb` database using multi-factor providers or `vaelguard-daemon`.
+    /// Unlock an existing `.vkdb` database using multi-factor providers or `vaelkeep-daemon`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on discovery, provider, or authentication failure.
@@ -874,7 +874,7 @@ impl DesktopBackend {
         .await
     }
 
-    /// Unlock an existing `.vgdb` database using multi-factor providers or `vaelguard-daemon`
+    /// Unlock an existing `.vkdb` database using multi-factor providers or `vaelkeep-daemon`
     /// with optional strict `require_fips` policy enforcement.
     ///
     /// # Errors
@@ -982,7 +982,7 @@ impl DesktopBackend {
 
         let cli_fido = if use_fido2 && self.fido2_provider.is_none() {
             Some(Fido2TokenCliProvider::new(
-                "vaelguard.local",
+                "vaelkeep.local",
                 "/dev/hidraw0",
             )?)
         } else {
@@ -1076,12 +1076,12 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Upgrade/seal a legacy plaintext SQLite `.vgdb` at `path` into a whole-file encrypted `VGDB1` container.
+    /// Upgrade/seal a legacy plaintext SQLite `.vkdb` at `path` into a whole-file encrypted `VKDB1` container.
     ///
     /// # Errors
     /// Returns [`ClientError`] on conflict, FIPS refusal, auth, or I/O error.
     #[allow(clippy::too_many_arguments)]
-    pub async fn seal_plaintext_vgdb_with_options(
+    pub async fn seal_plaintext_vkdb_with_options(
         &mut self,
         path: impl AsRef<Path>,
         slot_id: Option<Id>,
@@ -1089,7 +1089,7 @@ impl DesktopBackend {
         keyfile_path: Option<&Path>,
         recovery_key: Option<&KeyBytes>,
         fips_mode: bool,
-        cipher_suite: Option<Vgdb1CipherSuite>,
+        cipher_suite: Option<Vkdb1CipherSuite>,
     ) -> Result<(), ClientError> {
         let mut factors = Vec::new();
         if let Some(pw) = passphrase
@@ -1127,7 +1127,7 @@ impl DesktopBackend {
         if self.local.is_some() || self.daemon_unlocked {
             self.wipe_local_session_and_caches();
         }
-        let client = LocalVaultClient::seal_plaintext_vgdb_with_options(
+        let client = LocalVaultClient::seal_plaintext_vkdb_with_options(
             path_ref,
             slot_id,
             &factors,
@@ -1223,7 +1223,7 @@ impl DesktopBackend {
     /// Generate a Litestream continuous replication YAML configuration for the active local DB.
     ///
     /// # Errors
-    /// Returns [`ClientError`] when FIPS/VGDB1 active, no local DB open, or invalid URL.
+    /// Returns [`ClientError`] when FIPS/VKDB1 active, no local DB open, or invalid URL.
     pub fn generate_litestream_config(&mut self, replica_url: &str) -> Result<String, ClientError> {
         if self.has_active_fips_session() {
             self.last_litestream_yaml = None;
@@ -1235,12 +1235,12 @@ impl DesktopBackend {
             .local_db_path
             .as_deref()
             .ok_or(ClientError::InvalidInput("no local vault database open"))?;
-        if self.has_active_vgdb1_container()
-            || Self::probe_container(db_path).is_ok_and(|p| p.is_vgdb1)
+        if self.has_active_vkdb1_container()
+            || Self::probe_container(db_path).is_ok_and(|p| p.is_vkdb1)
         {
             self.last_litestream_yaml = None;
             return Err(ClientError::InvalidInput(
-                "litestream is incompatible with VGDB1 encrypted containers",
+                "litestream is incompatible with VKDB1 encrypted containers",
             ));
         }
         if let Err(e) = validate_litestream_replica_url(replica_url) {
@@ -1273,13 +1273,13 @@ impl DesktopBackend {
         slug: Option<&str>,
         icon_id: Option<&str>,
         sort_order: i64,
-    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::GroupDto, ClientError> {
         // Built-in icon slugs have no seeded `vault_icon` rows (the client
         // exposes no built-in seeding API), so referencing one violates the
         // `vault_group.icon_id` FK and fails with Conflict. Omit built-in
         // slugs on group create (custom icons pass through) instead of
         // failing the whole create; see `update_group`/`set_group_icon`.
-        let icon_id = icon_id.filter(|i| !vaelguard_core::icon::is_builtin_icon(i));
+        let icon_id = icon_id.filter(|i| !vaelkeep_core::icon::is_builtin_icon(i));
         let dto = CreateGroupDto {
             id: None,
             parent_id,
@@ -1318,14 +1318,14 @@ impl DesktopBackend {
         &mut self,
         group_id: Id,
         mut dto: UpdateGroupDto,
-    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::GroupDto, ClientError> {
         // Built-in icon slugs would violate the `vault_group.icon_id` FK
         // (no seeded rows, no client seeding API): treat them as unchanged
         // so rename/move flows that carry a picker default never fail.
         if dto
             .icon_id
             .as_deref()
-            .is_some_and(vaelguard_core::icon::is_builtin_icon)
+            .is_some_and(vaelkeep_core::icon::is_builtin_icon)
         {
             dto.icon_id = None;
         }
@@ -1383,7 +1383,7 @@ impl DesktopBackend {
         group_id: Id,
         new_name: &str,
         expected_row_version: u64,
-    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::GroupDto, ClientError> {
         self.update_group(
             group_id,
             UpdateGroupDto {
@@ -1407,7 +1407,7 @@ impl DesktopBackend {
         group_id: Id,
         new_slug: &str,
         expected_row_version: u64,
-    ) -> Result<vaelguard_core::api::GroupDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::GroupDto, ClientError> {
         self.update_group(
             group_id,
             UpdateGroupDto {
@@ -1481,7 +1481,7 @@ impl DesktopBackend {
                     .reorder_groups(
                         vault_id,
                         parent_id,
-                        &vaelguard_core::api::ReorderRequest {
+                        &vaelkeep_core::api::ReorderRequest {
                             ordered_ids: ordered_ids.to_vec(),
                         },
                     )
@@ -1501,7 +1501,7 @@ impl DesktopBackend {
         icon_id: Option<&str>,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
-        if icon_id.is_some_and(vaelguard_core::icon::is_builtin_icon) {
+        if icon_id.is_some_and(vaelkeep_core::icon::is_builtin_icon) {
             return Err(ClientError::InvalidInput(
                 "built-in group icons cannot be persisted yet; import a custom icon",
             ));
@@ -1779,10 +1779,10 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // `age` VGA2 Export / Import & `.vgdb` Merge (Mark 2)
+    // `age` VKA2 Export / Import & `.vkdb` Merge (Mark 2)
     // -----------------------------------------------------------------------
 
-    /// Export the singleton vault to an `age`-encrypted `VGA2` archive at `out_path`.
+    /// Export the singleton vault to an `age`-encrypted `VKA2` archive at `out_path`.
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] in FIPS mode, or [`ClientError`].
@@ -1802,7 +1802,7 @@ impl DesktopBackend {
         client_export_vault_age(local, out_path, target, armored).await
     }
 
-    /// Decrypt an `age`-encrypted `VGA2` archive and merge it into the singleton vault.
+    /// Decrypt an `age`-encrypted `VKA2` archive and merge it into the singleton vault.
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] in FIPS mode, or [`ClientError`].
@@ -1825,12 +1825,12 @@ impl DesktopBackend {
         Ok(report)
     }
 
-    /// Unlock a source `.vgdb`, merge its singleton vault into the active local
-    /// `.vgdb` using `strategy`, and immediately lock/drop the source handle.
+    /// Unlock a source `.vkdb`, merge its singleton vault into the active local
+    /// `.vkdb` using `strategy`, and immediately lock/drop the source handle.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, source auth failure, or merge failure.
-    pub async fn merge_vgdb_file(
+    pub async fn merge_vkdb_file(
         &mut self,
         src_path: &Path,
         src_passphrase: Option<&SecretBytes>,
@@ -1842,7 +1842,7 @@ impl DesktopBackend {
         if self.local.is_none() {
             return Err(if self.daemon_unlocked {
                 ClientError::InvalidInput(
-                    "merging another .vgdb requires direct local unlock (not daemon-only mode)",
+                    "merging another .vkdb requires direct local unlock (not daemon-only mode)",
                 )
             } else {
                 ClientError::Locked
@@ -1856,12 +1856,12 @@ impl DesktopBackend {
         }
         if let Some(ref cur_path) = self.local_db_path {
             let src_canon = std::fs::canonicalize(src_path)
-                .map_err(|_| ClientError::Io("failed resolving source .vgdb path"))?;
+                .map_err(|_| ClientError::Io("failed resolving source .vkdb path"))?;
             let dst_canon = std::fs::canonicalize(cur_path)
-                .map_err(|_| ClientError::Io("failed resolving active .vgdb path"))?;
+                .map_err(|_| ClientError::Io("failed resolving active .vkdb path"))?;
             if src_canon == dst_canon {
                 return Err(ClientError::InvalidInput(
-                    "cannot merge a .vgdb database into itself",
+                    "cannot merge a .vkdb database into itself",
                 ));
             }
         }
@@ -1892,7 +1892,7 @@ impl DesktopBackend {
             dst.is_fips_mode(),
         )
         .await?;
-        let res = merge_vgdb_with_options(dst, &src, strategy, false).await;
+        let res = merge_vkdb_with_options(dst, &src, strategy, false).await;
         src.lock();
         let report = res?;
         self.last_merge_report = Some(report.clone());
@@ -1901,7 +1901,7 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Agent Policies & `vgc_*` Tokens (Local direct or daemon IPC)
+    // Agent Policies & `vkc_*` Tokens (Local direct or daemon IPC)
     // -----------------------------------------------------------------------
 
     /// Create or update an agent authorization policy in the active vault.
@@ -2034,7 +2034,7 @@ impl DesktopBackend {
         self.refresh_agent_state(vault_id).await
     }
 
-    /// Mint a show-once `vgc_*` agent bearer token bound to `policy_ids`.
+    /// Mint a show-once `vkc_*` agent bearer token bound to `policy_ids`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid policy IDs/label, or DB/daemon failure.
@@ -2093,7 +2093,7 @@ impl DesktopBackend {
         Ok(self.last_issued_agent_token.as_ref().expect("just set"))
     }
 
-    /// Revoke an active `vgc_*` agent bearer token.
+    /// Revoke an active `vkc_*` agent bearer token.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
@@ -2129,7 +2129,7 @@ impl DesktopBackend {
     }
 
     /// Set, refresh, or revoke (`0`) an ssh-agent lease on an unlocked local
-    /// `.vgdb` (`None` applies to all unlocked `.vgdb`s) via the daemon.
+    /// `.vkdb` (`None` applies to all unlocked `.vkdb`s) via the daemon.
     ///
     /// # Errors
     /// Returns [`ClientError`] if the daemon is disconnected or IPC fails.
@@ -2247,7 +2247,7 @@ impl DesktopBackend {
     // Remote Server Mode & Cloud Sync
     // -----------------------------------------------------------------------
 
-    /// Connect to a remote `vaelguard-server` using email and password (`session + CSRF`).
+    /// Connect to a remote `vaelkeep-server` using email and password (`session + CSRF`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if URL is invalid, credentials fail, or server is unreachable.
@@ -2262,7 +2262,7 @@ impl DesktopBackend {
         self.finish_remote_connect(client).await
     }
 
-    /// Connect to a remote `vaelguard-server` using a Bearer API key.
+    /// Connect to a remote `vaelkeep-server` using a Bearer API key.
     ///
     /// # Errors
     /// Returns [`ClientError`] if URL/API key is invalid or server rejects authentication.

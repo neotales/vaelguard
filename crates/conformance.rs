@@ -19,7 +19,7 @@ use std::sync::Arc;
 use neotales_dbapi::{Dialect, Pool};
 use sha2::{Digest, Sha256};
 use time::Duration;
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AttachmentKey, AuditOutcome, CertEncoding, CertificateBody, ChangeEntityKind,
     ChangeOp, CreateSecretRequest, EncryptionMode, EvalGrantRequest, FieldKey, FieldStorage,
     FieldTypeHint, GrantEffect, GrantPrincipalKind, GrantScopeKind, GroupPrefix, Id,
@@ -31,13 +31,13 @@ use vaelguard_core::{
     VaultAttachment, VaultAuditInput, VaultCapability, VaultCert, VaultChangeLog, VaultGrant,
     VaultGroup, VaultKey, VaultKeyEpoch, VaultKeySlot, VaultMember, VaultMemberGroup,
     VaultMemberShare, VaultScope, VaultSecret, VaultSecretField, VaultSecretTag, VaultSlug,
-    VaultStore, Vgpm2Codec, Vgpm2Payload, WrappedDekBody, floor_micros, slot_for_optional,
+    VaultStore, Vkpm2Codec, Vkpm2Payload, WrappedDekBody, floor_micros, slot_for_optional,
 };
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind as SealKeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+use vaelkeep_seal::{
+    ContextAad, HeaderExt, KeyKind as SealKeyKind, KeyMaterial, OpenLimits, SealConfig, VkEnvelope,
 };
-use vaelguard_store::ext::kek::{CaKeyRewrap, KekRewrap, KekRewrapError, WrappedResponseRewrap};
-use vaelguard_store::{DekEpochReseal, MAX_DEK_RESEAL_BATCH};
+use vaelkeep_store::ext::kek::{CaKeyRewrap, KekRewrap, KekRewrapError, WrappedResponseRewrap};
+use vaelkeep_store::{DekEpochReseal, MAX_DEK_RESEAL_BATCH};
 
 /// Deterministic synthetic test timestamp rounded to microsecond precision.
 pub fn ts(unix_secs: i64) -> Timestamp {
@@ -153,7 +153,7 @@ pub fn make_vault(ctx: &TestCtx, slug: &str, mode: EncryptionMode) -> Vault {
         slug: VaultSlug::parse(slug).expect("valid slug"),
         name: format!("Vault {slug}"),
         description: Some("Conformance fixture vault".to_owned()),
-        vault_kind: vaelguard_core::VaultKind::Personal,
+        vault_kind: vaelkeep_core::VaultKind::Personal,
         encryption_mode: mode,
         current_inner_key_id: ctx.epoch_id,
         current_outer_key_id: None,
@@ -195,7 +195,7 @@ fn seal_symmetric(
         dek_epoch: Some(epoch_num),
         ..HeaderExt::default()
     };
-    VgEnvelope::seal(
+    VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(dek),
         &ext,
@@ -206,7 +206,7 @@ fn seal_symmetric(
 }
 
 fn open_symmetric(dek: &KeyBytes, aad: &ContextAad, cipher: &[u8]) -> SecretBytes {
-    let (_hdr, pt) = VgEnvelope::open(
+    let (_hdr, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(dek),
         SealKeyKind::SymmetricKey,
         &OpenLimits::default(),
@@ -253,7 +253,7 @@ pub fn make_slot(
         slot_id: Some(slot_id),
         ..HeaderExt::default()
     };
-    let wrapped_key = VgEnvelope::seal(
+    let wrapped_key = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&ctx.kek),
         &ext,
@@ -280,11 +280,11 @@ pub fn make_slot(
     }
 }
 
-/// Seal a primary `value` cell (VGPM2 tag 1) under epoch 1.
+/// Seal a primary `value` cell (VKPM2 tag 1) under epoch 1.
 #[must_use]
 pub fn seal_value(ctx: &TestCtx, secret_id: Id, seal_id: Id, value: &[u8]) -> Vec<u8> {
     let encoded =
-        Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(value))).expect("encode");
+        Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(value))).expect("encode");
     let aad = ContextAad::secret_value(
         ctx.scope_id,
         ctx.vault_id,
@@ -316,16 +316,16 @@ pub fn open_value(ctx: &TestCtx, secret_id: Id, seal_id: Id, cipher: &[u8]) -> V
     )
     .expect("value aad");
     let pt = open_symmetric(&ctx.dek, &aad, cipher);
-    match Vgpm2Codec::decode(pt.expose()).expect("decode value") {
-        Vgpm2Payload::Value(bytes) => bytes.expose().to_vec(),
+    match Vkpm2Codec::decode(pt.expose()).expect("decode value") {
+        Vkpm2Payload::Value(bytes) => bytes.expose().to_vec(),
         _ => panic!("expected value payload"),
     }
 }
 
-/// Seal a `notes` cell (VGPM2 tag 2) under epoch 1.
+/// Seal a `notes` cell (VKPM2 tag 2) under epoch 1.
 #[must_use]
 pub fn seal_notes(ctx: &TestCtx, secret_id: Id, seal_id: Id, text: &str) -> Vec<u8> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new(text))).expect("encode");
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new(text))).expect("encode");
     let aad = ContextAad::secret_notes(
         ctx.scope_id,
         ctx.vault_id,
@@ -344,7 +344,7 @@ pub fn seal_notes(ctx: &TestCtx, secret_id: Id, seal_id: Id, text: &str) -> Vec<
     )
 }
 
-/// Seal one custom `field` cell (VGPM2 tag 3) under epoch 1.
+/// Seal one custom `field` cell (VKPM2 tag 3) under epoch 1.
 #[must_use]
 pub fn seal_field_text(
     ctx: &TestCtx,
@@ -353,7 +353,7 @@ pub fn seal_field_text(
     seal_id: Id,
     text: &str,
 ) -> Vec<u8> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Field(SecretText::new(text))).expect("encode");
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Field(SecretText::new(text))).expect("encode");
     let aad = ContextAad::secret_field(
         ctx.scope_id,
         ctx.vault_id,
@@ -393,13 +393,13 @@ pub fn open_field_text(
     )
     .expect("field aad");
     let pt = open_symmetric(&ctx.dek, &aad, cipher);
-    match Vgpm2Codec::decode(pt.expose()).expect("decode field") {
-        Vgpm2Payload::Field(text) => text.as_str().to_owned(),
+    match Vkpm2Codec::decode(pt.expose()).expect("decode field") {
+        Vkpm2Payload::Field(text) => text.as_str().to_owned(),
         _ => panic!("expected field payload"),
     }
 }
 
-/// Seal raw attachment bytes (VG01 attachment envelope, no VGPM2 framing).
+/// Seal raw attachment bytes (VK01 attachment envelope, no VKPM2 framing).
 #[must_use]
 pub fn seal_attachment(
     ctx: &TestCtx,
@@ -421,10 +421,10 @@ pub fn seal_attachment(
     seal_symmetric(&ctx.dek, ctx.epoch_id, ctx.epoch_num, &aad, plaintext)
 }
 
-/// Seal a standalone certificate cell (VGPM2 tag 4) under epoch 1.
+/// Seal a standalone certificate cell (VKPM2 tag 4) under epoch 1.
 #[must_use]
 pub fn seal_cert(ctx: &TestCtx, item_id: Id, seal_id: Id, body: CertificateBody) -> Vec<u8> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Certificate(body)).expect("encode cert");
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Certificate(body)).expect("encode cert");
     let aad = ContextAad::vault_cert(
         ctx.scope_id,
         ctx.vault_id,
@@ -443,10 +443,10 @@ pub fn seal_cert(ctx: &TestCtx, item_id: Id, seal_id: Id, body: CertificateBody)
     )
 }
 
-/// Seal a standalone key cell (VGPM2 tag 5) under epoch 1.
+/// Seal a standalone key cell (VKPM2 tag 5) under epoch 1.
 #[must_use]
 pub fn seal_key(ctx: &TestCtx, item_id: Id, seal_id: Id, body: KeyBody) -> Vec<u8> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(body)).expect("encode key");
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(body)).expect("encode key");
     let aad = ContextAad::vault_key(
         ctx.scope_id,
         ctx.vault_id,
@@ -472,7 +472,7 @@ pub fn fixture_sym_key_body() -> KeyBody {
         key_usage: KeyUsage::Symmetric,
         visibility: KeyVisibility::Private,
         algorithm: "symmetric-256".to_owned(),
-        format: KeyBodyFormat::Unified(vaelguard_core::UnifiedKeyMaterial {
+        format: KeyBodyFormat::Unified(vaelkeep_core::UnifiedKeyMaterial {
             key_kind: KeyKind::Symmetric256,
             public_key: None,
             private_key: Some(SecretBytes::from_slice(&[0x5Au8; 32])),
@@ -497,7 +497,7 @@ pub fn fixture_cert_body() -> CertificateBody {
 /// Seal arbitrary bytes under an explicit KEK (ext-store fixtures).
 #[must_use]
 pub fn seal_bytes(kek: &KeyBytes, aad: &ContextAad, plaintext: &[u8]) -> Vec<u8> {
-    VgEnvelope::seal(
+    VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(kek),
         &HeaderExt::default(),
@@ -1287,12 +1287,12 @@ async fn test_groups_and_secrets<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         vault_id: ctx.vault_id,
         secret_id: s1.id,
         address: None,
-        url: vaelguard_core::PatchField::Unchanged,
-        username: vaelguard_core::PatchField::Unchanged,
-        icon_id: vaelguard_core::PatchField::Unchanged,
+        url: vaelkeep_core::PatchField::Unchanged,
+        username: vaelkeep_core::PatchField::Unchanged,
+        icon_id: vaelkeep_core::PatchField::Unchanged,
         sort_order: Some(999_999),
         disabled: None,
-        expires_at: vaelguard_core::PatchField::Unchanged,
+        expires_at: vaelkeep_core::PatchField::Unchanged,
         expected_row_version: s1.row_version,
         now: ctx.plus(131),
         audit: None,
@@ -1462,7 +1462,7 @@ async fn test_templates<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
             .fields
             .iter()
             .any(|f| f.field_key.as_str() == "password"
-                && f.target == vaelguard_core::TemplateFieldTarget::Value)
+                && f.target == vaelkeep_core::TemplateFieldTarget::Value)
     );
     // Persisted value_rule round-trips through the DB: credit_card.exp
     // keeps DateMonthOnly and database.port keeps its integer range.
@@ -1477,7 +1477,7 @@ async fn test_templates<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
         .expect("credit_card exp field");
     assert_eq!(
         exp.value_rule,
-        Some(vaelguard_core::FieldValueRule::DateMonthOnly)
+        Some(vaelkeep_core::FieldValueRule::DateMonthOnly)
     );
     let database = store
         .get_template("database", 1)
@@ -1490,14 +1490,14 @@ async fn test_templates<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
         .expect("database port field");
     assert_eq!(
         port.value_rule,
-        Some(vaelguard_core::FieldValueRule::IntegerRange {
+        Some(vaelkeep_core::FieldValueRule::IntegerRange {
             min: 1,
             max: 65_535
         })
     );
 
     // Custom template publish under a custom_<32hex> type owned by the scope.
-    let mut custom = vaelguard_core::builtin_templates()
+    let mut custom = vaelkeep_core::builtin_templates()
         .into_iter()
         .find(|m| m.secret_type == "api_key")
         .expect("api_key builtin");
@@ -2016,7 +2016,7 @@ async fn test_attachments_history<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
     let seal_id = Id::now_v7();
     let plaintext = b"attachment-bytes-0123456789";
     let attachment = VaultAttachment {
-        meta: vaelguard_core::VaultAttachmentMeta {
+        meta: vaelkeep_core::VaultAttachmentMeta {
             vault_id: ctx.vault_id,
             secret_id: sid,
             attachment_id,
@@ -2027,7 +2027,7 @@ async fn test_attachments_history<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
             byte_len: u64::try_from(plaintext.len()).expect("len"),
             seal_id,
         },
-        blob: vaelguard_core::VaultAttachmentBlob {
+        blob: vaelkeep_core::VaultAttachmentBlob {
             vault_id: ctx.vault_id,
             secret_id: sid,
             attachment_id,
@@ -3085,7 +3085,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
             key_usage: KeyUsage::Symmetric,
             visibility: KeyVisibility::Private,
             algorithm: "symmetric-256".to_owned(),
-            format: KeyBodyFormat::Unified(vaelguard_core::UnifiedKeyMaterial {
+            format: KeyBodyFormat::Unified(vaelkeep_core::UnifiedKeyMaterial {
                 key_kind: KeyKind::Symmetric256,
                 public_key: None,
                 private_key: Some(SecretBytes::from_slice(&[0x5Au8; 32])),
@@ -3229,7 +3229,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
     let attachment_id = Id::now_v7();
     let att_seal = Id::now_v7();
     let attachment = VaultAttachment {
-        meta: vaelguard_core::VaultAttachmentMeta {
+        meta: vaelkeep_core::VaultAttachmentMeta {
             vault_id: ctx.vault_id,
             secret_id: sid,
             attachment_id,
@@ -3240,7 +3240,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
             byte_len: 5,
             seal_id: att_seal,
         },
-        blob: vaelguard_core::VaultAttachmentBlob {
+        blob: vaelkeep_core::VaultAttachmentBlob {
             vault_id: ctx.vault_id,
             secret_id: sid,
             attachment_id,
@@ -3335,7 +3335,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
         key_usage: KeyUsage::Symmetric,
         visibility: KeyVisibility::Private,
         algorithm: "symmetric-256".to_owned(),
-        format: KeyBodyFormat::Unified(vaelguard_core::UnifiedKeyMaterial {
+        format: KeyBodyFormat::Unified(vaelkeep_core::UnifiedKeyMaterial {
             key_kind: KeyKind::Symmetric256,
             public_key: None,
             private_key: Some(SecretBytes::from_slice(&[0x6Bu8; 32])),
@@ -3373,7 +3373,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
 
     // Replacement seals under epoch 2 (same seal_ids, fresh envelopes).
     let reseal_value = |seal_id: Id, value: &[u8]| {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(value)))
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(value)))
             .expect("encode");
         let aad = ContextAad::secret_value(ctx.scope_id, ctx.vault_id, sid, seal_id, epoch2_id, 2)
             .expect("value aad e2");
@@ -3418,7 +3418,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
     let reseal_cert = DekEpochReseal {
         seal_id: cert_seal,
         cipher: {
-            let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Certificate(fixture_cert_body()))
+            let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Certificate(fixture_cert_body()))
                 .expect("encode");
             let aad = ContextAad::vault_cert(
                 ctx.scope_id,
@@ -3438,7 +3438,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
         seal_id: key_seal,
         cipher: {
             let encoded =
-                Vgpm2Codec::encode(&Vgpm2Payload::Key(fixture_sym_key_body())).expect("encode");
+                Vkpm2Codec::encode(&Vkpm2Payload::Key(fixture_sym_key_body())).expect("encode");
             let aad =
                 ContextAad::vault_key(ctx.scope_id, ctx.vault_id, key_id, key_seal, epoch2_id, 2)
                     .expect("key aad e2");
@@ -3634,7 +3634,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
         .expect("create isolated secret");
     let iso_cell = {
         let encoded =
-            Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(b"iso-value")))
+            Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(b"iso-value")))
                 .expect("encode iso");
         let aad = ContextAad::secret_value(
             iso.scope_id,
@@ -3689,7 +3689,7 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
         .await
         .expect("create isolated secret 2");
     let iso_cell2 = {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(
             b"iso-value-2",
         )))
         .expect("encode iso 2");
@@ -3761,8 +3761,8 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
     )
     .expect("value aad e2");
     let pt = open_symmetric(&ctx.dek2, &aad, &v1.value_cipher);
-    match Vgpm2Codec::decode(pt.expose()).expect("decode resealed v1") {
-        Vgpm2Payload::Value(bytes) => assert_eq!(bytes.expose(), b"reseal-value-v1"),
+    match Vkpm2Codec::decode(pt.expose()).expect("decode resealed v1") {
+        Vkpm2Payload::Value(bytes) => assert_eq!(bytes.expose(), b"reseal-value-v1"),
         _ => panic!("expected value payload"),
     }
     let cert_after = store
@@ -3785,7 +3785,7 @@ fn seal_field_text_epoch2(
     epoch2_id: Id,
     text: &str,
 ) -> Vec<u8> {
-    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Field(SecretText::new(text))).expect("encode");
+    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Field(SecretText::new(text))).expect("encode");
     let aad = ContextAad::secret_field(
         ctx.scope_id,
         ctx.vault_id,
@@ -3806,11 +3806,11 @@ async fn test_ext_stores<S: VaultStore + Sync>(
     pool: &Arc<dyn Pool>,
     dialect: Dialect,
 ) {
-    use vaelguard_store::ext::access::AccessStore;
-    use vaelguard_store::ext::jit::{JitLease, JitRequest, JitStore, JitTarget};
-    use vaelguard_store::ext::pki::{PkiCa, PkiCert, PkiCrl, PkiRole, PkiStore, SshCa, SshRole};
-    use vaelguard_store::ext::remote::{KdbxBlob, RemoteBlobStore};
-    use vaelguard_store::ext::wrap::{WrappedResponse, WrappedResponseStore};
+    use vaelkeep_store::ext::access::AccessStore;
+    use vaelkeep_store::ext::jit::{JitLease, JitRequest, JitStore, JitTarget};
+    use vaelkeep_store::ext::pki::{PkiCa, PkiCert, PkiCrl, PkiRole, PkiStore, SshCa, SshRole};
+    use vaelkeep_store::ext::remote::{KdbxBlob, RemoteBlobStore};
+    use vaelkeep_store::ext::wrap::{WrappedResponse, WrappedResponseStore};
 
     // Local format handles reject every ext operation before touching the DB.
     let local_access =
@@ -3847,22 +3847,22 @@ async fn test_ext_stores<S: VaultStore + Sync>(
 
     // --- access -------------------------------------------------------------
     let admin_id = ctx.owner_id;
-    let principal = vaelguard_access::Principal {
+    let principal = vaelkeep_access::Principal {
         scope_id: ctx.scope_id,
-        kind: vaelguard_access::PrincipalKind::User,
+        kind: vaelkeep_access::PrincipalKind::User,
         id: admin_id,
         group_ids: vec![],
         external_group_names: vec![],
         token_id: None,
     };
-    let document = vaelguard_access::PolicyDocument {
+    let document = vaelkeep_access::PolicyDocument {
         version: 1,
-        rules: vec![vaelguard_access::PolicyRule {
-            effect: vaelguard_access::Effect::Allow,
+        rules: vec![vaelkeep_access::PolicyRule {
+            effect: vaelkeep_access::Effect::Allow,
             targets: vec!["*".to_owned()],
-            kinds: vec![vaelguard_access::AccessKind::Any],
-            capabilities: vec![vaelguard_access::AccessCapability::Admin],
-            ..vaelguard_access::PolicyRule::default()
+            kinds: vec![vaelkeep_access::AccessKind::Any],
+            capabilities: vec![vaelkeep_access::AccessCapability::Admin],
+            ..vaelkeep_access::PolicyRule::default()
         }],
     }
     .canonical_json()
@@ -3870,7 +3870,7 @@ async fn test_ext_stores<S: VaultStore + Sync>(
     let policy_id = Id::now_v7();
     let binding_id = Id::now_v7();
     let access = AccessStore::new(Arc::clone(pool), dialect);
-    let record = vaelguard_access::AccessPolicyRecord {
+    let record = vaelkeep_access::AccessPolicyRecord {
         id: policy_id,
         scope_id: ctx.scope_id,
         name: "admin-policy".to_owned(),
@@ -3885,11 +3885,11 @@ async fn test_ext_stores<S: VaultStore + Sync>(
         revoked_at: None,
         row_version: 0,
     };
-    let binding = vaelguard_access::AccessPolicyBindingRecord {
+    let binding = vaelkeep_access::AccessPolicyBindingRecord {
         id: binding_id,
         scope_id: ctx.scope_id,
         policy_id,
-        principal_kind: vaelguard_access::PrincipalKind::User,
+        principal_kind: vaelkeep_access::PrincipalKind::User,
         principal_id: Some(admin_id),
         external_name: None,
         created_at: ctx.now,
@@ -4111,7 +4111,7 @@ async fn test_ext_stores<S: VaultStore + Sync>(
         .expect("create ssh role");
     let signed = pki
         .sign_ssh(ctx.scope_id, ssh_ca_id, ssh_role_id, 0, |serial| {
-            Ok(vaelguard_store::ext::pki::SshCert {
+            Ok(vaelkeep_store::ext::pki::SshCert {
                 id: Id::now_v7(),
                 scope_id: ctx.scope_id,
                 ca_id: ssh_ca_id,
@@ -4301,7 +4301,7 @@ async fn test_ext_stores<S: VaultStore + Sync>(
     let row = WrappedResponse {
         id: wrap_id,
         scope_id: ctx.scope_id,
-        token_digest: sha256(b"vgw_fixture_token_digest_material_0123456789"),
+        token_digest: sha256(b"vkw_fixture_token_digest_material_0123456789"),
         kek_id: "fixture-kek-v1".to_owned(),
         payload_cipher: payload_cipher.clone(),
         created_by_kind: "user".to_owned(),
@@ -4353,9 +4353,9 @@ async fn test_kek_rewrap<S: ResealKekStore>(
     pool: &Arc<dyn Pool>,
     dialect: Dialect,
 ) {
-    use vaelguard_store::ext::pki::{PkiCa, PkiStore, SshCa};
-    use vaelguard_store::ext::remote::{KdbxBlob, RemoteBlobStore};
-    use vaelguard_store::ext::wrap::{WrappedResponse, WrappedResponseStore};
+    use vaelkeep_store::ext::pki::{PkiCa, PkiStore, SshCa};
+    use vaelkeep_store::ext::remote::{KdbxBlob, RemoteBlobStore};
+    use vaelkeep_store::ext::wrap::{WrappedResponse, WrappedResponseStore};
 
     store.kek_barrier().await.expect("kek recovery barrier");
 
@@ -4383,7 +4383,7 @@ async fn test_kek_rewrap<S: ResealKekStore>(
     wrap.insert_wrapped(&WrappedResponse {
         id: fresh_wrap_id,
         scope_id: ctx.scope_id,
-        token_digest: sha256(b"vgw_kek_rewrap_fixture_token_digest_0123456789"),
+        token_digest: sha256(b"vkw_kek_rewrap_fixture_token_digest_0123456789"),
         kek_id: "fixture-kek-v1".to_owned(),
         payload_cipher: seal_bytes(
             &ctx.kek,

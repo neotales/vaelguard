@@ -10,12 +10,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, PrincipalKind};
-use vaelguard_remote::{
+use vaelkeep_core::{Id, KeyBytes, PrincipalKind};
+use vaelkeep_remote::{
     KdbxBundle, KdbxCredentialsInput, KdbxEntry, SecretBytes, export_bytes, import_bytes,
     server_limits,
 };
-use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
+use vaelkeep_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
 
 // On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
 fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
@@ -279,7 +279,7 @@ async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisi
             db.execute_async(
                 &sql,
                 neotales_dbapi::QueryOptions::new()
-                    .bind_all(&[vaelguard_store::params::bytes(cipher)])
+                    .bind_all(&[vaelkeep_store::params::bytes(cipher)])
                     .indexed([]),
             )
             .await
@@ -299,8 +299,8 @@ async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisi
             db.execute_async(
                 "UPDATE vault_kdbx_blob SET blob_cipher = ?1, passphrase_cipher = ?2, keyfile_cipher = NULL WHERE backend_name = 'database'",
                 neotales_dbapi::QueryOptions::new().bind_all(&[
-                    vaelguard_store::params::bytes(&row.blob_cipher),
-                    vaelguard_store::params::bytes(&row.passphrase_cipher),
+                    vaelkeep_store::params::bytes(&row.blob_cipher),
+                    vaelkeep_store::params::bytes(&row.passphrase_cipher),
                 ]).indexed([]),
             ).await.unwrap();
         }
@@ -563,7 +563,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
     large_entry.id = *Id::now_v7().as_bytes();
     large_entry
         .attachments
-        .push(vaelguard_remote::KdbxAttachment {
+        .push(vaelkeep_remote::KdbxAttachment {
             name: "public-random-fixture".into(),
             bytes: SecretBytes::from_slice(&attachment),
         });
@@ -779,7 +779,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
         .get(built.vault_state.scope_id, "database")
         .await
         .unwrap();
-    assert!(row.blob_cipher.starts_with(b"VG01"));
+    assert!(row.blob_cipher.starts_with(b"VK01"));
     assert_ne!(row.blob_cipher, data);
     assert!(
         !row.blob_cipher
@@ -968,7 +968,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
 
 struct CountedBackend(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 #[async_trait::async_trait]
-impl vaelguard_server::ExternalSecretBackend for CountedBackend {
+impl vaelkeep_server::ExternalSecretBackend for CountedBackend {
     fn name(&self) -> &'static str {
         "counted"
     }
@@ -979,7 +979,7 @@ impl vaelguard_server::ExternalSecretBackend for CountedBackend {
         &self,
         _path: &str,
         _field: Option<&str>,
-    ) -> Result<zeroize::Zeroizing<String>, vaelguard_server::BackendError> {
+    ) -> Result<zeroize::Zeroizing<String>, vaelkeep_server::BackendError> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(zeroize::Zeroizing::new("public-test-fixture".into()))
     }
@@ -1003,8 +1003,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x"}),
             StatusCode::FORBIDDEN,
         )
         .await;
@@ -1014,8 +1014,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     let resolved = admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x"}),
             StatusCode::OK,
         )
         .await;
@@ -1028,8 +1028,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x#attachment:manifest"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x#attachment:manifest"}),
             StatusCode::FORBIDDEN,
         )
         .await;
@@ -1049,8 +1049,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     let unsupported = admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x#attachment:manifest"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x#attachment:manifest"}),
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -1069,8 +1069,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x"}),
             StatusCode::FORBIDDEN,
         )
         .await;
@@ -1080,8 +1080,8 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
     admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://~counted/x#attachment:manifest"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://~counted/x#attachment:manifest"}),
             StatusCode::BAD_REQUEST,
         )
         .await;
@@ -1109,8 +1109,8 @@ async fn remote_omitted_selector_blocked_by_value_field_deny() {
     let resolved = admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri": "vg://~counted/x"}),
+            "/api/v1/vk/resolve",
+            json!({"uri": "vk://~counted/x"}),
             StatusCode::OK,
         )
         .await;
@@ -1125,11 +1125,11 @@ async fn remote_omitted_selector_blocked_by_value_field_deny() {
             "entry_ids":["x"],"path_patterns":[],"kinds":["secret"],"capabilities":["reveal"],
             "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":["value"],"field_ids":[]}]}}),
         StatusCode::CREATED).await;
-    for uri in ["vg://~counted/x", "vg://~counted/x#value"] {
+    for uri in ["vk://~counted/x", "vk://~counted/x#value"] {
         let denied = admin
             .req(
                 Method::POST,
-                "/api/v1/vg/resolve",
+                "/api/v1/vk/resolve",
                 json!({"uri": uri}),
                 StatusCode::FORBIDDEN,
             )
@@ -1179,15 +1179,15 @@ async fn kdbx_ambiguous_aliases_rejected_pre_dispatch() {
     // Ambiguous entry-type-dependent aliases are rejected with 400
     // `unsupported_selector` from pure canonicalization, pre-dispatch.
     for uri in [
-        "vg://~database/x#password",
-        "vg://~database/x#csv",
-        "vg://~database/x#private_key",
-        "vg://~database/x#user",
+        "vk://~database/x#password",
+        "vk://~database/x#csv",
+        "vk://~database/x#private_key",
+        "vk://~database/x#user",
     ] {
         let rejected = admin
             .req(
                 Method::POST,
-                "/api/v1/vg/resolve",
+                "/api/v1/vk/resolve",
                 json!({"uri": uri}),
                 StatusCode::BAD_REQUEST,
             )
@@ -1201,8 +1201,8 @@ async fn kdbx_ambiguous_aliases_rejected_pre_dispatch() {
     let resolved = admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri": "vg://~database/x#value"}),
+            "/api/v1/vk/resolve",
+            json!({"uri": "vk://~database/x#value"}),
             StatusCode::OK,
         )
         .await;
@@ -1211,8 +1211,8 @@ async fn kdbx_ambiguous_aliases_rejected_pre_dispatch() {
     let omitted = admin
         .req(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri": "vg://~database/x"}),
+            "/api/v1/vk/resolve",
+            json!({"uri": "vk://~database/x"}),
             StatusCode::OK,
         )
         .await;

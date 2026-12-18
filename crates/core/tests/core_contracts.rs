@@ -1,39 +1,39 @@
-//! Integration contract tests for the Mark 2 `vaelguard-core` surface.
+//! Integration contract tests for the Mark 2 `vaelkeep-core` surface.
 
-use vaelguard_core::{
+use vaelkeep_core::{
     AgentPolicyMatcher, FieldStorage, FieldTypeHint, FieldValueRule, Id, KeyBytes, PatchField,
     PrincipalKeyBackupBody, ROOT_UUID, SecretAddressWrite, SecretBytes, SecretFieldUpdateDto,
     SecretKey, SecretTemplateManifest, StoreError, TemplateDto, TemplateError, UpdateCertDto,
-    UpdateSecretDto, VaultSecretTag, VgAuthority, VgSelector, VgUri, Vgpm2Codec, Vgpm2Payload,
+    UpdateSecretDto, VaultSecretTag, VkAuthority, VkSelector, VkUri, Vkpm2Codec, Vkpm2Payload,
     WireSecretText, WrappedDekBody, WrappedLocalMkBody, builtin_templates, resolve_selector,
     slot_for_optional, validate_field_value, validate_icon_id, validate_plaintext_url,
-    validate_template_manifest, vgpm2_tag,
+    validate_template_manifest, vkpm2_tag,
 };
 
 #[test]
 fn mark2_uri_contracts() {
     for raw in [
-        "vg://vault/key",
-        "vg://~mount/key",
-        "vg://vault/key#field",
-        "vg://vault/key#attachment:blob",
+        "vk://vault/key",
+        "vk://~mount/key",
+        "vk://vault/key#field",
+        "vk://vault/key#attachment:blob",
     ] {
-        let uri = VgUri::parse(raw).unwrap();
-        assert_eq!(VgUri::parse(uri.as_str()).unwrap(), uri);
+        let uri = VkUri::parse(raw).unwrap();
+        assert_eq!(VkUri::parse(uri.as_str()).unwrap(), uri);
     }
-    let encoded = VgUri::parse("vg://vault/a%20b#field").unwrap();
-    assert_eq!(encoded.to_string(), "vg://vault/a%20b#field");
-    let unicode = VgUri::parse("vg://vault/caf%C3%A9").unwrap();
-    assert_eq!(unicode.to_string(), "vg://vault/caf%C3%A9");
-    assert!(VgUri::parse("vg://vault/e%CC%81").is_err());
-    assert!(VgUri::parse(&format!("vg://vault/{}", "x".repeat(4096))).is_err());
+    let encoded = VkUri::parse("vk://vault/a%20b#field").unwrap();
+    assert_eq!(encoded.to_string(), "vk://vault/a%20b#field");
+    let unicode = VkUri::parse("vk://vault/caf%C3%A9").unwrap();
+    assert_eq!(unicode.to_string(), "vk://vault/caf%C3%A9");
+    assert!(VkUri::parse("vk://vault/e%CC%81").is_err());
+    assert!(VkUri::parse(&format!("vk://vault/{}", "x".repeat(4096))).is_err());
     assert_eq!(
-        VgUri::parse("vg://user@vault/key").unwrap_err(),
-        vaelguard_core::UriError::InvalidSlug
+        VkUri::parse("vk://user@vault/key").unwrap_err(),
+        vaelkeep_core::UriError::InvalidSlug
     );
     assert_eq!(
         validate_plaintext_url("https://user:pw@example.test/x"),
-        Err(vaelguard_core::UriError::InvalidOrigin)
+        Err(vaelkeep_core::UriError::InvalidOrigin)
     );
     assert_eq!(
         validate_plaintext_url("HTTPS://EXAMPLE.TEST:443/x")
@@ -45,54 +45,54 @@ fn mark2_uri_contracts() {
 }
 
 #[test]
-fn vgpm2_tags_and_frame_rejection_contracts() {
+fn vkpm2_tags_and_frame_rejection_contracts() {
     let payloads = [
-        Vgpm2Payload::Value(SecretBytes::from_slice(b"value")),
-        Vgpm2Payload::Notes(vaelguard_core::SecretText::new("notes")),
-        Vgpm2Payload::Field(vaelguard_core::SecretText::new("field")),
-        Vgpm2Payload::Certificate(vaelguard_core::CertificateBody {
-            encoding: vaelguard_core::CertEncoding::Der,
+        Vkpm2Payload::Value(SecretBytes::from_slice(b"value")),
+        Vkpm2Payload::Notes(vaelkeep_core::SecretText::new("notes")),
+        Vkpm2Payload::Field(vaelkeep_core::SecretText::new("field")),
+        Vkpm2Payload::Certificate(vaelkeep_core::CertificateBody {
+            encoding: vaelkeep_core::CertEncoding::Der,
             leaf: vec![
                 0x30, 0x09, 0x30, 0x01, 0x00, 0x30, 0x01, 0x00, 0x03, 0x01, 0x00,
             ],
             chain: vec![],
         }),
-        Vgpm2Payload::Key(vaelguard_core::KeyBody {
-            key_usage: vaelguard_core::KeyUsage::Symmetric,
-            visibility: vaelguard_core::KeyVisibility::Private,
+        Vkpm2Payload::Key(vaelkeep_core::KeyBody {
+            key_usage: vaelkeep_core::KeyUsage::Symmetric,
+            visibility: vaelkeep_core::KeyVisibility::Private,
             algorithm: "aes256".into(),
-            format: vaelguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(&[7; 32])),
+            format: vaelkeep_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(&[7; 32])),
         }),
     ];
     for (i, payload) in payloads.iter().enumerate() {
         let tag = u8::try_from(i + 1).unwrap();
         assert_eq!(payload.tag(), tag);
-        let encoded = Vgpm2Codec::encode(payload).unwrap();
+        let encoded = Vkpm2Codec::encode(payload).unwrap();
         assert_eq!(encoded.expose()[6], tag);
-        assert_eq!(Vgpm2Codec::decode(encoded.expose()).unwrap().tag(), tag);
+        assert_eq!(Vkpm2Codec::decode(encoded.expose()).unwrap().tag(), tag);
         assert_eq!(
-            Vgpm2Codec::decode_expected(encoded.expose(), tag)
+            Vkpm2Codec::decode_expected(encoded.expose(), tag)
                 .unwrap()
                 .tag(),
             tag
         );
     }
-    assert_eq!(vgpm2_tag::VALUE, 1);
+    assert_eq!(vkpm2_tag::VALUE, 1);
     for old_version in 1..=3 {
-        assert!(Vgpm2Codec::decode(&[old_version, 0, 0]).is_err());
+        assert!(Vkpm2Codec::decode(&[old_version, 0, 0]).is_err());
     }
-    let frame = Vgpm2Codec::encode(&payloads[0]).unwrap();
-    assert!(Vgpm2Codec::decode(&frame.expose()[..7]).is_err());
+    let frame = Vkpm2Codec::encode(&payloads[0]).unwrap();
+    assert!(Vkpm2Codec::decode(&frame.expose()[..7]).is_err());
     let mut trailing = frame.expose().to_vec();
     trailing.push(0);
-    assert!(Vgpm2Codec::decode(&trailing).is_err());
-    assert!(Vgpm2Codec::decode_expected(frame.expose(), vgpm2_tag::NOTES).is_err());
-    let mut oversized = vaelguard_core::VGPM2_MAGIC.to_vec();
-    oversized.extend_from_slice(&[vaelguard_core::VGPM2_VERSION, vgpm2_tag::VALUE]);
+    assert!(Vkpm2Codec::decode(&trailing).is_err());
+    assert!(Vkpm2Codec::decode_expected(frame.expose(), vkpm2_tag::NOTES).is_err());
+    let mut oversized = vaelkeep_core::VKPM2_MAGIC.to_vec();
+    oversized.extend_from_slice(&[vaelkeep_core::VKPM2_VERSION, vkpm2_tag::VALUE]);
     oversized.extend_from_slice(&65_537u32.to_le_bytes());
-    assert!(Vgpm2Codec::decode(&oversized).is_err());
+    assert!(Vkpm2Codec::decode(&oversized).is_err());
     let local = WrappedLocalMkBody {
-        local_mk: vaelguard_core::KeyBytes::new([1; 32]),
+        local_mk: vaelkeep_core::KeyBytes::new([1; 32]),
     };
     assert_eq!(
         WrappedLocalMkBody::decode(local.encode().expose())
@@ -101,15 +101,15 @@ fn vgpm2_tags_and_frame_rejection_contracts() {
         local.local_mk
     );
     let dek = WrappedDekBody {
-        dek: vaelguard_core::KeyBytes::new([3; 32]),
+        dek: vaelkeep_core::KeyBytes::new([3; 32]),
     };
     assert_eq!(
         WrappedDekBody::decode(dek.encode().expose()).unwrap().dek,
         dek.dek
     );
     let backup = PrincipalKeyBackupBody {
-        identity_sk: vaelguard_core::KeyBytes::new([4; 32]),
-        encryption_sk: vaelguard_core::KeyBytes::new([5; 32]),
+        identity_sk: vaelkeep_core::KeyBytes::new([4; 32]),
+        encryption_sk: vaelkeep_core::KeyBytes::new([5; 32]),
     };
     assert_eq!(
         PrincipalKeyBackupBody::decode(backup.encode().expose())
@@ -145,20 +145,20 @@ fn template_catalog_validation_and_selectors() {
     assert_eq!(
         resolve_selector(
             &builtins[0],
-            Some(&VgSelector::parse("value").unwrap()),
+            Some(&VkSelector::parse("value").unwrap()),
             &[]
         )
         .unwrap(),
-        vaelguard_core::CanonicalSelector::Value
+        vaelkeep_core::CanonicalSelector::Value
     );
     assert_eq!(
         resolve_selector(
             &builtins[0],
-            Some(&VgSelector::parse("password").unwrap()),
+            Some(&VkSelector::parse("password").unwrap()),
             &[]
         )
         .unwrap(),
-        vaelguard_core::CanonicalSelector::Value
+        vaelkeep_core::CanonicalSelector::Value
     );
     assert_eq!(
         validate_field_value(FieldTypeHint::Date, "2024-02-29", false),
@@ -201,7 +201,7 @@ fn core_domain_security_contracts() {
     assert!(validate_icon_id("../bad").is_err());
     assert!(!format!("{:?}", SecretBytes::from_slice(b"private-value")).contains("private-value"));
     assert!(!format!("{:?}", StoreError::Invalid).contains("private-value"));
-    let _authority = VgAuthority::parse("vault").unwrap();
+    let _authority = VkAuthority::parse("vault").unwrap();
 }
 
 #[test]

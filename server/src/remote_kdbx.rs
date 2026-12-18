@@ -2,13 +2,13 @@
 use crate::vault_state::VaultServerState;
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use vaelguard_core::{Id, KeyBytes, StoreError};
-use vaelguard_remote::kdbx_store::{KdbxSnapshot, KdbxStorage};
-use vaelguard_remote::{KdbxCredentialsInput, MAX_OBJECT_BYTES, RemoteError};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+use vaelkeep_core::{Id, KeyBytes, StoreError};
+use vaelkeep_remote::kdbx_store::{KdbxSnapshot, KdbxStorage};
+use vaelkeep_remote::{KdbxCredentialsInput, MAX_OBJECT_BYTES, RemoteError};
+use vaelkeep_seal::{
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VkEnvelope,
 };
-use vaelguard_store::ext::remote::KdbxBlob;
+use vaelkeep_store::ext::remote::KdbxBlob;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -40,7 +40,7 @@ fn seal(
     let mut config = SealConfig::attachment_default();
     config.max_plaintext_len = MAX_OBJECT_BYTES;
     config.max_envelope_bytes = MAX_OBJECT_BYTES;
-    VgEnvelope::seal(
+    VkEnvelope::seal(
         &config,
         KeyMaterial::Symmetric(key),
         // The row carries the KEK label (as CA rows do). Keep the historical
@@ -63,7 +63,7 @@ fn open(
     }
     let aad = ContextAad::kdbx_blob(b.scope_id, &b.backend_name, b.row_version, purpose)
         .map_err(|_| RemoteError::Invalid)?;
-    let (header, plain) = VgEnvelope::open(
+    let (header, plain) = VkEnvelope::open(
         KeyMaterial::Symmetric(key),
         KeyKind::SymmetricKey,
         &OpenLimits::for_attachment(),
@@ -142,7 +142,7 @@ impl DatabaseKdbxStorage {
             .map(|b| seal(key, self.scope, &self.backend, version, "keyfile", b))
             .transpose()?;
         let now =
-            vaelguard_core::floor_micros(time::OffsetDateTime::now_utc()).map_err(store_error)?;
+            vaelkeep_core::floor_micros(time::OffsetDateTime::now_utc()).map_err(store_error)?;
         Ok(KdbxBlob {
             id,
             scope_id: self.scope,

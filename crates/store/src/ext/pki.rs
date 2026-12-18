@@ -10,7 +10,7 @@ use neotales_dbapi::query::prelude::{Expr, Insert, Query, Select, Update, col};
 use neotales_dbapi::{DbType, Dialect, Pool, QueryOptions, Row, RowLimit, TxOptions, Value};
 use serde::{Serialize, Serializer};
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
+use vaelkeep_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 
 trait Field: Sized {
     fn bind(&self) -> Result<Expr, StoreError>;
@@ -87,7 +87,7 @@ fn u64_p(v: u64) -> Result<Expr, StoreError> {
 }
 fn ts_p(v: Timestamp) -> Result<Expr, StoreError> {
     Ok(Expr::Param(Value::I64(
-        vaelguard_core::timestamp_to_unix_micros(v)?,
+        vaelkeep_core::timestamp_to_unix_micros(v)?,
     )))
 }
 fn opt_id(v: Option<Id>) -> Expr {
@@ -168,7 +168,7 @@ macro_rules! record {
     };
 }
 fn envelope(v: &[u8]) -> bool {
-    (73..=65536).contains(&v.len()) && v.starts_with(b"VG01")
+    (73..=65536).contains(&v.len()) && v.starts_with(b"VK01")
 }
 fn name(v: &str) -> bool {
     !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control)
@@ -178,7 +178,7 @@ fn json(v: &str) -> bool {
 }
 fn serialize_ts<S: Serializer>(value: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(
-        &vaelguard_core::format_rfc3339_micros(*value).map_err(serde::ser::Error::custom)?,
+        &vaelkeep_core::format_rfc3339_micros(*value).map_err(serde::ser::Error::custom)?,
     )
 }
 // Serde's serialize_with callback borrows the complete field type.
@@ -189,7 +189,7 @@ fn serialize_opt_ts<S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match value {
         Some(value) => serializer.serialize_some(
-            &vaelguard_core::format_rfc3339_micros(*value).map_err(serde::ser::Error::custom)?,
+            &vaelkeep_core::format_rfc3339_micros(*value).map_err(serde::ser::Error::custom)?,
         ),
         None => serializer.serialize_none(),
     }
@@ -749,7 +749,7 @@ impl PkiStore {
             .await
             .map_err(map_db_error)?;
         lock(&mut *tx).await?;
-        let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
+        let now = vaelkeep_core::floor_micros(Timestamp::now_utc())?;
         let q = Select::from_table(PkiCrl::TABLE)
             .select_all()
             .where_eq("scope_id", id(scope_id))
@@ -824,7 +824,7 @@ impl PkiStore {
             .await
             .map_err(map_db_error)?;
         lock(&mut *tx).await?;
-        let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
+        let now = vaelkeep_core::floor_micros(Timestamp::now_utc())?;
         let q = Update::table(PkiCert::TABLE)
             .set("status", "revoked")
             .set("revoked_at", ts_p(now)?)

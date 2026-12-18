@@ -1,11 +1,11 @@
-//! `vaelguard server`, `api-key`, and `role` remote command handlers.
+//! `vaelkeep server`, `api-key`, and `role` remote command handlers.
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard_client::ClientError;
-use vaelguard_core::Id;
-use vaelguard_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeDto};
+use vaelkeep::error::CliError;
+use vaelkeep_client::ClientError;
+use vaelkeep_core::Id;
+use vaelkeep_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeDto};
 
 use crate::commands::connect_remote;
 use crate::factors::{
@@ -37,7 +37,7 @@ struct RoleChangeOut {
     assigned: bool,
 }
 
-/// Handle `vaelguard server <subcommand>`.
+/// Handle `vaelkeep server <subcommand>`.
 pub async fn handle_server(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -201,7 +201,7 @@ async fn handle_server_login(
     })
 }
 
-/// Handle `vaelguard api-key <subcommand>`.
+/// Handle `vaelkeep api-key <subcommand>`.
 pub async fn handle_api_key(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -273,7 +273,7 @@ pub async fn handle_api_key(
     }
 }
 
-/// Handle `vaelguard role <subcommand>`.
+/// Handle `vaelkeep role <subcommand>`.
 pub async fn handle_role(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let client = connect_remote(root, true)?;
     match sub.subcommand() {

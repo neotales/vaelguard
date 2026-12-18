@@ -16,21 +16,21 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
-use vaelguard_core::{
+use vaelkeep_core::{
     Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreFormat, VaultStore,
     validate_local_factor_hint_json,
 };
-use vaelguard_seal::{
-    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1FactorHint,
-    Vgdb1Header, Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
+use vaelkeep_seal::{
+    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vkdb1FactorHint,
+    Vkdb1Header, Vkdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
 };
-use vaelguard_store::sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
+use vaelkeep_store::sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
-use crate::local::{LocalVaultClient, MAX_UNPINNED_KDF_TRIALS, ensure_existing_regular_vgdb};
-use crate::vgdb1_io::{
-    DetectedContainer, read_vgdb1_bytes_locked, read_vgdb1_header_unverified,
+use crate::local::{LocalVaultClient, MAX_UNPINNED_KDF_TRIALS, ensure_existing_regular_vkdb};
+use crate::vkdb1_io::{
+    DetectedContainer, read_vkdb1_bytes_locked, read_vkdb1_header_unverified,
     sniff_container_format,
 };
 
@@ -320,7 +320,7 @@ impl Fido2PrfProvider for SoftwareFido2Provider {
             ));
         }
         let mut hasher = Sha256::new();
-        hasher.update(b"vaelguard-sw-fido2-prf-v1\0");
+        hasher.update(b"vaelkeep-sw-fido2-prf-v1\0");
         hasher.update(self.secret.expose());
         let cred_len = u32::try_from(credential_id.len())
             .map_err(|_| ClientError::InvalidInput("invalid fido2 credential_id length"))?;
@@ -535,9 +535,9 @@ fn is_safe_executable(path: &Path) -> bool {
 /// Purpose namespace for OS keyring storage, strictly keyed by `(db_id, slot_id, purpose)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyringPurpose {
-    /// 32-byte `OsKeyring` composite unlock factor (`service = "vaelguard.factor"`).
+    /// 32-byte `OsKeyring` composite unlock factor (`service = "vaelkeep.factor"`).
     Factor,
-    /// Opt-in unlock password cache (`service = "vaelguard.unlock"`).
+    /// Opt-in unlock password cache (`service = "vaelkeep.unlock"`).
     UnlockPassword,
 }
 
@@ -546,8 +546,8 @@ impl KeyringPurpose {
     #[must_use]
     pub const fn service_name(self) -> &'static str {
         match self {
-            Self::Factor => "vaelguard.factor",
-            Self::UnlockPassword => "vaelguard.unlock",
+            Self::Factor => "vaelkeep.factor",
+            Self::UnlockPassword => "vaelkeep.unlock",
         }
     }
 }
@@ -1129,7 +1129,7 @@ pub struct UnlockSlotHint {
 }
 
 /// Phase-1 discovery: inspect active unlock slots and hardware/keyring hints in `path` without
-/// deriving `local_mk` (supports both `VGDB1` headers and legacy plaintext SQLite databases).
+/// deriving `local_mk` (supports both `VKDB1` headers and legacy plaintext SQLite databases).
 ///
 /// # Errors
 /// Returns [`ClientError`] on database open/read errors or corrupt slot manifests.
@@ -1144,7 +1144,7 @@ pub async fn list_unlock_slot_hints(
 ///
 /// # Errors
 /// Returns [`ClientError::FipsDisallowed`] when `require_fips == true` on a plaintext SQLite or
-/// non-FIPS `VGDB1` container, or [`ClientError`] on read/decode errors.
+/// non-FIPS `VKDB1` container, or [`ClientError`] on read/decode errors.
 pub async fn list_unlock_slot_hints_with_options(
     path: impl AsRef<Path>,
     litestream_managed: bool,
@@ -1159,7 +1159,7 @@ pub async fn list_unlock_slot_hints_with_options(
         }
         return list_unlock_slot_hints_plain(path_ref, litestream_managed).await;
     }
-    ensure_existing_regular_vgdb(path_ref)?;
+    ensure_existing_regular_vkdb(path_ref)?;
     match sniff_container_format(path_ref)? {
         DetectedContainer::PlainSqlite => {
             if require_fips {
@@ -1169,17 +1169,17 @@ pub async fn list_unlock_slot_hints_with_options(
             }
             list_unlock_slot_hints_plain(path_ref, litestream_managed).await
         }
-        DetectedContainer::Vgdb1 => {
+        DetectedContainer::Vkdb1 => {
             let owned = path_ref.to_path_buf();
-            let header = tokio::task::spawn_blocking(move || read_vgdb1_header_unverified(&owned))
+            let header = tokio::task::spawn_blocking(move || read_vkdb1_header_unverified(&owned))
                 .await
-                .map_err(|_| ClientError::Io("VGDB1 header read task failed"))??;
+                .map_err(|_| ClientError::Io("VKDB1 header read task failed"))??;
             if require_fips && !header.fips_mode() {
                 return Err(ClientError::FipsDisallowed(
-                    "non-FIPS VGDB1 container refused under --fips",
+                    "non-FIPS VKDB1 container refused under --fips",
                 ));
             }
-            list_unlock_slot_hints_from_vgdb1_header(&header)
+            list_unlock_slot_hints_from_vkdb1_header(&header)
         }
     }
 }
@@ -1207,10 +1207,10 @@ async fn list_unlock_slot_hints_plain(
     list_unlock_slot_hints_from_store(&store, &slots).await
 }
 
-fn list_unlock_slot_hints_from_vgdb1_header(
-    header: &Vgdb1Header,
+fn list_unlock_slot_hints_from_vkdb1_header(
+    header: &Vkdb1Header,
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
-    let limits = if header.fips_mode() || header.kdf_policy == Vgdb1KdfPolicy::Fips {
+    let limits = if header.fips_mode() || header.kdf_policy == Vkdb1KdfPolicy::Fips {
         OpenLimits::fips()
     } else {
         OpenLimits::standard()
@@ -1300,7 +1300,7 @@ fn build_factor_hint_info(
 #[allow(clippy::unused_async)]
 async fn list_unlock_slot_hints_from_store(
     _store: &SqliteVaultStore<VaultSqlitePool>,
-    slots: &[vaelguard_core::VaultLocalUnlockSlot],
+    slots: &[vaelkeep_core::VaultLocalUnlockSlot],
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let root_slot = slots
         .iter()
@@ -1315,9 +1315,9 @@ async fn list_unlock_slot_hints_from_store(
             continue;
         }
         let manifest = FactorManifest::decode(&slot.factor_manifest, &limits)?;
-        // Mark 2: factor hints live only in `VGDB1` headers, never in SQLite tables,
+        // Mark 2: factor hints live only in `VKDB1` headers, never in SQLite tables,
         // so a plaintext store carries no persisted hint JSON.
-        let hints: Vec<Vgdb1FactorHint> = Vec::new();
+        let hints: Vec<Vkdb1FactorHint> = Vec::new();
         let mut factors = Vec::with_capacity(manifest.descriptors.len());
 
         for (idx, desc) in manifest.descriptors.iter().enumerate() {
@@ -1455,7 +1455,7 @@ pub async fn unlock_with_required_providers(
     .await
 }
 
-/// Phase-2 unlock supporting both `VGDB1` and legacy plaintext SQLite with optional strict
+/// Phase-2 unlock supporting both `VKDB1` and legacy plaintext SQLite with optional strict
 /// `require_fips` policy enforcement, unpinned multi-hardware prompt protection, and an `8`-trial
 /// unpinned KDF cap.
 ///
@@ -1493,7 +1493,7 @@ pub async fn unlock_with_required_providers_with_options(
         .await;
     }
 
-    ensure_existing_regular_vgdb(path_ref)?;
+    ensure_existing_regular_vkdb(path_ref)?;
     match sniff_container_format(path_ref)? {
         DetectedContainer::PlainSqlite => {
             if require_fips {
@@ -1510,26 +1510,26 @@ pub async fn unlock_with_required_providers_with_options(
             )
             .await
         }
-        DetectedContainer::Vgdb1 => {
+        DetectedContainer::Vkdb1 => {
             if litestream_managed {
                 return Err(ClientError::InvalidInput(
-                    "litestream is incompatible with VGDB1 encrypted containers",
+                    "litestream is incompatible with VKDB1 encrypted containers",
                 ));
             }
             let owned_path = path_ref.to_path_buf();
             let (header, container_bytes) =
-                tokio::task::spawn_blocking(move || read_vgdb1_bytes_locked(&owned_path))
+                tokio::task::spawn_blocking(move || read_vkdb1_bytes_locked(&owned_path))
                     .await
-                    .map_err(|_| ClientError::Io("VGDB1 read task failed"))??;
+                    .map_err(|_| ClientError::Io("VKDB1 read task failed"))??;
 
             if require_fips && !header.fips_mode() {
                 return Err(ClientError::FipsDisallowed(
-                    "non-FIPS VGDB1 container refused under --fips",
+                    "non-FIPS VKDB1 container refused under --fips",
                 ));
             }
 
-            let hints = list_unlock_slot_hints_from_vgdb1_header(&header)?;
-            let limits = if header.fips_mode() || header.kdf_policy == Vgdb1KdfPolicy::Fips {
+            let hints = list_unlock_slot_hints_from_vkdb1_header(&header)?;
+            let limits = if header.fips_mode() || header.kdf_policy == Vkdb1KdfPolicy::Fips {
                 OpenLimits::fips()
             } else {
                 OpenLimits::standard()
@@ -1556,7 +1556,7 @@ pub async fn unlock_with_required_providers_with_options(
             )
             .await?;
 
-            LocalVaultClient::open_unlocked_vgdb1(
+            LocalVaultClient::open_unlocked_vkdb1(
                 path_ref,
                 header,
                 container_bytes,
@@ -1639,7 +1639,7 @@ async fn unlock_plain_with_providers(
         matched_slot_id,
         mk,
         false,
-        crate::local::VgdbContainerMode::PlainSqlite,
+        crate::local::VkdbContainerMode::PlainSqlite,
         None,
         path_ref.to_path_buf(),
         None,
@@ -1850,7 +1850,7 @@ async fn resolve_matching_slot_mk(
 
         match unlock_res {
             Ok(mk) => return Ok((target_slot_id, mk)),
-            Err(vaelguard_seal::SealError::FipsDisallowed(msg)) => {
+            Err(vaelkeep_seal::SealError::FipsDisallowed(msg)) => {
                 return Err(ClientError::FipsDisallowed(msg));
             }
             Err(_) if slot_id.is_some() => return Err(ClientError::AuthFailed),
@@ -1863,7 +1863,7 @@ async fn resolve_matching_slot_mk(
 
 /// Persist a non-secret discovery hint for an enrolled slot factor.
 ///
-/// Mark 2 factor hints live only inside the `VGDB1` container header, so this
+/// Mark 2 factor hints live only inside the `VKDB1` container header, so this
 /// registers the hint with the container persister (it is written on the next
 /// persisted snapshot). Plain-SQLite containers have no header to carry hints
 /// and fail closed with [`ClientError::Unsupported`].
@@ -1880,12 +1880,12 @@ pub async fn upsert_slot_factor_hint(
 ) -> Result<(), ClientError> {
     validate_local_factor_hint_json(factor_kind, hint_json)
         .map_err(|_| ClientError::InvalidInput("invalid factor hint"))?;
-    let persister = client.vgdb1_persister().ok_or(ClientError::Unsupported(
-        "factor hints require a VGDB1 container (Mark 2 header-only hints)",
+    let persister = client.vkdb1_persister().ok_or(ClientError::Unsupported(
+        "factor hints require a VKDB1 container (Mark 2 header-only hints)",
     ))?;
     persister.upsert_hint(
         slot_id,
-        Vgdb1FactorHint {
+        Vkdb1FactorHint {
             factor_idx,
             factor_kind,
             hint_json: hint_json.to_owned(),

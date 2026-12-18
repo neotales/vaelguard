@@ -62,7 +62,7 @@ fn search() -> Command {
         .arg(number("expiring").value_parser(clap::value_parser!(u64).range(1..=365)))
         .arg(flag("sort").value_parser(["path", "updated", "expiry", "kind"]).default_value("path"))
         .arg(number("limit").value_parser(clap::value_parser!(u64).range(1..=200)).default_value("50"))
-        .after_help("Examples:\n  vg search --q database --tag env=prod\n  vg search --kind cert --expiring 30 --sort expiry\n  vg --server https://vault.example search --backend shared\n  vg search --group infra/db")
+        .after_help("Examples:\n  vk search --q database --tag env=prod\n  vk search --kind cert --expiring 30 --sort expiry\n  vk --server https://vault.example search --backend shared\n  vk search --group infra/db")
 }
 
 fn policies() -> Command {
@@ -85,7 +85,7 @@ fn policies() -> Command {
         .subcommand(cmd("eval", "Evaluate a request as the authenticated caller")
             .arg(flag("target").required(true)).arg(flag("kind").required(true))
             .arg(flag("cap").required(true)).arg(flag("entry-id")).arg(flag("path")))
-        .after_help("Examples:\n  vg access-policy create --name administrators --file admin.json --bind-caller\n  vg ap eval --target slug:production --kind secret --cap read")
+        .after_help("Examples:\n  vk access-policy create --name administrators --file admin.json --bind-caller\n  vk ap eval --target slug:production --kind secret --cap read")
 }
 
 fn backend() -> Command {
@@ -122,14 +122,14 @@ fn backend() -> Command {
     }
     root.subcommand(cmd("kdbx-upload", "Upload a KDBX database to a writable kdbx_db mount")
         .arg(pos("name")).arg(file("file").required(true)))
-        .after_help("Examples:\n  vg backend items shared --prefix apps\n  vg backend set shared apps/token --value-env APP_TOKEN\n  vg backend kdbx-upload keepass --file team.kdbx --password-env KDBX_PASSWORD")
+        .after_help("Examples:\n  vk backend items shared --prefix apps\n  vk backend set shared apps/token --value-env APP_TOKEN\n  vk backend kdbx-upload keepass --file team.kdbx --password-env KDBX_PASSWORD")
 }
 
 fn kdbx() -> Command {
     group("kdbx", "Transfer KeePass KDBX files locally or through --server")
         .subcommand(cmd("import", "Import entries into the selected vault").arg(file("file").required(true)))
         .subcommand(cmd("export", "Export the selected vault to a new 0600 file").arg(file("out").required(true)))
-        .after_help("Examples:\n  vg kdbx export --out backup.kdbx --password-env KDBX_PASSWORD --unlock-password-env VAULT_PASSWORD\n  vg kdbx import --file backup.kdbx --password-stdin --unlock-password-env VAULT_PASSWORD\n\n--password-* and --keyfile are KDBX credentials here. Use --unlock-password-* for the local database.\nRemote export supports passwords only; --keyfile is rejected.")
+        .after_help("Examples:\n  vk kdbx export --out backup.kdbx --password-env KDBX_PASSWORD --unlock-password-env VAULT_PASSWORD\n  vk kdbx import --file backup.kdbx --password-stdin --unlock-password-env VAULT_PASSWORD\n\n--password-* and --keyfile are KDBX credentials here. Use --unlock-password-* for the local database.\nRemote export supports passwords only; --keyfile is rejected.")
 }
 
 #[allow(clippy::too_many_lines)]
@@ -230,7 +230,7 @@ fn pki() -> Command {
         }
         root = root.subcommand(c);
     }
-    root.after_help("Examples:\n  vg pki ca-create --name root --level root --cn 'Example CA'\n  vg pki issue CA_ID --role ROLE_ID --cn app.example.com --out-cert app.pem --out-key app.key\n  vg pki status SERIAL --ca-id CA_ID")
+    root.after_help("Examples:\n  vk pki ca-create --name root --level root --cn 'Example CA'\n  vk pki issue CA_ID --role ROLE_ID --cn app.example.com --out-cert app.pem --out-key app.key\n  vk pki status SERIAL --ca-id CA_ID")
 }
 
 fn jit() -> Command {
@@ -253,12 +253,12 @@ fn jit() -> Command {
             .arg(flag("request-id")).arg(number("ttl").default_value("3600")).arg(file("pubkey")))
         .subcommand(cmd("leases", "List leases (no credentials)"))
         .subcommand(id("revoke", "Revoke a lease"))
-        .after_help("Examples:\n  vg jit targets\n  vg jit request TARGET_ID --ttl 900 --reason 'Database maintenance'\n  vg jit approve REQUEST_ID\n  vg jit issue TARGET_ID --request-id REQUEST_ID --ttl 900")
+        .after_help("Examples:\n  vk jit targets\n  vk jit request TARGET_ID --ttl 900 --reason 'Database maintenance'\n  vk jit approve REQUEST_ID\n  vk jit issue TARGET_ID --request-id REQUEST_ID --ttl 900")
 }
 
 fn wrap() -> Command {
     Command::new("wrap")
-        .about("Create a single-use wrapped response token (`vgw_...`)")
+        .about("Create a single-use wrapped response token (`vkw_...`)")
         .arg(number("ttl").value_parser(clap::value_parser!(u64).range(10..=86400)))
         .arg(file("file").help("Read the JSON payload from a regular file (stdin when omitted)"))
         .subcommand(
@@ -268,11 +268,11 @@ fn wrap() -> Command {
             )
             .arg(flag("token-env").required(true)),
         )
-        .after_help("Examples:\n  vg wrap --ttl 300 --file response.json\n  printf '{\"ok\":true}' | vg wrap --json\n  vg wrap lookup --token-env WRAP_TOKEN\n\nTokens are accepted only from environment variables, never command arguments.")
+        .after_help("Examples:\n  vk wrap --ttl 300 --file response.json\n  printf '{\"ok\":true}' | vk wrap --json\n  vk wrap lookup --token-env WRAP_TOKEN\n\nTokens are accepted only from environment variables, never command arguments.")
 }
 
 fn unwrap() -> Command {
     cmd("unwrap", "Consume a single-use wrapped response token")
         .arg(flag("token-env").required(true))
-        .after_help("Examples:\n  vg unwrap --token-env WRAP_TOKEN\n  vg unwrap --token-env WRAP_TOKEN --json")
+        .after_help("Examples:\n  vk unwrap --token-env WRAP_TOKEN\n  vk unwrap --token-env WRAP_TOKEN --json")
 }

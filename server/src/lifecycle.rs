@@ -90,18 +90,18 @@ pub async fn run_graceful_shutdown(
     let event = AlertEvent::new(
         Severity::Info,
         "system.shutdown",
-        "Vaelguard server shutting down",
+        "Vaelkeep server shutting down",
         if was_unlocked {
             "Server received shutdown signal; active server KEK was locked and zeroized."
         } else {
             "Server received shutdown signal while already locked."
         },
     )
-    .with_source("vaelguard-server");
+    .with_source("vaelkeep-server");
     let _ = tokio::time::timeout(alert_deadline, built.alert_handle.dispatch_now(event)).await;
 }
 
-/// Boot and serve `vaelguard-server` using a validated [`ServerConfig`] and explicit `shutdown`
+/// Boot and serve `vaelkeep-server` using a validated [`ServerConfig`] and explicit `shutdown`
 /// trigger, supporting both loopback/configured HTTP and native `rustls` TLS.
 ///
 /// # Errors
@@ -157,7 +157,7 @@ where
         listen_addr = %bound_addr,
         tls = tls_config.is_some(),
         auto_lock_secs = built.vault_state.auto_lock_secs,
-        "vaelguard-server listening"
+        "vaelkeep-server listening"
     );
 
     let serve_result = if let Some(tls_cfg) = tls_config {

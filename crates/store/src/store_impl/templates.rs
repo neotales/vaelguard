@@ -2,7 +2,7 @@
 //! get, list, retire.
 
 use neotales_dbapi::query::prelude::{Insert, Select, Update};
-use vaelguard_core::{
+use vaelkeep_core::{
     Id, SecretTemplateManifest, StoreError, TemplateState, Timestamp, VaultAuditInput,
     validate_template_manifest,
 };
@@ -317,5 +317,5 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
 /// Template manifests carry no `created_at`; publication stamps wall-clock
 /// UTC (microsecond-floored by `ts_p`).
 fn manifest_created_at(_manifest: &SecretTemplateManifest) -> Timestamp {
-    vaelguard_core::floor_micros(Timestamp::now_utc()).unwrap_or_else(|_| Timestamp::now_utc())
+    vaelkeep_core::floor_micros(Timestamp::now_utc()).unwrap_or_else(|_| Timestamp::now_utc())
 }

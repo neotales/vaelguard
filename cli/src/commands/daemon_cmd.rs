@@ -5,25 +5,25 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::ensure_existing_local_db_file;
-use vaelguard_client::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::ensure_existing_local_db_file;
+use vaelkeep_client::{
     ClientError, Fido2PrfProvider as _, Fido2TokenCliProvider, KeyringPurpose,
     OsKeyringProvider as _, SystemKeyringProvider, YkmanCliProvider, YubiKeyProvider as _,
     validate_config_path,
 };
-use vaelguard_core::api::WireSecretText;
-use vaelguard_core::{
+use vaelkeep_core::api::WireSecretText;
+use vaelkeep_core::{
     GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, Timestamp, VaultAgentPolicy,
     floor_micros, format_rfc3339_micros,
 };
-use vaelguard_daemon::{
+use vaelkeep_daemon::{
     AgentPolicyDto, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse, DaemonServer,
     PingStatus, PolicyUpsertInput, WireFactorInput,
 };
 
 use crate::commands::{
-    SlotOverride, ensure_local_only, ensure_vgdb_satisfies_fips, load_config_best_effort,
+    SlotOverride, ensure_local_only, ensure_vkdb_satisfies_fips, load_config_best_effort,
     open_local, resolve_alias_or_db_path, resolve_local_db_context, resolve_local_group_id,
     resolve_runtime_dir,
 };
@@ -44,7 +44,7 @@ struct DaemonStartedOut {
 struct DaemonDbStatusOut {
     path: String,
     fips_mode: bool,
-    is_vgdb1: bool,
+    is_vkdb1: bool,
 }
 
 #[derive(Serialize)]
@@ -118,7 +118,7 @@ struct RevokeTokOut {
     revoked: bool,
 }
 
-/// Handle `vaelguard daemon <subcommand>`.
+/// Handle `vaelkeep daemon <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_daemon(
     root: &ArgMatches,
@@ -156,7 +156,7 @@ pub async fn handle_daemon(
             };
             emit(json, &out, |v| {
                 println!(
-                    "vaelguard daemon listening in {} (idle={}s, clip_ttl={}s, fips_only={})",
+                    "vaelkeep daemon listening in {} (idle={}s, clip_ttl={}s, fips_only={})",
                     v.runtime_dir, v.idle_lock_secs, v.clipboard_ttl_secs, v.fips_only
                 );
             })?;
@@ -198,7 +198,7 @@ pub async fn handle_daemon(
                     .map(|d| DaemonDbStatusOut {
                         path: d.path.display().to_string(),
                         fips_mode: d.fips_mode,
-                        is_vgdb1: d.is_vgdb1,
+                        is_vkdb1: d.is_vkdb1,
                     })
                     .collect(),
             };
@@ -216,8 +216,8 @@ pub async fn handle_daemon(
                 } else {
                     for db in &s.dbs {
                         println!(
-                            "  {}\tis_vgdb1={}\tfips_mode={}",
-                            db.path, db.is_vgdb1, db.fips_mode
+                            "  {}\tis_vkdb1={}\tfips_mode={}",
+                            db.path, db.is_vkdb1, db.fips_mode
                         );
                     }
                 }
@@ -265,7 +265,7 @@ async fn wait_for_termination_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Handle `vaelguard unlock [alias-or-db]`.
+/// Handle `vaelkeep unlock [alias-or-db]`.
 pub async fn handle_unlock(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -285,7 +285,7 @@ pub async fn handle_unlock(
     let require_fips = root.get_flag("fips");
 
     if require_fips {
-        ensure_vgdb_satisfies_fips(&db_path)?;
+        ensure_vkdb_satisfies_fips(&db_path)?;
         if yk_slot_opt.is_some() {
             return Err(CliError::Client(ClientError::FipsDisallowed(
                 "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
@@ -536,7 +536,7 @@ async fn collect_provider_wire_factors(
                         && let (Some(salt), Some(cid)) =
                             (f.fido2_salt, f.fido2_credential_id.as_deref())
                     {
-                        let rp_id = f.fido2_rp_id.as_deref().unwrap_or("vaelguard.local");
+                        let rp_id = f.fido2_rp_id.as_deref().unwrap_or("vaelkeep.local");
                         let fido = Fido2TokenCliProvider::new(rp_id, "/dev/hidraw0")?;
                         let prf = fido.evaluate_prf(cid, &salt).await?;
                         out.push(WireFactorInput::Fido2HmacSecret(prf));
@@ -592,7 +592,7 @@ fn parse_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
         .transpose()
 }
 
-/// Handle `vaelguard lock [alias-or-db | --all]`.
+/// Handle `vaelkeep lock [alias-or-db | --all]`.
 pub async fn handle_lock(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let runtime_dir = resolve_runtime_dir(root)?;
     let mut client = DaemonClient::connect_human(&runtime_dir).await?;
@@ -631,7 +631,7 @@ pub async fn handle_lock(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
 }
 
-/// Connect to a running daemon that already has the active `.vgdb` unlocked.
+/// Connect to a running daemon that already has the active `.vkdb` unlocked.
 ///
 /// Policy/token management must go through the daemon whenever it holds the
 /// unlocked session and the caller supplied no unlock factors: writing those
@@ -693,7 +693,7 @@ async fn try_policy_daemon(root: &ArgMatches) -> Option<(DaemonClient, PathBuf, 
     Some((client, canon, vault_slug))
 }
 
-/// Handle `vaelguard policy <subcommand>`.
+/// Handle `vaelkeep policy <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_policy(
     root: &ArgMatches,

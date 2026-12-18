@@ -122,7 +122,7 @@ pub async fn gcra_rate_limit_middleware(
     } else {
         ("api", rl.api_limit)
     };
-    let key = format!("vg:{bucket}:{client_ip}");
+    let key = format!("vk:{bucket}:{client_ip}");
 
     match rl.limiter.attempt(&key, limit).await {
         Ok(RateLimitDecision::Allowed(quota)) => {

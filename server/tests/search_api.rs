@@ -12,8 +12,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use vaelguard_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
-use vaelguard_server::{
+use vaelkeep_core::{Id, KeyBytes, KeyUsage as CoreKeyUsage};
+use vaelkeep_server::{
     BuiltApp, ExternalBackendSettings, ServerConfig, Settings, app_with_handles,
 };
 
@@ -256,17 +256,17 @@ async fn make_secret(client: &mut Client, vault_id: &str, body: Value) -> Value 
 }
 
 fn ssh_private_pem() -> String {
-    let body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
+    let body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
         CoreKeyUsage::Ssh,
         "search@host",
         false,
     )
     .unwrap();
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key")
     };
-    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .unwrap()
         .to_string()
 }
@@ -517,11 +517,9 @@ async fn native_filters_facets_and_status_surfaces() {
         json!({"leaf_key":"expired-item","secret_type":"login","value":b64_text("e-value"),"expires_at":"2020-01-01T00:00:00Z"}),
     )
     .await;
-    let soon_ts = vaelguard_core::format_rfc3339_micros(
-        vaelguard_core::floor_micros(
-            vaelguard_core::Timestamp::now_utc() + time::Duration::days(2),
-        )
-        .unwrap(),
+    let soon_ts = vaelkeep_core::format_rfc3339_micros(
+        vaelkeep_core::floor_micros(vaelkeep_core::Timestamp::now_utc() + time::Duration::days(2))
+            .unwrap(),
     )
     .unwrap();
     make_secret(

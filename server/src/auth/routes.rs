@@ -25,11 +25,11 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::Digest as _;
 use url::Url;
-use vaelguard_core::api::VaultHealthDto;
-use vaelguard_core::{KeyBytes, format_rfc3339_micros};
-use vaelguard_store::SqlDialect;
-use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
-use vaelguard_store::sqlite::OpenError as VaultOpenError;
+use vaelkeep_core::api::VaultHealthDto;
+use vaelkeep_core::{KeyBytes, format_rfc3339_micros};
+use vaelkeep_store::SqlDialect;
+use vaelkeep_store::postgres::OpenError as PostgresVaultOpenError;
+use vaelkeep_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
     FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
@@ -526,7 +526,7 @@ pub(super) async fn vaelspire_login(state: Inject<VaultServerState>, request: Re
         return fail(StatusCode::BAD_REQUEST, "invalid_provider_config");
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.oidc_tx.v1", &tx_cookie);
+    let digest = state.vaelspire_cookie_digest("vaelkeep.vaelspire.oidc_tx.v1", &tx_cookie);
     let mut store = state.vaelspire_oidc_transactions.lock().await;
     store.retain(|_, tx| tx.expires_at > now);
     if store.len() >= 1024 {
@@ -601,7 +601,7 @@ pub(super) async fn vaelspire_callback(
     ) else {
         return redirect("vaelspire_failed");
     };
-    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.oidc_tx.v1", cookie_value);
+    let digest = state.vaelspire_cookie_digest("vaelkeep.vaelspire.oidc_tx.v1", cookie_value);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let mut transactions = state.vaelspire_oidc_transactions.lock().await;
     transactions.retain(|_, transaction| transaction.expires_at > now);
@@ -664,7 +664,7 @@ pub(super) async fn vaelspire_callback(
             .unwrap_or(3600)
             .min(8 * 3600)
             .cast_signed();
-    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", &session_token);
+    let digest = state.vaelspire_cookie_digest("vaelkeep.vaelspire.session.v1", &session_token);
     let csrf_token = match random_csrf_token() {
         Ok(token) => token,
         Err(mut response) => {
@@ -760,7 +760,7 @@ pub(super) async fn get_session(state: Inject<VaultServerState>, request: Reques
             return response;
         };
         let digest =
-            state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", &external_token);
+            state.vaelspire_cookie_digest("vaelkeep.vaelspire.session.v1", &external_token);
         let mut sessions = state.vaelspire_sessions.lock().await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         sessions.retain(|_, session| session.expires_at > now);
@@ -1015,8 +1015,7 @@ pub(super) async fn sign_out(
     let token = standalone_cookie.map(|value| Zeroizing::new(value.to_owned()));
     let external_token = external_cookie;
     if let Some(external_token) = external_token {
-        let digest =
-            state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", external_token);
+        let digest = state.vaelspire_cookie_digest("vaelkeep.vaelspire.session.v1", external_token);
         let session = state.vaelspire_sessions.lock().await.remove(&digest);
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let authenticated_human = if let (Some(session), Some(verifier)) = (
@@ -1132,7 +1131,7 @@ pub(super) async fn create_user(
         .await
     {
         Ok(user) => {
-            if let Ok(principal_id) = vaelguard_core::Id::parse_str(&user.id.to_string())
+            if let Ok(principal_id) = vaelkeep_core::Id::parse_str(&user.id.to_string())
                 && let Err(err) =
                     crate::vault_api::ensure_default_personal_vault(&state, principal_id).await
             {

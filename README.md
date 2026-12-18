@@ -1,12 +1,12 @@
-# vaelguard
+# vaelkeep
 
-`vaelguard` is a credential and secrets manager for people, service accounts,
+`vaelkeep` is a credential and secrets manager for people, service accounts,
 and automation agents. It uses Rust 1.100 (edition 2024) and is licensed under
 MIT.
 
 ## Components
 
-- [**`vaelguard-server`**](server/README.md) (`server/`): Production Laravel Rust + Axum API server
+- [**`vaelkeep-server`**](server/README.md) (`server/`): Production Laravel Rust + Axum API server
   (default loopback `127.0.0.1:8787`, configurable bind + native `rustls` TLS)
   with multi-provider storage (shared or split auth/vault DB modes),
   envelope-encrypted vault storage, tenant RBAC, API keys, TOTP MFA, pure-Rust
@@ -14,8 +14,8 @@ MIT.
    atomic KEK rotation across vault slots, PKI, SSH, KDBX, and wrapped responses,
    idle auto-lock, M-of-N GF(256) Shamir
   quorum unlock, GCRA rate limiting, trusted reverse-proxy CIDRs, W3C OTel audit
-  correlation, cryptographic audit hash-chain verification, scoped `vgc_*` agent
-  policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vg://`
+  correlation, cryptographic audit hash-chain verification, scoped `vkc_*` agent
+  policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vk://`
   external secret backends (including the standalone `neotales-vaults` adapter),
   and an optional embedded SvelteKit web client (`--features embed-ui`).
   Supports standalone + Vaelspire API dual auth, unified named access policies
@@ -23,45 +23,45 @@ MIT.
   KeePass `.kdbx` mounts support disk/DB/object storage and import/export;
   X.509 PKI + OpenSSH CA and JIT DB/Cloud/VM access are policy-gated
   (see [JIT provider limits](crates/jit/README.md)).
-- [**`vaelguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
-  it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
-  (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
+- [**`vaelkeep`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
+  it to `vkeep`, `vk`, or `vkd`). Supports local-first `.vkdb` databases
+  (`vk init`, `vk use`, `vk db`, `vk v`, `vk s`/`g`/`ls`/`show`/`rm`,
   nested groups, KV tags, custom fields, encrypted attachments, icons, passkeys,
-  Diceware/CSPRNG `vg gen`, TOTP/HOTP `vg otp`, offline HIBP `vg leak`,
-   `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), Vault-style single-use
-   response wrapping (`POST /api/v1/wrap`/`unwrap`, `vg wrap`/`unwrap`), a shared split-socket
-  daemon (`daemon.sock` + `agent.sock` via `vg daemon start`, `vg u`/`l`),
-  scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), script/template
-  secret injection (`vaelguard inject` with `{{ vg://... }}`), remote
-  `vaelguard-server` access (`--server`), `vg://` URI resolution,
-  `vaelguard sync`, `VACUUM INTO` backups, and Litestream config generation.
-- [**`vaelguard-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
+  Diceware/CSPRNG `vk gen`, TOTP/HOTP `vk otp`, offline HIBP `vk leak`,
+   `age` archive `vk exp`/`imp`, and `.vkdb` `vk merge`), Vault-style single-use
+   response wrapping (`POST /api/v1/wrap`/`unwrap`, `vk wrap`/`unwrap`), a shared split-socket
+  daemon (`daemon.sock` + `agent.sock` via `vk daemon start`, `vk u`/`l`),
+  scoped `vkc_*` agent policies (`vk pol`, `vk x` `AgentExec`), script/template
+  secret injection (`vaelkeep inject` with `{{ vk://... }}`), remote
+  `vaelkeep-server` access (`--server`), `vk://` URI resolution,
+  `vaelkeep sync`, `VACUUM INTO` backups, and Litestream config generation.
+- [**`vaelkeep-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
   (`daemon.sock` for unlocked human sessions + timed clipboard, `agent.sock`
-  for `vgc_*` scoped `AgentExec` without revealing raw secrets to agents).
+  for `vkc_*` scoped `AgentExec` without revealing raw secrets to agents).
 - [**`web/`**](web/README.md): SvelteKit + Tailwind CSS + shadcn-svelte web client (built
-  statically via `VAELGUARD_UI=static` for embedding in `vaelguard-server` or
+  statically via `VAELKEEP_UI=static` for embedding in `vaelkeep-server` or
   run via Vite dev/preview).
-- [**`vaelguard-desktop`**](desktop/README.md) (`desktop/`): Standalone native Rust desktop client
+- [**`vaelkeep-desktop`**](desktop/README.md) (`desktop/`): Standalone native Rust desktop client
   built with Rune.
 
 ### Crates & Fuzzing
 
 All Rust migration definitions, portable schemas, and dialect triggers live in
-[`vaelguard-migrations`](crates/migrations/README.md). Stores and the server retain
+[`vaelkeep-migrations`](crates/migrations/README.md). Stores and the server retain
 compatibility re-exports; only migration execution needs dialect driver features.
 
 - **Workspace libraries (`crates/`)**:
-  [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
-  [`vaelguard-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
-  [`vaelguard-access`](crates/access/README.md) (unified named access policies for native and remote stores),
-  [`vaelguard-import-kdbx`](crates/import-kdbx/README.md) (bounded KeePass `.kdbx` import/edit/export),
-  [`vaelguard-remote`](crates/remote/README.md) (policy-gated provider adapters and KDBX disk/DB/object integration),
-  [`vaelguard-pki`](crates/pki/README.md) (X.509 PKI and OpenSSH CA issuance/revocation),
-  [`vaelguard-jit`](crates/jit/README.md) (JIT DB/Cloud/VM drivers with explicit provider limits),
-  [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
-  [`vaelguard-store`](crates/store/README.md) (shared `VaultStore` engine, feature-gated SQLite & PostgreSQL drivers, and RAM-only `VGDB1` pool),
-  [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
-  [`vaelguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
+  [`vaelkeep-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
+  [`vaelkeep-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
+  [`vaelkeep-access`](crates/access/README.md) (unified named access policies for native and remote stores),
+  [`vaelkeep-import-kdbx`](crates/import-kdbx/README.md) (bounded KeePass `.kdbx` import/edit/export),
+  [`vaelkeep-remote`](crates/remote/README.md) (policy-gated provider adapters and KDBX disk/DB/object integration),
+  [`vaelkeep-pki`](crates/pki/README.md) (X.509 PKI and OpenSSH CA issuance/revocation),
+  [`vaelkeep-jit`](crates/jit/README.md) (JIT DB/Cloud/VM drivers with explicit provider limits),
+  [`vaelkeep-seal`](crates/seal/README.md) (`VK01` envelopes, `VKDB1` containers, composite unlock, OTP/pwgen/breach),
+  [`vaelkeep-store`](crates/store/README.md) (shared `VaultStore` engine, feature-gated SQLite & PostgreSQL drivers, and RAM-only `VKDB1` pool),
+  [`vaelkeep-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
+  [`vaelkeep-daemon`](crates/daemon/README.md) (split-socket daemon & `VKDA1` IPC).
 - **Published auth & platform crates**: Uses published `vaelx-auth*`, `vaelx-laravel-*`,
   `vaelx-audit*`, `neotales-dbapi*`, `neotales-config`, `neotales-notification-sinks`,
   `neotales-age`, and `neotales-vaults` crates on top of `laravel-rust`
@@ -95,7 +95,7 @@ and Litestream-managed WAL mode (`--litestream`).
 
 Zero-dependency engineering scripts live in `eng/` and run with VaelJS
 `v0.0.0-alpha.15`; no root `node_modules` installation is needed. The root
-`vael.jsonc` manifest defines the project tasks. Pass `VAELGUARD_OFFLINE=1`
+`vael.jsonc` manifest defines the project tasks. Pass `VAELKEEP_OFFLINE=1`
 for offline Cargo builds and tests.
 
 ```sh
@@ -107,12 +107,12 @@ vjs build:offline
 vjs verify
 vjs verify:offline
 
-# Start an interactive local demo server + seeded vaults/items + local .vgdb / daemon / AgentExec showcase
+# Start an interactive local demo server + seeded vaults/items + local .vkdb / daemon / AgentExec showcase
 vjs demo
 vjs demo:offline
 vjs demo:reset
 
-# Run automated end-to-end smoke check (verifies server/UI/CLI, local .vgdb, daemon, age, AgentExec, cleans .demo/)
+# Run automated end-to-end smoke check (verifies server/UI/CLI, local .vkdb, daemon, age, AgentExec, cleans .demo/)
 vjs demo:smoke
 
 # List tasks, run the VaelJS helper tests, or build and test
@@ -126,10 +126,10 @@ assignments before the `.vts` entrypoint; `*_ARGS` variables accept
 space-delimited script arguments:
 
 ```sh
-VAELGUARD_OFFLINE=1 vjs eng/build.vts
-VAELGUARD_TEST_ARGS="--skip-desktop" vjs eng/test.vts
-VAELGUARD_DEMO_ARGS="--offline --split-db" vjs eng/demo.vts
-VAELGUARD_SERVER_ARGS="up --build" vjs eng/server.vts
+VAELKEEP_OFFLINE=1 vjs eng/build.vts
+VAELKEEP_TEST_ARGS="--skip-desktop" vjs eng/test.vts
+VAELKEEP_DEMO_ARGS="--offline --split-db" vjs eng/demo.vts
+VAELKEEP_SERVER_ARGS="up --build" vjs eng/server.vts
 ```
 
 ## Cross-Compilation & Release Matrix
@@ -143,7 +143,7 @@ directories (never `/mnt/stash`):
 vjs cross:check
 
 # Cross-compile CLI and Rune desktop for Linux arm64 and Windows amd64, collecting binaries + SHA256SUMS.txt
-VAELGUARD_CROSS_ARGS="--target linux-arm64,windows-amd64 --only cli,gui --out-dir dist" vjs cross
+VAELKEEP_CROSS_ARGS="--target linux-arm64,windows-amd64 --only cli,gui --out-dir dist" vjs cross
 ```
 
 Supported targets: `linux-amd64` (`x86_64-unknown-linux-gnu`), `linux-arm64`
@@ -159,38 +159,38 @@ Linux/macOS uses `cargo-xwin`; Linux `arm64` uses `cargo-zigbuild` or
 CI builds native release archives (`.tar.gz` on Linux/macOS, `.zip` on Windows)
 plus `SHA256SUMS.txt` across all 6 targets in
 [`.github/workflows/release-artifacts.yml`](.github/workflows/release-artifacts.yml),
-including `vaelguard-server --features embed-ui` on Linux and the static web UI
+including `vaelkeep-server --features embed-ui` on Linux and the static web UI
 bundle.
 
 ## Server Bootstrap & Configuration
 
-- **`VAELGUARD_CONFIG`**: Optional TOML configuration file loaded via
+- **`VAELKEEP_CONFIG`**: Optional TOML configuration file loaded via
   `neotales-config` (bind address, native `rustls` TLS, `trusted_proxies`,
   `rate_limits`, `alerts.webhooks`, `logging`, `auto_lock_secs`, `backends`,
   and `agent_proxy`).
-- **`VAELGUARD_LISTEN`**: Optional bind address override (defaults to
+- **`VAELKEEP_LISTEN`**: Optional bind address override (defaults to
   `127.0.0.1:8787`).
-- **`VAELGUARD_DATABASE_URL`**: Optional auth/shared database URL:
+- **`VAELKEEP_DATABASE_URL`**: Optional auth/shared database URL:
   `postgres://` (`postgresql://`), `mysql://`, or `mssql://` (`sqlserver://`).
   Omit for SQLite.
-- **`VAELGUARD_VAULT_DATABASE_URL`**: Optional split vault URL, independent of
+- **`VAELKEEP_VAULT_DATABASE_URL`**: Optional split vault URL, independent of
   auth provider: PostgreSQL, MySQL, `mariadb://`, MSSQL, or `libsql://`
   (`https://`, numeric-loopback `http://`). Takes precedence over
-  `VAELGUARD_VAULT_DB` with SQLite auth. `d1://<BINDING>` is validated then
+  `VAELKEEP_VAULT_DB` with SQLite auth. `d1://<BINDING>` is validated then
   rejected with the Workers-runtime requirement.
-- **`VAELGUARD_ADMIN_EMAIL` / `VAELGUARD_ADMIN_PASSWORD`**: Required on first
+- **`VAELKEEP_ADMIN_EMAIL` / `VAELKEEP_ADMIN_PASSWORD`**: Required on first
   run before any user exists to bootstrap the initial administrator.
-- **`VAELGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
-  server creates `auth.key` beside `vaelguard.sqlite`).
-- **`VAELGUARD_VAULT_DB`**: Optional path to a separate SQLite database for
+- **`VAELKEEP_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
+  server creates `auth.key` beside `vaelkeep.sqlite`).
+- **`VAELKEEP_VAULT_DB`**: Optional path to a separate SQLite database for
   `vault_*` tables (split-DB mode).
-- **`VAELGUARD_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
+- **`VAELKEEP_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
   (otherwise the server boots locked until unlocked via `/api/v1/system/unlock`,
-  quorum unlock `/api/v1/system/quorum/share`, or `vaelguard server unlock`).
-- **`VAELGUARD_AUTO_LOCK_SECS`**: Optional idle auto-lock timeout in seconds.
-- **`VAELGUARD_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
+  quorum unlock `/api/v1/system/quorum/share`, or `vaelkeep server unlock`).
+- **`VAELKEEP_AUTO_LOCK_SECS`**: Optional idle auto-lock timeout in seconds.
+- **`VAELKEEP_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
   WAL mode on the server database.
-- **`VAELGUARD_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback
+- **`VAELKEEP_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback
   dev origins (`5173`).
 
 ## What this is not

@@ -1,15 +1,15 @@
-//! Mark 2 canonical `vg://` addresses, KV key grammar, and plaintext URL origin derivation.
+//! Mark 2 canonical `vk://` addresses, KV key grammar, and plaintext URL origin derivation.
 //!
-//! Mark 2 replaces the pre-Mark-2 kind-prefixed `vg://<vault>/<kind>/<path>[#<field>]` grammar with
-//! a flat KV address: `vg://<vault>|<~mount>/<key>[#<selector>]`. Every secret is a KV item whose
+//! Mark 2 replaces the pre-Mark-2 kind-prefixed `vk://<vault>/<kind>/<path>[#<field>]` grammar with
+//! a flat KV address: `vk://<vault>|<~mount>/<key>[#<selector>]`. Every secret is a KV item whose
 //! `key` is an optional group prefix (`1..=8` validated segments joined by `/`) plus a leaf key,
-//! addressed by `vg://` and selected by a common target (`value`, `username`, `url`, `notes`), a
+//! addressed by `vk://` and selected by a common target (`value`, `username`, `url`, `notes`), a
 //! template field/alias, or an attachment.
 //!
-//! The parser splits the raw `vg://` prefix, authority, `/`-separated key segments, and the
+//! The parser splits the raw `vk://` prefix, authority, `/`-separated key segments, and the
 //! optional `#` selector **before** percent-decoding each segment exactly once, bounds the raw wire
 //! length before allocating, and rejects non-canonical percent-encoding so
-//! [`VgUri::parse`]`(`[`Display`](fmt::Display)`) == the original value` holds as a round-trip identity.
+//! [`VkUri::parse`]`(`[`Display`](fmt::Display)`) == the original value` holds as a round-trip identity.
 
 #![forbid(unsafe_code)]
 
@@ -29,15 +29,15 @@ pub const MAX_VAULT_SLUG_BYTES: usize = 64;
 pub const MAX_FIELD_KEY_BYTES: usize = 64;
 /// Maximum byte length of an attachment selector key (`64`).
 pub const MAX_ATTACHMENT_KEY_BYTES: usize = 64;
-/// Maximum byte length of a raw `vg://` wire string, checked before any allocation (`3,220`).
-pub const MAX_VG_URI_WIRE_BYTES: usize = 3220;
+/// Maximum byte length of a raw `vk://` wire string, checked before any allocation (`3,220`).
+pub const MAX_VK_URI_WIRE_BYTES: usize = 3220;
 /// Maximum UTF-8 byte length of a plaintext `url` value (`2,048`).
 pub const MAX_URL_BYTES: usize = 2048;
 /// Maximum UTF-8 byte length of a derived canonical `url_origin` (`320`).
 pub const MAX_URL_ORIGIN_BYTES: usize = 320;
 
 /// Reserved wire prefix for every Mark 2 vault address.
-const VG_SCHEME: &str = "vg://";
+const VK_SCHEME: &str = "vk://";
 /// Reserved prefix that marks a remote mount authority.
 const MOUNT_MARKER: char = '~';
 /// Reserved selector prefix that addresses an attachment instead of a field.
@@ -45,7 +45,7 @@ const ATTACHMENT_SELECTOR_PREFIX: &str = "attachment:";
 /// Uppercase hexadecimal digits used by canonical percent-encoding.
 const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
 
-/// Error returned when parsing a `vg://` address, KV key, selector, or plaintext URL.
+/// Error returned when parsing a `vk://` address, KV key, selector, or plaintext URL.
 ///
 /// Variants are static categories; they never embed the offending input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ pub enum UriError {
     /// A path segment, group prefix, or secret key violates length, segment, NFC, control-byte,
     /// traversal, delimiter, or percent-encoding rules.
     InvalidPath,
-    /// The wire string is not `vg://`, lacks an authority or key, or exceeds the wire bound.
+    /// The wire string is not `vk://`, lacks an authority or key, or exceeds the wire bound.
     InvalidUri,
     /// A field or attachment selector violates its alphabet, bounds, or reserved forms.
     InvalidSelector,
@@ -70,7 +70,7 @@ impl fmt::Display for UriError {
         match self {
             Self::InvalidSlug => f.write_str("invalid vault or mount slug"),
             Self::InvalidPath => f.write_str("invalid vault key path"),
-            Self::InvalidUri => f.write_str("invalid vg URI"),
+            Self::InvalidUri => f.write_str("invalid vk URI"),
             Self::InvalidSelector => f.write_str("invalid field or attachment selector"),
             Self::InvalidUrl => f.write_str("invalid plaintext URL"),
             Self::InvalidOrigin => f.write_str("invalid or unsupported URL origin"),
@@ -198,16 +198,16 @@ impl AsRef<str> for MountSlug {
     }
 }
 
-/// Disjoint `vg://` authority: a native vault slug or a remote `~<mount>` reference.
+/// Disjoint `vk://` authority: a native vault slug or a remote `~<mount>` reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum VgAuthority {
-    /// Native vault authority (`vg://<vault>/...`).
+pub enum VkAuthority {
+    /// Native vault authority (`vk://<vault>/...`).
     Vault(VaultSlug),
-    /// Remote mount authority (`vg://~<mount>/...`).
+    /// Remote mount authority (`vk://~<mount>/...`).
     Mount(MountSlug),
 }
 
-impl VgAuthority {
+impl VkAuthority {
     /// Parse a raw wire authority (`<vault>` or `~<mount>`) exactly as written before the first `/`.
     ///
     /// # Errors
@@ -236,7 +236,7 @@ impl VgAuthority {
     }
 }
 
-impl fmt::Display for VgAuthority {
+impl fmt::Display for VkAuthority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vault(slug) => f.write_str(slug.as_str()),
@@ -248,7 +248,7 @@ impl fmt::Display for VgAuthority {
     }
 }
 
-impl AsRef<str> for VgAuthority {
+impl AsRef<str> for VkAuthority {
     fn as_ref(&self) -> &str {
         self.slug()
     }
@@ -601,16 +601,16 @@ impl AsRef<str> for AttachmentKey {
     }
 }
 
-/// Optional `vg://` fragment selector: a field key or an `attachment:<key>` reference.
+/// Optional `vk://` fragment selector: a field key or an `attachment:<key>` reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum VgSelector {
+pub enum VkSelector {
     /// Field/target selector (`#<field>`).
     Field(FieldKey),
     /// Attachment selector (`#attachment:<attachment_key>`).
     Attachment(AttachmentKey),
 }
 
-impl VgSelector {
+impl VkSelector {
     /// Parse a raw fragment (without the leading `#`).
     ///
     /// # Errors
@@ -632,7 +632,7 @@ impl VgSelector {
     }
 }
 
-impl fmt::Display for VgSelector {
+impl fmt::Display for VkSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Field(key) => f.write_str(key.as_str()),
@@ -644,28 +644,28 @@ impl fmt::Display for VgSelector {
     }
 }
 
-impl AsRef<str> for VgSelector {
+impl AsRef<str> for VkSelector {
     fn as_ref(&self) -> &str {
         self.key_str()
     }
 }
 
-/// Canonical `vg://<vault>|<~mount>/<key>[#<selector>]` secret address.
+/// Canonical `vk://<vault>|<~mount>/<key>[#<selector>]` secret address.
 ///
 /// Construction validates every component and caches the canonical wire form, so
 /// [`Display`](fmt::Display) never re-encodes and `parse(to_string())` round-trips exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct VgUri {
-    authority: VgAuthority,
+pub struct VkUri {
+    authority: VkAuthority,
     key: SecretKey,
-    selector: Option<VgSelector>,
+    selector: Option<VkSelector>,
     wire: String,
 }
 
-impl VgUri {
+impl VkUri {
     /// Build a canonical address from validated parts.
     #[must_use]
-    pub fn new(authority: VgAuthority, key: SecretKey, selector: Option<VgSelector>) -> Self {
+    pub fn new(authority: VkAuthority, key: SecretKey, selector: Option<VkSelector>) -> Self {
         let wire = render_wire(&authority, &key, selector.as_ref());
         Self {
             authority,
@@ -675,18 +675,18 @@ impl VgUri {
         }
     }
 
-    /// Parse a canonical `vg://<vault>|<~mount>/<key>[#<selector>]` wire string.
+    /// Parse a canonical `vk://<vault>|<~mount>/<key>[#<selector>]` wire string.
     ///
     /// # Errors
-    /// Returns [`UriError::InvalidUri`] when the scheme, structure, or [`MAX_VG_URI_WIRE_BYTES`]
+    /// Returns [`UriError::InvalidUri`] when the scheme, structure, or [`MAX_VK_URI_WIRE_BYTES`]
     /// bound fails; [`UriError::InvalidSlug`], [`UriError::InvalidPath`], or
     /// [`UriError::InvalidSelector`] for component-level failures (including non-canonical
     /// percent-encoding).
     pub fn parse(raw: &str) -> Result<Self, UriError> {
-        if raw.len() > MAX_VG_URI_WIRE_BYTES {
+        if raw.len() > MAX_VK_URI_WIRE_BYTES {
             return Err(UriError::InvalidUri);
         }
-        let rest = raw.strip_prefix(VG_SCHEME).ok_or(UriError::InvalidUri)?;
+        let rest = raw.strip_prefix(VK_SCHEME).ok_or(UriError::InvalidUri)?;
         let (authority_and_key, selector_raw) = match rest.split_once('#') {
             Some((left, fragment)) => (left, Some(fragment)),
             None => (rest, None),
@@ -697,10 +697,10 @@ impl VgUri {
         if key_raw.is_empty() {
             return Err(UriError::InvalidUri);
         }
-        let authority = VgAuthority::parse(authority_raw)?;
+        let authority = VkAuthority::parse(authority_raw)?;
         let key = parse_wire_key(key_raw)?;
         let selector = match selector_raw {
-            Some(fragment) => Some(VgSelector::parse(fragment)?),
+            Some(fragment) => Some(VkSelector::parse(fragment)?),
             None => None,
         };
         Ok(Self::new(authority, key, selector))
@@ -708,7 +708,7 @@ impl VgUri {
 
     /// Borrow the authority.
     #[must_use]
-    pub fn authority(&self) -> &VgAuthority {
+    pub fn authority(&self) -> &VkAuthority {
         &self.authority
     }
 
@@ -720,7 +720,7 @@ impl VgUri {
 
     /// Borrow the optional selector.
     #[must_use]
-    pub fn selector(&self) -> Option<&VgSelector> {
+    pub fn selector(&self) -> Option<&VkSelector> {
         self.selector.as_ref()
     }
 
@@ -731,13 +731,13 @@ impl VgUri {
     }
 }
 
-impl fmt::Display for VgUri {
+impl fmt::Display for VkUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.wire)
     }
 }
 
-impl AsRef<str> for VgUri {
+impl AsRef<str> for VkUri {
     fn as_ref(&self) -> &str {
         &self.wire
     }
@@ -770,14 +770,14 @@ impl AsRef<str> for UrlOrigin {
 impl_serde_via_display!(
     VaultSlug,
     MountSlug,
-    VgAuthority,
+    VkAuthority,
     PathSegment,
     GroupPrefix,
     SecretKey,
     FieldKey,
     AttachmentKey,
-    VgSelector,
-    VgUri,
+    VkSelector,
+    VkUri,
     UrlOrigin,
 );
 
@@ -844,12 +844,12 @@ pub fn validate_plaintext_url(raw: &str) -> Result<Option<UrlOrigin>, UriError> 
 }
 
 /// Render the canonical wire form for validated parts.
-fn render_wire(authority: &VgAuthority, key: &SecretKey, selector: Option<&VgSelector>) -> String {
+fn render_wire(authority: &VkAuthority, key: &SecretKey, selector: Option<&VkSelector>) -> String {
     let mut wire = String::new();
-    wire.push_str(VG_SCHEME);
+    wire.push_str(VK_SCHEME);
     match authority {
-        VgAuthority::Vault(slug) => wire.push_str(slug.as_str()),
-        VgAuthority::Mount(slug) => {
+        VkAuthority::Vault(slug) => wire.push_str(slug.as_str()),
+        VkAuthority::Mount(slug) => {
             wire.push(MOUNT_MARKER);
             wire.push_str(slug.as_str());
         }
@@ -865,8 +865,8 @@ fn render_wire(authority: &VgAuthority, key: &SecretKey, selector: Option<&VgSel
     if let Some(selector) = selector {
         wire.push('#');
         match selector {
-            VgSelector::Field(field) => wire.push_str(field.as_str()),
-            VgSelector::Attachment(attachment) => {
+            VkSelector::Field(field) => wire.push_str(field.as_str()),
+            VkSelector::Attachment(attachment) => {
                 wire.push_str(ATTACHMENT_SELECTOR_PREFIX);
                 wire.push_str(attachment.as_str());
             }
@@ -1216,28 +1216,28 @@ mod tests {
     #[test]
     fn selector_parse_distinguishes_attachment() {
         assert_eq!(
-            VgSelector::parse("password"),
-            Ok(VgSelector::Field(
+            VkSelector::parse("password"),
+            Ok(VkSelector::Field(
                 FieldKey::parse("password").expect("field")
             ))
         );
         assert_eq!(
-            VgSelector::parse("attachment:crt.pem"),
-            Ok(VgSelector::Attachment(
+            VkSelector::parse("attachment:crt.pem"),
+            Ok(VkSelector::Attachment(
                 AttachmentKey::parse("crt.pem").expect("attachment")
             ))
         );
         assert_eq!(
-            VgSelector::parse("attachment:"),
+            VkSelector::parse("attachment:"),
             Err(UriError::InvalidSelector)
         );
         assert_eq!(
-            VgSelector::parse("attachment:../etc"),
+            VkSelector::parse("attachment:../etc"),
             Err(UriError::InvalidSelector)
         );
-        assert_eq!(VgSelector::parse(""), Err(UriError::InvalidSelector));
+        assert_eq!(VkSelector::parse(""), Err(UriError::InvalidSelector));
         assert_eq!(
-            VgSelector::parse("attachment:crt.pem")
+            VkSelector::parse("attachment:crt.pem")
                 .expect("selector")
                 .to_string(),
             "attachment:crt.pem"
@@ -1245,30 +1245,30 @@ mod tests {
     }
 
     #[test]
-    fn vg_uri_parses_root_grouped_and_mount_addresses() {
-        let root = VgUri::parse("vg://prod-infra/stripe-key").expect("root");
+    fn vk_uri_parses_root_grouped_and_mount_addresses() {
+        let root = VkUri::parse("vk://prod-infra/stripe-key").expect("root");
         assert_eq!(
             root.authority(),
-            &VgAuthority::Vault(VaultSlug::parse("prod-infra").expect("slug"))
+            &VkAuthority::Vault(VaultSlug::parse("prod-infra").expect("slug"))
         );
         assert!(root.key().group_prefix().is_none());
         assert_eq!(root.selector(), None);
         assert!(!root.authority().is_mount());
 
         let grouped =
-            VgUri::parse("vg://prod-infra/prod/api/stripe-key#password").expect("grouped");
+            VkUri::parse("vk://prod-infra/prod/api/stripe-key#password").expect("grouped");
         assert_eq!(grouped.key().as_str(), "prod/api/stripe-key");
         assert_eq!(
             grouped.selector(),
-            Some(&VgSelector::Field(
+            Some(&VkSelector::Field(
                 FieldKey::parse("password").expect("field")
             ))
         );
 
-        let mount = VgUri::parse("vg://~team-shared/prod/api/stripe-key").expect("mount");
+        let mount = VkUri::parse("vk://~team-shared/prod/api/stripe-key").expect("mount");
         assert_eq!(
             mount.authority(),
-            &VgAuthority::Mount(MountSlug::parse("team-shared").expect("slug"))
+            &VkAuthority::Mount(MountSlug::parse("team-shared").expect("slug"))
         );
         assert!(mount.authority().is_mount());
         assert_eq!(mount.authority().to_string(), "~team-shared");
@@ -1276,69 +1276,69 @@ mod tests {
     }
 
     #[test]
-    fn vg_uri_rejects_malformed_structure() {
+    fn vk_uri_rejects_malformed_structure() {
         for raw in [
             "",
-            "vg:/prod/key",
+            "vk:/prod/key",
             "https://prod/key",
-            "vg://prod",
-            "vg://prod/",
-            "vg:///key",
-            "vg://prod//key",
-            "vg://prod/key/",
-            "vg://prod/key?query",
-            "vg://prod/a b",
-            "vg://prod/key#",
-            "vg://prod/key#Password",
-            "vg://prod/key#value#url",
-            "vg://Prod/key",
-            "vg://~Team/key",
+            "vk://prod",
+            "vk://prod/",
+            "vk:///key",
+            "vk://prod//key",
+            "vk://prod/key/",
+            "vk://prod/key?query",
+            "vk://prod/a b",
+            "vk://prod/key#",
+            "vk://prod/key#Password",
+            "vk://prod/key#value#url",
+            "vk://Prod/key",
+            "vk://~Team/key",
         ] {
-            assert!(VgUri::parse(raw).is_err(), "{raw:?} must be rejected");
+            assert!(VkUri::parse(raw).is_err(), "{raw:?} must be rejected");
         }
     }
 
     #[test]
-    fn vg_uri_percent_decoding_is_canonical_and_single_pass() {
-        let spaced = VgUri::parse("vg://prod/a%20b").expect("percent-decoded space");
+    fn vk_uri_percent_decoding_is_canonical_and_single_pass() {
+        let spaced = VkUri::parse("vk://prod/a%20b").expect("percent-decoded space");
         assert_eq!(spaced.key().leaf_key().as_str(), "a b");
-        assert_eq!(spaced.to_string(), "vg://prod/a%20b");
+        assert_eq!(spaced.to_string(), "vk://prod/a%20b");
 
-        let unicode = VgUri::parse("vg://prod/caf%C3%A9").expect("percent-decoded utf-8");
+        let unicode = VkUri::parse("vk://prod/caf%C3%A9").expect("percent-decoded utf-8");
         assert_eq!(unicode.key().leaf_key().as_str(), "caf\u{00e9}");
 
         let encoded_printable =
-            VgUri::parse("vg://prod/a%3Ab/c%2Bd").expect("percent-encoded printable ascii");
+            VkUri::parse("vk://prod/a%3Ab/c%2Bd").expect("percent-encoded printable ascii");
         assert_eq!(encoded_printable.key().as_str(), "a:b/c+d");
-        assert_eq!(encoded_printable.to_string(), "vg://prod/a%3Ab/c%2Bd");
+        assert_eq!(encoded_printable.to_string(), "vk://prod/a%3Ab/c%2Bd");
 
         for raw in [
-            "vg://prod/a%2Fb",
-            "vg://prod/a%25b",
-            "vg://prod/a%3Fb",
-            "vg://prod/a%23b",
-            "vg://prod/a%5Cb",
-            "vg://prod/a%4",
-            "vg://prod/a%",
-            "vg://prod/a%zz",
-            "vg://prod/a%4g",
-            "vg://prod/a%2fb",
-            "vg://prod/a%41b",
-            "vg://prod/a%7Eb",
-            "vg://prod/a%2Eb",
-            "vg://prod/%FF",
-            "vg://prod/%00",
-            "vg://prod/%C2%80",
-            "vg://prod/a%0Ab",
-            "vg://prod/a%20",
-            "vg://prod/%20a",
-            "vg://prod/%2520",
-            "vg://prod/%25",
-            "vg://prod/a:b",
-            "vg://prod/a@b",
+            "vk://prod/a%2Fb",
+            "vk://prod/a%25b",
+            "vk://prod/a%3Fb",
+            "vk://prod/a%23b",
+            "vk://prod/a%5Cb",
+            "vk://prod/a%4",
+            "vk://prod/a%",
+            "vk://prod/a%zz",
+            "vk://prod/a%4g",
+            "vk://prod/a%2fb",
+            "vk://prod/a%41b",
+            "vk://prod/a%7Eb",
+            "vk://prod/a%2Eb",
+            "vk://prod/%FF",
+            "vk://prod/%00",
+            "vk://prod/%C2%80",
+            "vk://prod/a%0Ab",
+            "vk://prod/a%20",
+            "vk://prod/%20a",
+            "vk://prod/%2520",
+            "vk://prod/%25",
+            "vk://prod/a:b",
+            "vk://prod/a@b",
         ] {
             assert_eq!(
-                VgUri::parse(raw).map(|uri| uri.to_string()),
+                VkUri::parse(raw).map(|uri| uri.to_string()),
                 Err(UriError::InvalidPath),
                 "{raw:?} must fail closed"
             );
@@ -1346,19 +1346,19 @@ mod tests {
     }
 
     #[test]
-    fn vg_uri_rejects_non_nfc_and_traversal_segments() {
+    fn vk_uri_rejects_non_nfc_and_traversal_segments() {
         for raw in [
-            "vg://prod/cafe%CC%81",
-            "vg://prod/.",
-            "vg://prod/..",
-            "vg://prod/a/../b",
-            "vg://prod/%2E",
-            "vg://prod/%20lead",
-            "vg://prod/trail%20",
-            "vg://prod/a%09b",
+            "vk://prod/cafe%CC%81",
+            "vk://prod/.",
+            "vk://prod/..",
+            "vk://prod/a/../b",
+            "vk://prod/%2E",
+            "vk://prod/%20lead",
+            "vk://prod/trail%20",
+            "vk://prod/a%09b",
         ] {
             assert_eq!(
-                VgUri::parse(raw).map(|uri| uri.to_string()),
+                VkUri::parse(raw).map(|uri| uri.to_string()),
                 Err(UriError::InvalidPath),
                 "{raw:?} must fail closed"
             );
@@ -1366,71 +1366,71 @@ mod tests {
     }
 
     #[test]
-    fn vg_uri_wire_length_bound_is_checked_first() {
-        let prefix_len = "vg://prod/".len();
+    fn vk_uri_wire_length_bound_is_checked_first() {
+        let prefix_len = "vk://prod/".len();
         let at_bound = format!(
-            "vg://prod/{}",
-            "a".repeat(MAX_VG_URI_WIRE_BYTES - prefix_len)
+            "vk://prod/{}",
+            "a".repeat(MAX_VK_URI_WIRE_BYTES - prefix_len)
         );
-        assert_eq!(at_bound.len(), MAX_VG_URI_WIRE_BYTES);
+        assert_eq!(at_bound.len(), MAX_VK_URI_WIRE_BYTES);
         assert_eq!(
-            VgUri::parse(&at_bound).map(|uri| uri.to_string()),
+            VkUri::parse(&at_bound).map(|uri| uri.to_string()),
             Err(UriError::InvalidPath),
             "over-long segment must fail on the segment bound, not the wire bound"
         );
         let over_bound = format!(
-            "vg://prod/{}",
-            "a".repeat(MAX_VG_URI_WIRE_BYTES - prefix_len + 1)
+            "vk://prod/{}",
+            "a".repeat(MAX_VK_URI_WIRE_BYTES - prefix_len + 1)
         );
-        assert_eq!(over_bound.len(), MAX_VG_URI_WIRE_BYTES + 1);
-        assert_eq!(VgUri::parse(&over_bound), Err(UriError::InvalidUri));
+        assert_eq!(over_bound.len(), MAX_VK_URI_WIRE_BYTES + 1);
+        assert_eq!(VkUri::parse(&over_bound), Err(UriError::InvalidUri));
     }
 
     #[test]
-    fn vg_uri_depth_and_key_byte_bounds() {
+    fn vk_uri_depth_and_key_byte_bounds() {
         let nine: Vec<String> = (0..MAX_GROUP_DEPTH).map(|i| format!("g{i}")).collect();
-        assert!(VgUri::parse(&format!("vg://prod/{}/leaf", nine.join("/"))).is_ok());
+        assert!(VkUri::parse(&format!("vk://prod/{}/leaf", nine.join("/"))).is_ok());
         let ten: Vec<String> = (0..=MAX_GROUP_DEPTH).map(|i| format!("g{i}")).collect();
         assert_eq!(
-            VgUri::parse(&format!("vg://prod/{}/leaf", ten.join("/"))),
+            VkUri::parse(&format!("vk://prod/{}/leaf", ten.join("/"))),
             Err(UriError::InvalidPath)
         );
     }
 
     #[test]
-    fn vg_uri_display_parse_round_trip_identity() {
+    fn vk_uri_display_parse_round_trip_identity() {
         let cases = [
-            "vg://prod/stripe-key",
-            "vg://prod/prod/api/stripe-key",
-            "vg://prod/prod/api/stripe-key#password",
-            "vg://prod/login#url",
-            "vg://prod/login#notes",
-            "vg://prod/login#attachment:crt.pem",
-            "vg://~team-shared/db/postgres/password",
-            "vg://prod/a%20b/c%3Ad",
-            "vg://prod/caf%C3%A9/%E9%8D%B5",
-            "vg://prod/a%2Bb/c%3Ad",
+            "vk://prod/stripe-key",
+            "vk://prod/prod/api/stripe-key",
+            "vk://prod/prod/api/stripe-key#password",
+            "vk://prod/login#url",
+            "vk://prod/login#notes",
+            "vk://prod/login#attachment:crt.pem",
+            "vk://~team-shared/db/postgres/password",
+            "vk://prod/a%20b/c%3Ad",
+            "vk://prod/caf%C3%A9/%E9%8D%B5",
+            "vk://prod/a%2Bb/c%3Ad",
         ];
         for raw in cases {
-            let uri = VgUri::parse(raw).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
+            let uri = VkUri::parse(raw).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
             assert_eq!(uri.as_str(), raw);
             assert_eq!(uri.to_string(), raw);
-            assert_eq!(VgUri::parse(uri.as_str()), Ok(uri.clone()));
+            assert_eq!(VkUri::parse(uri.as_str()), Ok(uri.clone()));
         }
     }
 
     #[test]
     fn authority_parse_and_display() {
         assert_eq!(
-            VgAuthority::parse("prod").expect("vault").to_string(),
+            VkAuthority::parse("prod").expect("vault").to_string(),
             "prod"
         );
         assert_eq!(
-            VgAuthority::parse("~team").expect("mount").to_string(),
+            VkAuthority::parse("~team").expect("mount").to_string(),
             "~team"
         );
-        assert_eq!(VgAuthority::parse("~"), Err(UriError::InvalidSlug));
-        assert_eq!(VgAuthority::parse("Pro"), Err(UriError::InvalidSlug));
+        assert_eq!(VkAuthority::parse("~"), Err(UriError::InvalidSlug));
+        assert_eq!(VkAuthority::parse("Pro"), Err(UriError::InvalidSlug));
     }
 
     #[test]
@@ -1586,17 +1586,17 @@ mod tests {
 
     #[test]
     fn address_types_serialize_as_canonical_strings() {
-        let uri = VgUri::parse("vg://prod/prod/api/stripe-key#attachment:crt.pem").expect("uri");
+        let uri = VkUri::parse("vk://prod/prod/api/stripe-key#attachment:crt.pem").expect("uri");
         assert_eq!(
             serde_json::to_string(&uri).expect("json"),
-            "\"vg://prod/prod/api/stripe-key#attachment:crt.pem\""
+            "\"vk://prod/prod/api/stripe-key#attachment:crt.pem\""
         );
         assert_eq!(
             serde_json::to_string(&VaultSlug::parse("prod").expect("slug")).expect("json"),
             "\"prod\""
         );
         assert_eq!(
-            serde_json::to_string(&VgSelector::parse("attachment:crt.pem").expect("selector"))
+            serde_json::to_string(&VkSelector::parse("attachment:crt.pem").expect("selector"))
                 .expect("json"),
             "\"attachment:crt.pem\""
         );

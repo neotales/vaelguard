@@ -1,4 +1,4 @@
-//! Shared JSON wire DTOs for the Mark 2 `vaelguard` HTTP API (`/api/v1/**`) and client SDK.
+//! Shared JSON wire DTOs for the Mark 2 `vaelkeep` HTTP API (`/api/v1/**`) and client SDK.
 //!
 //! Secret, key, and token payloads use redacted zeroizing wrappers ([`WireSecretText`],
 //! [`WireSecretBytes`], [`WireKeyBytes`]) so no bare `String` ever holds secret material,
@@ -476,7 +476,7 @@ pub struct ApiKeyMetaDto {
     pub service_account_id: Option<Id>,
     /// Descriptive name.
     pub name: String,
-    /// Key prefix (`vg`).
+    /// Key prefix (`vk`).
     pub prefix: String,
     /// Attached scopes.
     pub scopes: Vec<String>,
@@ -844,7 +844,7 @@ pub struct SecretFieldDto {
     /// Plaintext value (plain storage, or a revealed sealed value).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<WireSecretText>,
-    /// Pre-sealed `VG01` field bytes (`client_e2ee_double` inputs only).
+    /// Pre-sealed `VK01` field bytes (`client_e2ee_double` inputs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_value: Option<Base64Bytes>,
     /// Seal identifier for `sealed_value`.
@@ -2487,33 +2487,33 @@ pub struct ListAuditResponseDto {
 }
 
 // ---------------------------------------------------------------------------
-// vg:// resolution & search DTOs
+// vk:// resolution & search DTOs
 // ---------------------------------------------------------------------------
 
-/// `POST /api/v1/vg/resolve` request (carries the full `vg://` URI in a redacted body,
+/// `POST /api/v1/vk/resolve` request (carries the full `vk://` URI in a redacted body,
 /// because HTTP URLs strip `#fragments`).
 #[derive(Serialize, Deserialize)]
-pub struct VgResolveRequest {
-    /// Full canonical `vg://` URI (redacted in `Debug`).
+pub struct VkResolveRequest {
+    /// Full canonical `vk://` URI (redacted in `Debug`).
     pub uri: String,
 }
 
-impl fmt::Debug for VgResolveRequest {
+impl fmt::Debug for VkResolveRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VgResolveRequest")
+        f.debug_struct("VkResolveRequest")
             .field("uri", &"[redacted]")
             .finish()
     }
 }
 
-/// `POST /api/v1/vg/resolve` response.
+/// `POST /api/v1/vk/resolve` response.
 ///
 /// Exactly one value arm is populated for native secrets: `value_bytes` for the
 /// primary value, `value_text` for `username` / `url` / `notes` / custom fields,
 /// or `attachment` metadata for `#attachment:<name>` selectors (blob download
 /// remains a separate capability-gated route). Redacted in `Debug`.
 #[derive(Default, Serialize, Deserialize)]
-pub struct VgResolveResponse {
+pub struct VkResolveResponse {
     /// Canonical wire URI that was resolved.
     pub uri: String,
     /// Canonical policy target (`value`, `username`, `url`, `notes`, a field key,
@@ -2539,9 +2539,9 @@ pub struct VgResolveResponse {
     pub attachment: Option<AttachmentMetaDto>,
 }
 
-impl fmt::Debug for VgResolveResponse {
+impl fmt::Debug for VkResolveResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VgResolveResponse")
+        f.debug_struct("VkResolveResponse")
             .field("canonical_target", &self.canonical_target)
             .field("secret_id", &self.secret_id)
             .field("vault_id", &self.vault_id)
@@ -2731,9 +2731,9 @@ mod tests {
     }
 
     #[test]
-    fn vg_resolve_debug_redacts_uri_and_values() {
-        let response = VgResolveResponse {
-            uri: "vg://prod/db/postgres#password".to_owned(),
+    fn vk_resolve_debug_redacts_uri_and_values() {
+        let response = VkResolveResponse {
+            uri: "vk://prod/db/postgres#password".to_owned(),
             canonical_target: "value".to_owned(),
             secret_id: Some(Id::from_u128(1)),
             vault_id: Some(Id::from_u128(2)),

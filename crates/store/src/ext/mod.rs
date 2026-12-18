@@ -2,9 +2,9 @@
 //!
 //! Every extension here is server-only: its tables exist solely in the Mark 2
 //! `remote_server` schema (`vault_meta.store_format = 'remote_server'`, scoped by
-//! `scope_id`). Each store carries its [`vaelguard_core::StoreFormat`] and rejects
-//! every operation on [`vaelguard_core::StoreFormat::LocalSqlite`] with
-//! [`vaelguard_core::StoreError::Unsupported`] via `ensure_remote_server`.
+//! `scope_id`). Each store carries its [`vaelkeep_core::StoreFormat`] and rejects
+//! every operation on [`vaelkeep_core::StoreFormat::LocalSqlite`] with
+//! [`vaelkeep_core::StoreError::Unsupported`] via `ensure_remote_server`.
 pub mod access;
 pub mod jit;
 pub mod kek;
@@ -12,7 +12,7 @@ pub mod pki;
 pub mod remote;
 pub mod wrap;
 
-use vaelguard_core::{StoreError, StoreFormat};
+use vaelkeep_core::{StoreError, StoreFormat};
 
 /// Reject server-only extension operations on a local SQLite store.
 ///

@@ -55,7 +55,7 @@ jobs:
       - name: Build static UI
         working-directory: web
         env:
-          VAELGUARD_UI: static
+          VAELKEEP_UI: static
         run: pnpm build
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -150,7 +150,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Run server tests with embedded UI (--all-features)
-        run: cargo nextest run -p vaelguard-server --all-features --locked
+        run: cargo nextest run -p vaelkeep-server --all-features --locked
 
   cross-platform-test:
     name: workspace tests (${{ matrix.id }})
@@ -198,11 +198,11 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: vaelguard_test
+          POSTGRES_DB: vaelkeep_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d vaelguard_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d vaelkeep_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -222,23 +222,23 @@ jobs:
       - name: Create split-DB vault database
         env:
           PGPASSWORD: postgres
-        run: psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE vaelguard_vault_test;"
+        run: psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE vaelkeep_vault_test;"
 
       - name: Run PostgreSQL VaultStore conformance suite
         env:
-          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
-        run: cargo test -p vaelguard-store --features postgres --test postgres_conformance --locked -- --test-threads=1
+          VAELKEEP_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelkeep_test?sslmode=disable
+        run: cargo test -p vaelkeep-store --features postgres --test postgres_conformance --locked -- --test-threads=1
 
-      - name: Run PostgreSQL vaelguard-server E2E tests (shared + split-DB)
+      - name: Run PostgreSQL vaelkeep-server E2E tests (shared + split-DB)
         env:
-          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
-          VAELGUARD_TEST_POSTGRES_VAULT_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_vault_test?sslmode=disable
-        run: cargo test -p vaelguard-server --test postgres_server --locked -- --test-threads=1
+          VAELKEEP_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelkeep_test?sslmode=disable
+          VAELKEEP_TEST_POSTGRES_VAULT_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelkeep_vault_test?sslmode=disable
+        run: cargo test -p vaelkeep-server --test postgres_server --locked -- --test-threads=1
 
       - name: Run live PostgreSQL JIT provisioning and revocation
         env:
-          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
-        run: cargo test -p vaelguard-server --test postgres_jit --locked -- --test-threads=1
+          VAELKEEP_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelkeep_test?sslmode=disable
+        run: cargo test -p vaelkeep-server --test postgres_jit --locked -- --test-threads=1
 
   mysql-conformance:
     name: mysql 8.4 server conformance
@@ -250,14 +250,14 @@ jobs:
       mysql:
         image: mysql:8.4
         env:
-          MYSQL_ROOT_PASSWORD: vaelguard
-          MYSQL_DATABASE: vaelguard_test
-          MYSQL_USER: vaelguard
-          MYSQL_PASSWORD: vaelguard
+          MYSQL_ROOT_PASSWORD: vaelkeep
+          MYSQL_DATABASE: vaelkeep_test
+          MYSQL_USER: vaelkeep
+          MYSQL_PASSWORD: vaelkeep
         ports:
           - 3306:3306
         options: >-
-          --health-cmd "mysqladmin ping --protocol=TCP -h 127.0.0.1 -u root -pvaelguard"
+          --health-cmd "mysqladmin ping --protocol=TCP -h 127.0.0.1 -u root -pvaelkeep"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
@@ -276,10 +276,10 @@ jobs:
 
       - name: Enable MySQL 8.4 trigger creation for disposable test database
         env:
-          MYSQL_PWD: vaelguard
+          MYSQL_PWD: vaelkeep
         run: mysql --protocol=TCP -h 127.0.0.1 -P 3306 -u root -e "SET GLOBAL log_bin_trust_function_creators = 1;"
 
       - name: Run MySQL vault lifecycle conformance
         env:
-          VAELGUARD_TEST_MYSQL_URL: mysql://vaelguard:vaelguard@127.0.0.1:3306/vaelguard_test?sslmode=plaintext_loopback
-        run: cargo test -p vaelguard-server --test providers mysql_live_full_vault_lifecycle --locked -- --nocapture
+          VAELKEEP_TEST_MYSQL_URL: mysql://vaelkeep:vaelkeep@127.0.0.1:3306/vaelkeep_test?sslmode=plaintext_loopback
+        run: cargo test -p vaelkeep-server --test providers mysql_live_full_vault_lifecycle --locked -- --nocapture

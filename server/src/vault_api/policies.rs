@@ -14,13 +14,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use vaelguard_access::{
+use vaelkeep_access::{
     AccessCapability, AccessDecisionDto, AccessKind, AccessPolicyBindingRecord, AccessPolicyRecord,
     AccessRequest, Binding, CreatePolicyBindingRequestDto, CreatePolicyRequestDto, Effect,
     EmptyPolicy, EvaluatePolicyRequestDto, Policy, PolicyBindingDto, PolicyDocument, PolicyDto,
     PolicyStatus, UpdatePolicyRequestDto, evaluate,
 };
-use vaelguard_core::{AuditOutcome, Id, StoreError};
+use vaelkeep_core::{AuditOutcome, Id, StoreError};
 
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
@@ -421,7 +421,7 @@ async fn simulate(
             Err(_) => None,
         }
     } else if let Some(raw_slug) = req.target.strip_prefix("slug:") {
-        match vaelguard_core::VaultSlug::parse(raw_slug) {
+        match vaelkeep_core::VaultSlug::parse(raw_slug) {
             Ok(slug) => state
                 .vault_store
                 .get_vault_by_slug(caller.scope_id, &slug)
@@ -445,7 +445,7 @@ async fn simulate(
     }
     let mut tags = Vec::with_capacity(req.tags.len());
     for raw in &req.tags {
-        match vaelguard_core::VaultSecretTag::parse_pair(raw) {
+        match vaelkeep_core::VaultSecretTag::parse_pair(raw) {
             Ok(tag) => tags.push(tag),
             Err(_) => return Err(fail(StatusCode::BAD_REQUEST, "invalid_tag")),
         }
@@ -461,13 +461,13 @@ async fn simulate(
         secret_key: req
             .path
             .as_deref()
-            .and_then(|p| vaelguard_core::SecretKey::parse(p).ok()),
+            .and_then(|p| vaelkeep_core::SecretKey::parse(p).ok()),
         secret_type: req.secret_type,
         tags,
         field_key: req
             .field_key
             .as_deref()
-            .and_then(|k| vaelguard_core::FieldKey::parse(k).ok()),
+            .and_then(|k| vaelkeep_core::FieldKey::parse(k).ok()),
         field_id: req.field_id,
         ..AccessRequest::default()
     };

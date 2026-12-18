@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_jit::{
+use vaelkeep_jit::{
     TargetConfig,
     cloud::{parse_aws_response, parse_azure_response, parse_gcp_response, validate_cloud_url},
 };

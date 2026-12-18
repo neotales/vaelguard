@@ -3,7 +3,7 @@
 //! Security invariants:
 //! - Zero `unsafe` code; constant-time GF(256) arithmetic (no secret-indexed lookup tables).
 //! - Polynomial `x^8 + x^4 + x^3 + x + 1` (`0x11b`).
-//! - Authenticated share encoding (`vgq1:<base64url_no_pad>`), binding `(version, threshold,
+//! - Authenticated share encoding (`vkq1:<base64url_no_pad>`), binding `(version, threshold,
 //!   total_shares, share_index, quorum_epoch_id, share_bytes, kek_commitment, share_mac)`
 //!   so typos, truncation, bit-flips, and cross-ceremony share mixing fail closed immediately.
 //! - Secret shares and reconstructed KEKs live inside `Zeroizing` and are cleared on completion,
@@ -16,13 +16,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use vaelguard_core::{Id, KeyBytes};
+use vaelkeep_core::{Id, KeyBytes};
 use zeroize::Zeroizing;
 
 /// Share string prefix for v1 authenticated quorum shares.
-pub const QUORUM_SHARE_PREFIX: &str = "vgq1:";
+pub const QUORUM_SHARE_PREFIX: &str = "vkq1:";
 
-const SHARE_MAGIC: &[u8; 4] = b"VGQ1";
+const SHARE_MAGIC: &[u8; 4] = b"VKQ1";
 const SHARE_VERSION: u8 = 1;
 const MIN_THRESHOLD: u8 = 2;
 const MAX_SHARES: u8 = 16;
@@ -138,7 +138,7 @@ const fn gf256_inv(a: u8) -> u8 {
 
 fn compute_kek_commitment(epoch: Id, threshold: u8, total_shares: u8, kek: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-quorum-kek-v1\0");
+    hasher.update(b"vaelkeep-quorum-kek-v1\0");
     hasher.update(epoch.as_bytes());
     hasher.update([threshold, total_shares]);
     hasher.update(kek);
@@ -150,7 +150,7 @@ fn compute_kek_commitment(epoch: Id, threshold: u8, total_shares: u8, kek: &[u8;
 #[must_use]
 pub fn derive_quorum_mac_key(digest_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-quorum-issuer-mac-v1\0");
+    hasher.update(b"vaelkeep-quorum-issuer-mac-v1\0");
     hasher.update(digest_key);
     Zeroizing::new(hasher.finalize().into())
 }
@@ -162,7 +162,7 @@ fn compute_share_mac(
     kek_commitment: &[u8; 32],
 ) -> [u8; 16] {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-quorum-share-v1\0");
+    hasher.update(b"vaelkeep-quorum-share-v1\0");
     if let Some(key) = mac_key {
         hasher.update([1u8]);
         hasher.update(key);
@@ -255,7 +255,7 @@ pub fn split_kek_into_shares_authenticated(
     Ok((epoch, encoded_shares))
 }
 
-/// Parse and structurally verify a `vgq1:<base64url>` quorum share string.
+/// Parse and structurally verify a `vkq1:<base64url>` quorum share string.
 ///
 /// Safe for untrusted inputs (bounded length, strict base64url decode, constant-time MAC check).
 ///
@@ -265,7 +265,7 @@ pub fn parse_quorum_share(raw_input: &str) -> Result<QuorumShare, QuorumError> {
     parse_quorum_share_authenticated(raw_input, None)
 }
 
-/// Parse and issuer-authenticate a `vgq1:<base64url>` quorum share string against `mac_key`.
+/// Parse and issuer-authenticate a `vkq1:<base64url>` quorum share string against `mac_key`.
 ///
 /// # Errors
 /// Returns [`QuorumError::InvalidShare`] on any syntax, version, bounds, or keyed MAC failure.

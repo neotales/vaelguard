@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 
 use serde::{Deserialize, Serialize};
-use vaelguard_core::{ActorKind, Id, Timestamp};
+use vaelkeep_core::{ActorKind, Id, Timestamp};
 
 use crate::{
     AccessCapability, AccessDecision, AccessKind, Effect, PolicyDocument, Principal, PrincipalKind,

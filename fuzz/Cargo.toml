@@ -1,11 +1,11 @@
 [package]
-name = "vaelguard-fuzz"
+name = "vaelkeep-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
-repository = "https://github.com/vaelworks/vaelguard"
-homepage = "https://github.com/vaelworks/vaelguard"
+repository = "https://github.com/vaelworks/vaelkeep"
+homepage = "https://github.com/vaelworks/vaelkeep"
 
 [package.metadata]
 cargo-fuzz = true
@@ -15,20 +15,20 @@ axum = "0.8"
 ed25519-dalek = "3.0.0"
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
-vaelguard-access = { path = "../crates/access" }
-vaelguard = { path = "../cli" }
-vaelguard-client = { path = "../crates/client" }
-vaelguard-core = { path = "../crates/core" }
-vaelguard-daemon = { path = "../crates/daemon" }
-vaelguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
-vaelguard-store = { path = "../crates/store", features = ["sqlite"] }
-vaelguard-server = { path = "../server" }
+vaelkeep-access = { path = "../crates/access" }
+vaelkeep = { path = "../cli" }
+vaelkeep-client = { path = "../crates/client" }
+vaelkeep-core = { path = "../crates/core" }
+vaelkeep-daemon = { path = "../crates/daemon" }
+vaelkeep-seal = { path = "../crates/seal", features = ["fuzzing"] }
+vaelkeep-store = { path = "../crates/store", features = ["sqlite"] }
+vaelkeep-server = { path = "../server" }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
-vaelguard-import-kdbx = { path = "../crates/import-kdbx" }
-vaelguard-pki = { path = "../crates/pki" }
-vaelguard-remote = { path = "../crates/remote" }
-vaelguard-jit = { path = "../crates/jit" }
+vaelkeep-import-kdbx = { path = "../crates/import-kdbx" }
+vaelkeep-pki = { path = "../crates/pki" }
+vaelkeep-remote = { path = "../crates/remote" }
+vaelkeep-jit = { path = "../crates/jit" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -108,15 +108,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "vgpm2_codec"
-path = "fuzz_targets/vgpm2_codec.rs"
+name = "vkpm2_codec"
+path = "fuzz_targets/vkpm2_codec.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "vg_uri_parser"
-path = "fuzz_targets/vg_uri_parser.rs"
+name = "vk_uri_parser"
+path = "fuzz_targets/vk_uri_parser.rs"
 test = false
 doc = false
 bench = false
@@ -220,8 +220,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "vgdb1_container_parser"
-path = "fuzz_targets/vgdb1_container_parser.rs"
+name = "vkdb1_container_parser"
+path = "fuzz_targets/vkdb1_container_parser.rs"
 test = false
 doc = false
 bench = false

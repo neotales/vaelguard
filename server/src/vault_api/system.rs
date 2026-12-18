@@ -9,8 +9,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
-use vaelguard_core::api::{UnlockRequestDto, WireSecretText};
-use vaelguard_core::{ActorKind, AuditOutcome, VaultStore};
+use vaelkeep_core::api::{UnlockRequestDto, WireSecretText};
+use vaelkeep_core::{ActorKind, AuditOutcome, VaultStore};
 
 use crate::quorum::{
     QuorumError, QuorumSubmission, derive_quorum_mac_key, parse_quorum_share_authenticated,

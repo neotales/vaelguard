@@ -1,11 +1,11 @@
-//! Secrets (`vault_secret`): 1-seek root / 2-seek grouped `vg://` lookup,
+//! Secrets (`vault_secret`): 1-seek root / 2-seek grouped `vk://` lookup,
 //! flat-key group auto-creation, CAS updates, metadata patches, trash /
 //! restore / purge, sibling reorder.
 
 use std::collections::HashSet;
 
 use neotales_dbapi::query::prelude::{Delete, Select, Update, col};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, CreateSecretRequest, Id, PatchField, PathSegment, ROOT_UUID,
     SecretAddressWrite, SecretKey, StoreError, Timestamp, UpdateSecretMetadataRequest,
     UpdateSecretRequest, VaultAuditInput, VaultGroup, VaultSecret, validate_plaintext_url,
@@ -130,7 +130,7 @@ pub(crate) async fn resolve_address_tx(
 pub(crate) async fn create_missing_groups_tx(
     tx: &mut dyn DialectExec,
     vault_id: Id,
-    prefix: &vaelguard_core::GroupPrefix,
+    prefix: &vaelkeep_core::GroupPrefix,
     now: Timestamp,
 ) -> Result<VaultGroup, StoreError> {
     let mut parent_id: Option<Id> = None;
@@ -138,7 +138,7 @@ pub(crate) async fn create_missing_groups_tx(
     let mut segments: Vec<PathSegment> = Vec::new();
     for segment in prefix.segments() {
         segments.push(segment.clone());
-        let cumulative = vaelguard_core::GroupPrefix::from_segments(&segments)
+        let cumulative = vaelkeep_core::GroupPrefix::from_segments(&segments)
             .map_err(|_| StoreError::Invalid)?;
         match super::groups::load_group_by_prefix_tx(tx, vault_id, cumulative.as_str()).await {
             Ok(group) => {
@@ -772,7 +772,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
         if let Some(icon) = icon_id {
-            vaelguard_core::validate_icon_id(icon)?;
+            vaelkeep_core::validate_icon_id(icon)?;
         }
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;

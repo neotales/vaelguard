@@ -1,22 +1,22 @@
 [package]
-name = "vaelguard-desktop"
+name = "vaelkeep-desktop"
 version = "0.0.0-alpha.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 publish = false
-repository = "https://github.com/vaelworks/vaelguard"
-homepage = "https://github.com/vaelworks/vaelguard"
+repository = "https://github.com/vaelworks/vaelkeep"
+homepage = "https://github.com/vaelworks/vaelkeep"
 
 [workspace]
 
 [dependencies]
-vaelguard-core = { path = "../crates/core" }
-vaelguard-seal = { path = "../crates/seal" }
-vaelguard-store = { path = "../crates/store", features = ["sqlite"] }
-vaelguard-client = { path = "../crates/client" }
-vaelguard-daemon = { path = "../crates/daemon" }
-vaelguard-import-kdbx = { path = "../crates/import-kdbx" }
+vaelkeep-core = { path = "../crates/core" }
+vaelkeep-seal = { path = "../crates/seal" }
+vaelkeep-store = { path = "../crates/store", features = ["sqlite"] }
+vaelkeep-client = { path = "../crates/client" }
+vaelkeep-daemon = { path = "../crates/daemon" }
+vaelkeep-import-kdbx = { path = "../crates/import-kdbx" }
 ed25519-dalek = "3.0.0"
 getrandom = "0.4"
 p256 = "0.14.0"
@@ -37,7 +37,7 @@ libc = "0.2.191"
 axum = "0.8.9"
 neotales-age = "0.1.0"
 tempfile = "3.27"
-vaelguard-server = { path = "../server" }
+vaelkeep-server = { path = "../server" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be" }

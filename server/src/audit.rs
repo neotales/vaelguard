@@ -22,7 +22,7 @@ use neotales_notification_sinks::{
 use serde::Serialize;
 use sha2::Digest as _;
 use subtle::ConstantTimeEq as _;
-use vaelguard_core::{Id, StoreError, VaultAudit, VaultAuditInput, VaultStore};
+use vaelkeep_core::{Id, StoreError, VaultAudit, VaultAuditInput, VaultStore};
 use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH, HashChainSink, is_valid_chain_hash};
 use vaelx_audit_core::{AuditOutcome, AuditRecord, OtelContext};
 use vaelx_audit_sink_dbapi::DbapiAuditSink;
@@ -80,7 +80,7 @@ impl AuditHook for VaelxAuditHook {
                 parent_span_id: event.trace.parent_span_id.clone(),
                 trace_flags: event.trace.trace_flags,
                 trace_state: event.trace.trace_state.clone(),
-                service_name: Some("vaelguard".to_owned()),
+                service_name: Some("vaelkeep".to_owned()),
             };
             record = record.with_otel(otel);
         }
@@ -94,7 +94,7 @@ impl AuditHook for VaelxAuditHook {
     }
 }
 
-/// Build the default `vaelguard` [`AuditPipeline`] backed by [`DbapiAuditSink`] on `pool`
+/// Build the default `vaelkeep` [`AuditPipeline`] backed by [`DbapiAuditSink`] on `pool`
 /// with SHA-256 hash-chaining.
 ///
 /// Verify all legacy `vaelx-audit 0.0.0-alpha.2` epochs and resume from the latest tip.
@@ -337,7 +337,7 @@ pub async fn build_audit_pipeline(
     Ok(Arc::new(
         AuditPipeline::builder()
             .with_chained_sink(Arc::new(chain))
-            .with_service_name("vaelguard")
+            .with_service_name("vaelkeep")
             .build()
             .map_err(|_| query_failure())?,
     ))
@@ -376,7 +376,7 @@ fn verify_linear_v1_chain(records: Vec<AuditRecord>, anchor: &str) -> Result<Str
 #[derive(Serialize)]
 // Fixes declaration-order serialization for the 14 outer fields and OtelContext.
 // Multi-key nested metadata and dimensions maps rely on serde_json/preserve_order,
-// as enabled in pre-0.1.0 vaelguard builds.
+// as enabled in pre-0.1.0 vaelkeep builds.
 struct LegacyAuditCanonical<'a> {
     prev_hash: &'a str,
     id: String,
@@ -478,7 +478,7 @@ fn parse_severity(raw: &str) -> Severity {
     }
 }
 
-/// Build the default `vaelguard` [`AlertRouter`] (`neotales-notification-sinks`) and spawn its
+/// Build the default `vaelkeep` [`AlertRouter`] (`neotales-notification-sinks`) and spawn its
 /// bounded non-blocking dispatcher.
 ///
 /// # Panics
@@ -503,7 +503,7 @@ pub fn build_alert_handle_from_config(
     let mut router = AlertRouter::new()
         .with_dedupe_window(Duration::from_secs(settings.dedupe_window_secs.max(1)))
         .with_rule(
-            SinkRule::new(LogSink::new("vaelguard-log"))
+            SinkRule::new(LogSink::new("vaelkeep-log"))
                 .min_severity(parse_severity(&settings.min_log_severity)),
         );
 
@@ -540,7 +540,7 @@ pub fn notify_security_event(
     title: &str,
     message: &str,
 ) {
-    let event = AlertEvent::new(severity, kind, title, message).with_source("vaelguard-server");
+    let event = AlertEvent::new(severity, kind, title, message).with_source("vaelkeep-server");
     let _ = handle.try_notify(event);
 }
 

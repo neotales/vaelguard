@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Milestone L3A succinct local-first `vaelguard` CLI.
+//! End-to-end integration tests for Milestone L3A succinct local-first `vaelkeep` CLI.
 
 #![allow(
     missing_docs,
@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use neotales_age::AgeKey;
 use serde_json::Value;
-use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
-use vaelguard_core::{KeyBodyFormat, KeyKind, KeyUsage, SecretBytes};
-use vaelguard_daemon::{DaemonConfig, DaemonServer};
-use vaelguard_seal::{create_pfx_with_iterations, generate_key, open_pfx, sha1_prefix_and_suffix};
+use vaelkeep_client::{ClipboardBackend as _, InMemoryClipboard};
+use vaelkeep_core::{KeyBodyFormat, KeyKind, KeyUsage, SecretBytes};
+use vaelkeep_daemon::{DaemonConfig, DaemonServer};
+use vaelkeep_seal::{create_pfx_with_iterations, generate_key, open_pfx, sha1_prefix_and_suffix};
 
-fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelguard")
+fn vk_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vaelkeep")
 }
 
 struct IsolatedEnv<'a> {
@@ -34,15 +34,15 @@ fn run_vg(
     extra_envs: &[(&str, &str)],
     stdin_bytes: Option<&[u8]>,
 ) -> Output {
-    let mut cmd = Command::new(vg_bin());
+    let mut cmd = Command::new(vk_bin());
     cmd.args(args);
-    cmd.env_remove("VAELGUARD_SERVER");
-    cmd.env_remove("VAELGUARD_API_KEY");
-    cmd.env_remove("VAELGUARD_LOCAL_DB");
-    cmd.env_remove("VAELGUARD_VAULT");
-    cmd.env_remove("VAELGUARD_RUNTIME_DIR");
-    cmd.env("VAELGUARD_CONFIG_DIR", env.cfg_dir);
-    cmd.env("VAELGUARD_DATA_DIR", env.data_dir);
+    cmd.env_remove("VAELKEEP_SERVER");
+    cmd.env_remove("VAELKEEP_API_KEY");
+    cmd.env_remove("VAELKEEP_LOCAL_DB");
+    cmd.env_remove("VAELKEEP_VAULT");
+    cmd.env_remove("VAELKEEP_RUNTIME_DIR");
+    cmd.env("VAELKEEP_CONFIG_DIR", env.cfg_dir);
+    cmd.env("VAELKEEP_DATA_DIR", env.data_dir);
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
@@ -50,16 +50,16 @@ fn run_vg(
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn vaelguard");
+        let mut child = cmd.spawn().expect("spawn vaelkeep");
         child
             .stdin
             .as_mut()
             .expect("stdin")
             .write_all(input)
             .expect("write stdin");
-        child.wait_with_output().expect("wait vaelguard")
+        child.wait_with_output().expect("wait vaelkeep")
     } else {
-        cmd.output().expect("run vaelguard")
+        cmd.output().expect("run vaelkeep")
     }
 }
 
@@ -142,7 +142,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     let pw1 = "master-passphrase-1";
     let pw2 = "work-passphrase-2";
 
-    // 1. `vg init` creates default.vgdb + "default" vault + config.json
+    // 1. `vk init` creates default.vkdb + "default" vault + config.json
     let out = run_vg(
         &env,
         &["init", "--password-env", "PW", "--json"],
@@ -153,7 +153,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(init_json["alias"], "default");
     assert_eq!(init_json["active_vault"], "default");
-    assert!(data_dir.join("default.vgdb").is_file());
+    assert!(data_dir.join("default.vkdb").is_file());
     assert!(cfg_dir.join("config.json").is_file());
 
     // 2. Zero-typing `s`, `ls`, `show`, `g` without --local-db or --vault
@@ -173,7 +173,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
         &[("PW", pw1), ("SEC_VAL", "s3cr3t-db-value")],
         None,
     );
-    assert_ok(&out, "vg s");
+    assert_ok(&out, "vk s");
 
     let out = run_vg(
         &env,
@@ -181,7 +181,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
         &[("PW", pw1)],
         None,
     );
-    assert_ok(&out, "vg ls");
+    assert_ok(&out, "vk ls");
     let list: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["key"], "db/prod");
@@ -192,12 +192,12 @@ fn zero_typing_init_profiles_and_short_aliases() {
         &[("PW", pw1)],
         None,
     );
-    assert_ok(&out, "vg show");
+    assert_ok(&out, "vk show");
     let show_str = String::from_utf8_lossy(&out.stdout);
     assert!(show_str.contains("db/prod"));
     assert!(
         !show_str.contains("s3cr3t-db-value"),
-        "vg show must NEVER print secret bytes"
+        "vk show must NEVER print secret bytes"
     );
 
     let out = run_vg(
@@ -206,13 +206,13 @@ fn zero_typing_init_profiles_and_short_aliases() {
         &[("PW", pw1)],
         None,
     );
-    assert_ok(&out, "vg g");
+    assert_ok(&out, "vk g");
     assert_eq!(out.stdout, b"s3cr3t-db-value");
 
-    // 3. Multi-.vgdb profile management (`init <file>`, `db ls/add/use`, `use`).
-    // Mark 2 local `.vgdb` files hold exactly one vault ("default"), so vault
+    // 3. Multi-.vkdb profile management (`init <file>`, `db ls/add/use`, `use`).
+    // Mark 2 local `.vkdb` files hold exactly one vault ("default"), so vault
     // management here verifies the singleton instead of creating new vaults.
-    let work_db = dir.path().join("work.vgdb");
+    let work_db = dir.path().join("work.vkdb");
     let out = run_vg(
         &env,
         &[
@@ -227,7 +227,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
         &[("PW2", pw2)],
         None,
     );
-    assert_ok(&out, "init work.vgdb");
+    assert_ok(&out, "init work.vkdb");
 
     let out = run_vg(&env, &["db", "ls", "--json"], &[], None);
     assert_ok(&out, "db ls");
@@ -279,7 +279,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     assert_ok(&out, "g in default vault");
     assert_eq!(out.stdout, b"team-secret");
 
-    // 4. `vg rm` (trash & --purge)
+    // 4. `vk rm` (trash & --purge)
     assert_ok(
         &run_vg(
             &env,
@@ -287,7 +287,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
             &[("PW", pw1)],
             None,
         ),
-        "vg rm trash",
+        "vk rm trash",
     );
     let gone_out = run_vg(
         &env,
@@ -303,11 +303,11 @@ fn zero_typing_init_profiles_and_short_aliases() {
             &[("PW", pw1)],
             None,
         ),
-        "vg rm --purge",
+        "vk rm --purge",
     );
 
-    // 5. Anti-collapse `--keyring` rejection & fail-closed `--fido2` without PRF must leave NO orphan .vgdb!
-    let orphan_kr_db = dir.path().join("orphan-kr.vgdb");
+    // 5. Anti-collapse `--keyring` rejection & fail-closed `--fido2` without PRF must leave NO orphan .vkdb!
+    let orphan_kr_db = dir.path().join("orphan-kr.vkdb");
     let rejected_kr = run_vg(
         &env,
         &[
@@ -334,10 +334,10 @@ fn zero_typing_init_profiles_and_short_aliases() {
     );
     assert!(
         !orphan_kr_db.exists(),
-        "rejected init --keyring must not leave orphan .vgdb"
+        "rejected init --keyring must not leave orphan .vkdb"
     );
 
-    let orphan_fido_db = dir.path().join("orphan-fido.vgdb");
+    let orphan_fido_db = dir.path().join("orphan-fido.vkdb");
     let rejected_fido = run_vg(
         &env,
         &[
@@ -356,7 +356,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
     );
     assert!(
         !orphan_fido_db.exists(),
-        "rejected init --fido2 must not leave orphan .vgdb"
+        "rejected init --fido2 must not leave orphan .vkdb"
     );
 }
 
@@ -374,7 +374,7 @@ fn gen_otp_and_offline_leak() {
     let out = run_vg(&env, &["init", "--password-env", "PW"], &[("PW", pw)], None);
     assert_ok(&out, "init");
 
-    // 1. `vg gen` password & diceware
+    // 1. `vk gen` password & diceware
     let out = run_vg(
         &env,
         &[
@@ -390,7 +390,7 @@ fn gen_otp_and_offline_leak() {
         &[],
         None,
     );
-    assert_ok(&out, "vg gen password");
+    assert_ok(&out, "vk gen password");
     let gen_pw: Value = serde_json::from_slice(&out.stdout).unwrap();
     let pw_str = gen_pw["secret"].as_str().unwrap();
     assert_eq!(pw_str.len(), 20);
@@ -403,7 +403,7 @@ fn gen_otp_and_offline_leak() {
         &[],
         None,
     );
-    assert_ok(&out, "vg gpw diceware");
+    assert_ok(&out, "vk gpw diceware");
     let gen_phrase: Value = serde_json::from_slice(&out.stdout).unwrap();
     let phrase_str = gen_phrase["secret"].as_str().unwrap();
     assert_eq!(phrase_str.split('_').count(), 5);
@@ -516,7 +516,7 @@ fn gen_otp_and_offline_leak() {
     assert_eq!(h1["code"], "282760");
     assert_eq!(h2["code"], "996554");
 
-    // 3. Offline breach check (`vg leak --all --hashlist`)
+    // 3. Offline breach check (`vk leak --all --hashlist`)
     let split = sha1_prefix_and_suffix(&SecretBytes::from_slice(leaked_pw.as_bytes()));
     let hashlist_path = dir.path().join("hibp.txt");
     std::fs::write(
@@ -539,7 +539,7 @@ fn gen_otp_and_offline_leak() {
         &[("PW", pw)],
         None,
     );
-    assert_ok(&out, "vg leak --all");
+    assert_ok(&out, "vk leak --all");
     let leak_res: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     let totp_res = leak_res.iter().find(|r| r["key"] == "logins/totp").unwrap();
     let hotp_res = leak_res.iter().find(|r| r["key"] == "logins/hotp").unwrap();
@@ -954,7 +954,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
 }
 
 #[test]
-fn age_export_import_and_vgdb_merge() {
+fn age_export_import_and_vkdb_merge() {
     let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
@@ -965,7 +965,7 @@ fn age_export_import_and_vgdb_merge() {
     let src_pw = "source-archive-pass";
     let dst_pw = "dest-archive-pass";
 
-    let src_db = dir.path().join("src.vgdb");
+    let src_db = dir.path().join("src.vkdb");
     assert_ok(
         &run_vg(
             &env,
@@ -1035,8 +1035,8 @@ fn age_export_import_and_vgdb_merge() {
         "exp passphrase",
     );
 
-    // 2. Import X25519 into fresh dst1.vgdb
-    let dst1_db = dir.path().join("dst1.vgdb");
+    // 2. Import X25519 into fresh dst1.vkdb
+    let dst1_db = dir.path().join("dst1.vkdb");
     assert_ok(
         &run_vg(
             &env,
@@ -1078,8 +1078,8 @@ fn age_export_import_and_vgdb_merge() {
     assert_ok(&out, "g imported x25519");
     assert_eq!(out.stdout, b"from-src");
 
-    // 3. Import passphrase into fresh dst2.vgdb
-    let dst2_db = dir.path().join("dst2.vgdb");
+    // 3. Import passphrase into fresh dst2.vkdb
+    let dst2_db = dir.path().join("dst2.vkdb");
     assert_ok(
         &run_vg(
             &env,
@@ -1121,8 +1121,8 @@ fn age_export_import_and_vgdb_merge() {
     assert_ok(&out, "g imported passphrase");
     assert_eq!(out.stdout, b"from-src");
 
-    // 4. `.vgdb` merge with conflict preservation (`keep-both`)
-    let dst3_db = dir.path().join("dst3.vgdb");
+    // 4. `.vkdb` merge with conflict preservation (`keep-both`)
+    let dst3_db = dir.path().join("dst3.vkdb");
     assert_ok(
         &run_vg(
             &env,
@@ -1164,7 +1164,7 @@ fn age_export_import_and_vgdb_merge() {
         &[("DPW", dst_pw), ("SPW", src_pw)],
         None,
     );
-    assert_ok(&out, "vg merge");
+    assert_ok(&out, "vk merge");
     let merge_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(merge_json["conflicts"].as_array().unwrap().len(), 1);
     let out = run_vg(
@@ -1218,13 +1218,13 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
                 ssh_agent_enabled: true,
                 ssh_agent_lease_ttl: std::time::Duration::from_mins(15),
             },
-            Arc::clone(&clipboard) as Arc<dyn vaelguard_client::ClipboardBackend>,
+            Arc::clone(&clipboard) as Arc<dyn vaelkeep_client::ClipboardBackend>,
         )
         .expect("start daemon")
     });
     let rt_str = rt_dir.to_str().unwrap();
 
-    // 1. `vg u` unlocks into daemon
+    // 1. `vk u` unlocks into daemon
     assert_ok(
         &run_vg(
             &env,
@@ -1239,17 +1239,17 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
             &[("PW", pw)],
             None,
         ),
-        "vg u",
+        "vk u",
     );
 
-    // 2. Passwordless `vg ls` and `vg g` routed transparently through daemon
+    // 2. Passwordless `vk ls` and `vk g` routed transparently through daemon
     let out = run_vg(&env, &["ls", "--socket-dir", rt_str, "--json"], &[], None);
-    assert_ok(&out, "passwordless vg ls");
+    assert_ok(&out, "passwordless vk ls");
     let items: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(items.len(), 1);
 
     let out = run_vg(&env, &["g", "db/pass", "--socket-dir", rt_str], &[], None);
-    assert_ok(&out, "passwordless vg g");
+    assert_ok(&out, "passwordless vk g");
     assert_eq!(out.stdout, b"super-secret-db-pass");
 
     // 3. Timed clipboard via daemon
@@ -1260,7 +1260,7 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
             &[],
             None,
         ),
-        "vg g -c",
+        "vk g -c",
     );
     let cb_val = rt_tokio
         .block_on(clipboard.get_text())
@@ -1291,7 +1291,7 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
     );
     assert!(rt_tokio.block_on(clipboard.get_text()).unwrap().is_none());
 
-    // 4. `vg pol add` + `vg pol token issue` + `vg x -B ... --token-env ...` over agent.sock
+    // 4. `vk pol add` + `vk pol token issue` + `vk x -B ... --token-env ...` over agent.sock
     let probe_src = dir.path().join("probe.rs");
     let probe_bin = dir.path().join(if cfg!(windows) {
         "db-probe.exe"
@@ -1344,7 +1344,7 @@ fn main() {
         &[],
         None,
     );
-    assert_ok(&out, "vg pol add");
+    assert_ok(&out, "vk pol add");
     let pol_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     let pol_id = pol_json["id"].as_str().unwrap();
 
@@ -1367,17 +1367,17 @@ fn main() {
         &[],
         None,
     );
-    assert_ok(&out, "vg pol token issue");
+    assert_ok(&out, "vk pol token issue");
     let tok_json: Value = serde_json::from_slice(&out.stdout).unwrap();
     let raw_vgc = tok_json["token"].as_str().unwrap();
-    assert!(raw_vgc.starts_with("vgc_"));
+    assert!(raw_vgc.starts_with("vkc_"));
 
     let out = run_vg(
         &env,
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/db/pass",
+            "DB_PASS=vk://default/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1388,7 +1388,7 @@ fn main() {
         &[("AGENT_TOK", raw_vgc)],
         None,
     );
-    assert_ok(&out, "vg x via agent.sock");
+    assert_ok(&out, "vk x via agent.sock");
     let exec_stdout = String::from_utf8_lossy(&out.stdout);
     assert!(exec_stdout.contains("DB_PASS=super-secret-db-pass|AGENT_TOK=false"));
 
@@ -1398,7 +1398,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/db/pass",
+            "DB_PASS=vk://default/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1421,7 +1421,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://othervault/db/pass",
+            "DB_PASS=vk://othervault/db/pass",
             "--token-env",
             "AGENT_TOK",
             "--socket-dir",
@@ -1468,7 +1468,7 @@ fn main() {
             &[
                 "x",
                 "-B",
-                "DB_PASS=vg://default/db/pass",
+                "DB_PASS=vk://default/db/pass",
                 "--token-env",
                 "ONCE_TOK",
                 "--socket-dir",
@@ -1486,7 +1486,7 @@ fn main() {
         &[
             "x",
             "-B",
-            "DB_PASS=vg://default/db/pass",
+            "DB_PASS=vk://default/db/pass",
             "--token-env",
             "ONCE_TOK",
             "--socket-dir",
@@ -1550,15 +1550,15 @@ fn main() {
         "pol token revoke",
     );
 
-    // 5. `vg l` locks and wipes unlocked session in daemon
+    // 5. `vk l` locks and wipes unlocked session in daemon
     assert_ok(
         &run_vg(&env, &["l", "--socket-dir", rt_str], &[], None),
-        "vg l",
+        "vk l",
     );
     let unlocked = rt_tokio.block_on(server.unlocked_db_paths());
     assert!(unlocked.is_empty(), "lock must wipe session");
 
-    // Passwordless `vg ls` must now fail without daemon session or password
+    // Passwordless `vk ls` must now fail without daemon session or password
     let locked_out = run_vg(&env, &["ls", "--socket-dir", rt_str], &[], None);
     assert!(!locked_out.status.success());
 

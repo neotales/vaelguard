@@ -5,8 +5,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use vaelguard_jit::{cloud::*, db::*, vm::*, *};
-use vaelguard_pki::{
+use vaelkeep_jit::{cloud::*, db::*, vm::*, *};
+use vaelkeep_pki::{
     CaAlgorithm, GeneratedSshCa, PkiError, SignedSshCert, SshCaSigner, SshCertType, SshRolePolicy,
     SshSignRequest, create_ssh_ca, sign_ssh_certificate,
 };
@@ -342,7 +342,7 @@ fn entropy_generation_and_redaction() {
     let mut usernames = std::collections::BTreeSet::new();
     for _ in 0..64 {
         let username = generate_username().unwrap();
-        assert!(username.starts_with("vg_jit_"));
+        assert!(username.starts_with("vk_jit_"));
         assert!(username.len() <= 32);
         assert!(SqlIdentifier::parse(&username).is_ok());
         assert!(usernames.insert(username));
@@ -380,9 +380,9 @@ impl DbExecutor for RecordingDb {
     async fn execute(&self, statements: &[DbStatement]) -> Result<(), JitError> {
         for s in statements {
             for p in &s.parameters {
-                assert!(!s.sql.contains(p.expose()) || p.expose().starts_with("vg_jit_"));
+                assert!(!s.sql.contains(p.expose()) || p.expose().starts_with("vk_jit_"));
                 assert!(
-                    !format!("{s:?}").contains(p.expose()) || p.expose().starts_with("vg_jit_")
+                    !format!("{s:?}").contains(p.expose()) || p.expose().starts_with("vk_jit_")
                 );
                 assert_eq!(format!("{p:?}"), "SecretText([redacted])");
             }
@@ -464,7 +464,7 @@ async fn database_preparation_exposes_pending_metadata_before_provider_call() {
     let t = db_target("postgres");
     let prepared = DbDriver::<RecordingDb>::prepare(&t, 900, NOW).unwrap();
     let pending = prepared.lease().clone();
-    assert!(pending.username.starts_with("vg_jit_"));
+    assert!(pending.username.starts_with("vk_jit_"));
     assert_eq!(pending.expires_at, NOW + 900);
     assert!(executor.batches.lock().unwrap().is_empty());
     assert!(format!("{prepared:?}").contains("[redacted]"));
@@ -486,9 +486,9 @@ fn database_templates_reject_unrelated_principals() {
     let t = db_target("postgres");
     for name in [
         "root",
-        "vg_jit_x;drop",
-        "vg_jit_abc",
-        "vg_jit_aaaaaaaaaaaaaaaaaaaaaaaA",
+        "vk_jit_x;drop",
+        "vk_jit_abc",
+        "vk_jit_aaaaaaaaaaaaaaaaaaaaaaaA",
     ] {
         assert!(issue_statements(&t, name, &secret("fixture"), NOW + 100).is_err());
         assert!(revoke_statements(&t, name).is_err());

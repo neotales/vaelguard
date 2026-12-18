@@ -357,10 +357,10 @@ mod tests {
 
     #[test]
     fn from_zeroizing_bytes_accepts_valid_utf8() {
-        let bytes = Zeroizing::new(b"hello vaelguard".to_vec());
+        let bytes = Zeroizing::new(b"hello vaelkeep".to_vec());
         let text = SecretText::from_zeroizing_bytes(bytes).expect("valid utf8");
-        assert_eq!(text.as_str(), "hello vaelguard");
-        assert_eq!(text.len(), "hello vaelguard".len());
+        assert_eq!(text.as_str(), "hello vaelkeep");
+        assert_eq!(text.len(), "hello vaelkeep".len());
     }
 
     #[test]

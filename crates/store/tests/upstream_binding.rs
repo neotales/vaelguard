@@ -9,11 +9,11 @@ use neotales_dbapi::bind::{Params, compile};
 use neotales_dbapi::query::prelude::{Delete, Expr, Insert, Query, Select, Update, col, qcol, tbl};
 use neotales_dbapi::{DbType, Dialect, ErrorKind, Parameter, QueryOptions, Value};
 use syn::visit::Visit;
-use vaelguard_store::schema::PORTABLE_DIALECTS;
+use vaelkeep_store::schema::PORTABLE_DIALECTS;
 
 const MSSQL_LOCKS: [&str; 2] = [
     "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
-    "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+    "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelkeep:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
 ];
 
 fn parameter() -> Parameter {

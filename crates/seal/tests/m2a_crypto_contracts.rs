@@ -1,4 +1,4 @@
-//! Milestone 2A integration contracts for `vaelguard-seal`:
+//! Milestone 2A integration contracts for `vaelkeep-seal`:
 //! keygen, PBES2 PKCS#8 PEM, RFC 7292 PKCS#12/PFX, OpenSSH keys, and X.509/OpenSSH certs.
 
 use std::process::Command;
@@ -9,18 +9,18 @@ use der::{
     asn1::{BitStringRef, ContextSpecificRef, GeneralizedTime, OctetStringRef, PrintableStringRef},
 };
 use sha2::{Digest, Sha256};
-use vaelguard_core::{
+use vaelkeep_core::{
     CertEncoding, KeyBody, KeyBodyFormat, KeyKind, KeyUsage, SecretBytes, UnifiedKeyMaterial,
-    Vgpm2Codec, Vgpm2Payload,
+    Vkpm2Codec, Vkpm2Payload,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     SealError, create_pfx_with_iterations, decrypt_openssh_private_key,
     decrypt_pkcs8_encrypted_pem, encrypt_openssh_private_key_with_rounds,
     encrypt_pkcs8_pem_with_iterations, extract_leaf_spki_der, format_openssh_public_key,
     generate_key, open_pfx, parse_cert_metadata, spki_matches_private_key_der,
 };
 
-const TEST_PASS: &[u8] = b"vaelguard-m2a-test-passphrase";
+const TEST_PASS: &[u8] = b"vaelkeep-m2a-test-passphrase";
 
 #[allow(clippy::too_many_lines)]
 fn make_minimal_x509_cert_der(
@@ -264,13 +264,13 @@ fn generate_key_all_kinds_and_fips_enforcement() {
         if fips_allowed {
             let kb_fips = generate_key(kind, usage, "fips-ok", true)
                 .unwrap_or_else(|e| panic!("fips keygen {kind:?}/{usage:?} failed: {e}"));
-            let enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(kb_fips)).expect("encode fips key");
-            let dec = Vgpm2Codec::decode(enc.expose()).expect("decode fips key");
-            let Vgpm2Payload::Key(decoded_key) = dec else {
+            let enc = Vkpm2Codec::encode(&Vkpm2Payload::Key(kb_fips)).expect("encode fips key");
+            let dec = Vkpm2Codec::decode(enc.expose()).expect("decode fips key");
+            let Vkpm2Payload::Key(decoded_key) = dec else {
                 panic!("expected key payload");
             };
             assert_eq!(
-                Vgpm2Codec::encode(&Vgpm2Payload::Key(decoded_key))
+                Vkpm2Codec::encode(&Vkpm2Payload::Key(decoded_key))
                     .unwrap()
                     .expose(),
                 enc.expose()
@@ -282,16 +282,16 @@ fn generate_key_all_kinds_and_fips_enforcement() {
             ));
         }
 
-        let kb = generate_key(kind, usage, "dev@vaelguard", false)
+        let kb = generate_key(kind, usage, "dev@vaelkeep", false)
             .unwrap_or_else(|e| panic!("keygen {kind:?}/{usage:?} failed: {e}"));
-        let enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(kb))
+        let enc = Vkpm2Codec::encode(&Vkpm2Payload::Key(kb))
             .unwrap_or_else(|e| panic!("encode key {kind:?}/{usage:?} failed: {e}"));
-        let dec = Vgpm2Codec::decode(enc.expose()).expect("decode key");
-        let Vgpm2Payload::Key(decoded_key) = dec else {
+        let dec = Vkpm2Codec::decode(enc.expose()).expect("decode key");
+        let Vkpm2Payload::Key(decoded_key) = dec else {
             panic!("expected key payload");
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(decoded_key))
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(decoded_key))
                 .unwrap()
                 .expose(),
             enc.expose()
@@ -536,14 +536,14 @@ fn openssh_interop_ciphers_with_ssh_keygen_if_available() {
         assert_eq!(mat.key_kind, KeyKind::Ed25519);
         assert_eq!(mat.comment, "interop@test");
 
-        // Validate through Vgpm2Codec!
+        // Validate through Vkpm2Codec!
         let kb = KeyBody {
             key_usage: KeyUsage::Ssh,
-            visibility: vaelguard_core::KeyVisibility::Private,
+            visibility: vaelkeep_core::KeyVisibility::Private,
             algorithm: mat.key_kind.as_str().to_owned(),
             format: KeyBodyFormat::Unified(mat),
         };
-        assert!(Vgpm2Codec::encode(&Vgpm2Payload::Key(kb)).is_ok());
+        assert!(Vkpm2Codec::encode(&Vkpm2Payload::Key(kb)).is_ok());
     }
 }
 
@@ -876,7 +876,7 @@ fn build_signed_pfx_from_auth_safe_items(
 
 #[test]
 fn fips_enforcement_pkcs8_and_pfx_import_export() {
-    use vaelguard_seal::{decrypt_pkcs8_encrypted_der, validate_pkcs8_fips};
+    use vaelkeep_seal::{decrypt_pkcs8_encrypted_der, validate_pkcs8_fips};
 
     // Valid FIPS keys pass validate_pkcs8_fips
     for (kind, usage) in [
@@ -948,7 +948,7 @@ fn fips_enforcement_pkcs8_and_pfx_import_export() {
 
 #[test]
 fn fips_enforcement_unencrypted_keybag_rsa1024_and_unknown_oid() {
-    use vaelguard_seal::validate_pkcs8_fips;
+    use vaelkeep_seal::validate_pkcs8_fips;
 
     // Unencrypted PKCS12 KeyBag (OID 1.2.840.113549.1.12.10.1.1) with Ed25519 is rejected in FIPS mode
     let kb = generate_key(KeyKind::Ed25519, KeyUsage::Signing, "", false).expect("ed25519 keygen");
@@ -1153,7 +1153,7 @@ fn oversized_rsa_modulus_pre_rejected_without_dos() {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 
     // 1. Oversized RSA PKCS#8 (16,384-bit modulus = 2048 bytes) rejected in spki_matches_private_key_der,
-    //    Vgpm2Codec::encode, and encrypt_openssh_private_key_with_rounds before RsaPrivateKey construction.
+    //    Vkpm2Codec::encode, and encrypt_openssh_private_key_with_rounds before RsaPrivateKey construction.
     let big_priv_der = make_synthetic_rsa_pkcs8_der(2048);
     let big_spki_der = make_synthetic_rsa_spki_der(2048);
 
@@ -1164,7 +1164,7 @@ fn oversized_rsa_modulus_pre_rejected_without_dos() {
 
     let bad_unified = KeyBody {
         key_usage: KeyUsage::Tls,
-        visibility: vaelguard_core::KeyVisibility::Private,
+        visibility: vaelkeep_core::KeyVisibility::Private,
         algorithm: KeyKind::Rsa4096.as_str().to_owned(),
         format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
             key_kind: KeyKind::Rsa4096,
@@ -1173,7 +1173,7 @@ fn oversized_rsa_modulus_pre_rejected_without_dos() {
             comment: String::new(),
         }),
     };
-    assert!(Vgpm2Codec::encode(&Vgpm2Payload::Key(bad_unified)).is_err());
+    assert!(Vkpm2Codec::encode(&Vkpm2Payload::Key(bad_unified)).is_err());
 
     let bad_ssh_mat = UnifiedKeyMaterial {
         key_kind: KeyKind::Rsa4096,
@@ -1292,7 +1292,7 @@ fn openssh_comment_injection_wire_validation_and_rsa_kind_mismatch() {
 
 #[test]
 fn encode_pkcs8_plain_pem_enforces_fips_and_openssh_pub_to_spki_checks_oid() {
-    use vaelguard_seal::{encode_pkcs8_plain_pem, openssh_pub_to_spki};
+    use vaelkeep_seal::{encode_pkcs8_plain_pem, openssh_pub_to_spki};
 
     let into_unified = |kb: KeyBody| match kb.format {
         KeyBodyFormat::Unified(u) => u,

@@ -1,16 +1,16 @@
-//! `vaelguard inject` — inject resolved `{{ vg://... }}` secrets into scripts and config files.
+//! `vaelkeep inject` — inject resolved `{{ vk://... }}` secrets into scripts and config files.
 
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
-use vaelguard::error::CliError;
-use vaelguard::inject::{
+use vaelkeep::error::CliError;
+use vaelkeep::inject::{
     MAX_TEMPLATE_BYTES, TemplateSegment, parse_template_segments, render_template_with,
 };
-use vaelguard_client::ClientError;
-use vaelguard_core::{SecretBytes, VgUri};
+use vaelkeep_client::ClientError;
+use vaelkeep_core::{SecretBytes, VkUri};
 use zeroize::Zeroizing;
 
 use crate::commands::{TargetClient, open_target};
@@ -92,7 +92,7 @@ fn write_output_atomic(
         use std::fmt::Write as _;
         let _ = write!(&mut suffix, "{b:02x}");
     }
-    let tmp_path = parent.join(format!(".vg-inject-{suffix}.tmp"));
+    let tmp_path = parent.join(format!(".vk-inject-{suffix}.tmp"));
 
     #[cfg(unix)]
     let mut file = {
@@ -131,7 +131,7 @@ fn write_output_atomic(
     Ok(())
 }
 
-/// Handle `vaelguard inject`.
+/// Handle `vaelkeep inject`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliError> {
     let in_path = sub.get_one::<PathBuf>("in").map(PathBuf::as_path);
@@ -146,8 +146,8 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
     let segments =
         parse_template_segments(&raw_template).map_err(|e| CliError::InvalidArgs(e.to_string()))?;
 
-    // Collect deduplicated canonical vg:// URIs in template order.
-    let mut unique_uris: Vec<(String, VgUri)> = Vec::new();
+    // Collect deduplicated canonical vk:// URIs in template order.
+    let mut unique_uris: Vec<(String, VkUri)> = Vec::new();
     for seg in &segments {
         if let TemplateSegment::SecretRef { uri, .. } = seg {
             let key = uri.to_string();
@@ -165,16 +165,16 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
                 for (raw, uri) in unique_uris {
                     if uri.authority().is_mount() {
                         return Err(CliError::Client(ClientError::Unsupported(
-                            "remote mount vg:// URIs require --server",
+                            "remote mount vk:// URIs require --server",
                         )));
                     }
-                    let sec = local.resolve_vg_uri(&uri).await?;
+                    let sec = local.resolve_vk_uri(&uri).await?;
                     resolved_map.insert(raw, sec);
                 }
             }
             TargetClient::Remote(remote) => {
                 for (raw, uri) in unique_uris {
-                    let sec = remote.resolve_vg_uri(&uri).await?;
+                    let sec = remote.resolve_vk_uri(&uri).await?;
                     resolved_map.insert(raw, sec);
                 }
             }
@@ -186,7 +186,7 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
         resolved_map
             .get(&key)
             .map(|s| SecretBytes::new(s.expose().to_vec()))
-            .ok_or_else(|| CliError::InvalidArgs("unresolved vg:// reference".to_owned()))
+            .ok_or_else(|| CliError::InvalidArgs("unresolved vk:// reference".to_owned()))
     })?;
 
     if let Some(path) = out_path {
@@ -201,12 +201,12 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
     } else if root.get_flag("json") {
         #[derive(serde::Serialize)]
         struct Rendered {
-            base64: vaelguard_core::api::WireSecretBytes,
+            base64: vaelkeep_core::api::WireSecretBytes,
         }
         crate::output::emit(
             true,
             &Rendered {
-                base64: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(
+                base64: vaelkeep_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(
                     rendered,
                 )),
             },

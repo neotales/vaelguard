@@ -25,7 +25,7 @@ use neotales_dbapi_sqlite::SqlitePoolProvider;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
 use rusqlite::{Batch, Connection, MAIN_DB, Statement};
-use vaelguard_core::{StoreError, VaultLocalUnlockSlot};
+use vaelkeep_core::{StoreError, VaultLocalUnlockSlot};
 use zeroize::Zeroizing;
 
 use crate::rows::row_to_local_unlock_slot;
@@ -33,11 +33,11 @@ use crate::sqlite::open::{OpenError, verify_ram_pragmas_on_conn};
 
 /// Default busy timeout applied to RAM-only SQLite connections (`5000 ms`).
 const RAM_BUSY_TIMEOUT_MS: u64 = 5_000;
-/// Maximum permitted SQLite image size (`256 MiB`, matching `MAX_VGDB1_PLAINTEXT_BYTES`).
+/// Maximum permitted SQLite image size (`256 MiB`, matching `MAX_VKDB1_PLAINTEXT_BYTES`).
 const MAX_RAM_SQLITE_BYTES: usize = 268_435_456;
 
 /// Serialized in-memory SQLite snapshot paired with current unlock slots.
-/// (Mark 2 factor hints live in the `VGDB1` header, not in a database table.)
+/// (Mark 2 factor hints live in the `VKDB1` header, not in a database table.)
 pub struct RamSnapshot {
     /// Complete serialized SQLite database image inside a zeroizing buffer.
     pub sqlite_bytes: Zeroizing<Vec<u8>>,
@@ -56,15 +56,15 @@ impl fmt::Debug for RamSnapshot {
 
 /// Persistence hook invoked by [`RamSqlitePool`] after dirty commits or [`BatchPersistGuard::finish`].
 #[async_trait]
-pub trait Vgdb1Persister: Send + Sync {
-    /// Validate slot count (`<= 64`) and encoded `VGDB1` header bounds (`<= 256 KiB`) before
+pub trait Vkdb1Persister: Send + Sync {
+    /// Validate slot count (`<= 64`) and encoded `VKDB1` header bounds (`<= 256 KiB`) before
     /// SQLite commits a slot mutation.
     ///
     /// # Errors
     /// Returns [`StoreError`] if slot/header bounds or policy checks fail.
     fn validate_pre_commit(&self, slots: &[VaultLocalUnlockSlot]) -> Result<(), StoreError>;
 
-    /// Persist `snapshot` atomically to the encrypted `VGDB1` container on disk.
+    /// Persist `snapshot` atomically to the encrypted `VKDB1` container on disk.
     ///
     /// # Errors
     /// Returns [`StoreError::Conflict`] on concurrent writer generation mismatch, or
@@ -73,12 +73,12 @@ pub trait Vgdb1Persister: Send + Sync {
 }
 
 /// Unified SQLite pool abstraction supporting both file-backed `SqlitePoolProvider`
-/// (`vaelguard-server` / `--plain-sqlite`) and RAM-only encrypted `VGDB1` containers.
+/// (`vaelkeep-server` / `--plain-sqlite`) and RAM-only encrypted `VKDB1` containers.
 #[derive(Clone, Debug)]
 pub enum VaultSqlitePool {
-    /// Disk-backed or `:memory:` pool (`vaelguard-server` / `--plain-sqlite` / `--litestream`).
+    /// Disk-backed or `:memory:` pool (`vaelkeep-server` / `--plain-sqlite` / `--litestream`).
     File(SqlitePoolProvider),
-    /// RAM-only `rusqlite::Connection::open_in_memory()` pool backed by an encrypted `VGDB1` file.
+    /// RAM-only `rusqlite::Connection::open_in_memory()` pool backed by an encrypted `VKDB1` file.
     RamEncrypted(Arc<RamSqlitePool>),
 }
 
@@ -168,7 +168,7 @@ impl SqlitePool for VaultSqlitePool {
     }
 }
 
-type PersisterSlot = Mutex<Option<Arc<dyn Vgdb1Persister>>>;
+type PersisterSlot = Mutex<Option<Arc<dyn Vkdb1Persister>>>;
 
 struct RamPoolShared {
     tx_gate: Arc<tokio::sync::Mutex<()>>,
@@ -209,7 +209,7 @@ impl Drop for RamSqlitePool {
 /// Scoped batch persistence guard for multi-step mutations (`init`, `merge`, `import`).
 ///
 /// While active (`batch_depth > 0`), dirty commits stay in RAM only. Calling [`Self::finish`]
-/// flushes a single atomic `VGDB1` persistence snapshot. Dropping this guard without calling
+/// flushes a single atomic `VKDB1` persistence snapshot. Dropping this guard without calling
 /// [`Self::finish`] while dirty taints the pool (`tainted = true`), causing all subsequent writes
 /// and persists to fail closed with [`StoreError::Conflict`] until locked/reloaded.
 pub struct BatchPersistGuard {
@@ -226,7 +226,7 @@ impl fmt::Debug for BatchPersistGuard {
 }
 
 impl BatchPersistGuard {
-    /// Finish the batch, decrement `batch_depth`, and persist a single atomic `VGDB1` snapshot if
+    /// Finish the batch, decrement `batch_depth`, and persist a single atomic `VKDB1` snapshot if
     /// the outermost batch finished with dirty state.
     ///
     /// # Errors
@@ -295,7 +295,7 @@ enum RamCommand {
         mutating_ddl_or_pragma: bool,
         in_tx: bool,
         defer_persist: bool,
-        persister: Option<Arc<dyn Vgdb1Persister>>,
+        persister: Option<Arc<dyn Vkdb1Persister>>,
         reply: ExecuteReplySender,
     },
     Fetch {
@@ -309,7 +309,7 @@ enum RamCommand {
         mutating_ddl_or_pragma: bool,
         in_tx: bool,
         defer_persist: bool,
-        persister: Option<Arc<dyn Vgdb1Persister>>,
+        persister: Option<Arc<dyn Vkdb1Persister>>,
         reply: tokio::sync::oneshot::Sender<Result<(bool, Option<RamSnapshot>), DbError>>,
     },
     Begin {
@@ -318,7 +318,7 @@ enum RamCommand {
     },
     Commit {
         defer_persist: bool,
-        persister: Option<Arc<dyn Vgdb1Persister>>,
+        persister: Option<Arc<dyn Vkdb1Persister>>,
         reply: tokio::sync::oneshot::Sender<Result<(bool, Option<RamSnapshot>), DbError>>,
     },
     Rollback {
@@ -378,7 +378,7 @@ impl RamSqlitePool {
     ) -> Result<Arc<Self>, OpenError> {
         if sqlite_bytes.len() < 100
             || sqlite_bytes.len() > MAX_RAM_SQLITE_BYTES
-            || !sqlite_bytes.starts_with(vaelguard_seal::SQLITE3_MAGIC.as_slice())
+            || !sqlite_bytes.starts_with(vaelkeep_seal::SQLITE3_MAGIC.as_slice())
         {
             return Err(OpenError::CorruptSchema);
         }
@@ -404,8 +404,8 @@ impl RamSqlitePool {
         }))
     }
 
-    /// Attach or clear the [`Vgdb1Persister`] callback invoked on dirty commits and batch finishes.
-    pub fn set_persister(&self, persister: Option<Arc<dyn Vgdb1Persister>>) {
+    /// Attach or clear the [`Vkdb1Persister`] callback invoked on dirty commits and batch finishes.
+    pub fn set_persister(&self, persister: Option<Arc<dyn Vkdb1Persister>>) {
         let mut guard = self
             .shared
             .persister
@@ -414,7 +414,7 @@ impl RamSqlitePool {
         *guard = persister;
     }
 
-    fn persister(&self) -> Option<Arc<dyn Vgdb1Persister>> {
+    fn persister(&self) -> Option<Arc<dyn Vkdb1Persister>> {
         self.shared
             .persister
             .lock()
@@ -648,7 +648,7 @@ impl RamSession {
         }
     }
 
-    fn current_persister(&self) -> Option<Arc<dyn Vgdb1Persister>> {
+    fn current_persister(&self) -> Option<Arc<dyn Vkdb1Persister>> {
         self.shared
             .persister
             .lock()
@@ -1062,7 +1062,7 @@ fn spawn_ram_worker(
     init_tx: tokio::sync::oneshot::Sender<Result<(), OpenError>>,
 ) -> Result<JoinHandle<()>, OpenError> {
     thread::Builder::new()
-        .name("vgdb-ram-sqlite".to_owned())
+        .name("vkdb-ram-sqlite".to_owned())
         .spawn(move || ram_worker_loop(initial_bytes, &cmd_rx, init_tx))
         .map_err(|_| OpenError::Database(DbError::new(ErrorKind::Connection)))
 }
@@ -1257,7 +1257,7 @@ fn handle_worker_execute(
     mutating_ddl_or_pragma: bool,
     in_tx: bool,
     defer_persist: bool,
-    persister: Option<&dyn Vgdb1Persister>,
+    persister: Option<&dyn Vkdb1Persister>,
 ) -> Result<(u64, bool, Option<RamSnapshot>), DbError> {
     if state.initialized {
         check_post_init_ram_sql(sql)?;
@@ -1345,7 +1345,7 @@ fn handle_worker_script(
     mutating_ddl_or_pragma: bool,
     in_tx: bool,
     defer_persist: bool,
-    persister: Option<&dyn Vgdb1Persister>,
+    persister: Option<&dyn Vkdb1Persister>,
 ) -> Result<(bool, Option<RamSnapshot>), DbError> {
     if state.initialized {
         check_post_init_ram_sql(sql)?;
@@ -1406,7 +1406,7 @@ fn handle_worker_begin(state: &mut WorkerState, immediate: bool) -> Result<(), D
 fn handle_worker_commit(
     state: &mut WorkerState,
     defer_persist: bool,
-    persister: Option<&dyn Vgdb1Persister>,
+    persister: Option<&dyn Vkdb1Persister>,
 ) -> Result<(bool, Option<RamSnapshot>), DbError> {
     let conn = state
         .conn

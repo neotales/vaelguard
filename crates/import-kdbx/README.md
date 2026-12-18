@@ -1,4 +1,4 @@
-# vaelguard-import-kdbx
+# vaelkeep-import-kdbx
 
 Bounded KeePass KDBX import, in-memory edit, and export. CLI, desktop, and the
 mounted `kdbx_disk` / `kdbx_db` / `kdbx_object` backends share this crate. It

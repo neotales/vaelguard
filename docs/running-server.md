@@ -11,30 +11,30 @@ vjs server:logs
 vjs server:down
 ```
 
-The first `up` creates `.vaelguard/server.env` with mode `0600` and prints the
+The first `up` creates `.vaelkeep/server.env` with mode `0600` and prints the
 initial administrator password once. Store that file securely and back it up:
 it contains the auth key, database credentials and initial password. The admin
 password initializes only a new database; changing it in the file does not
 reset an existing account. By default the vault starts locked; unlock it through
-the UI. An optional `VAELGUARD_VAULT_KEK` in the env file starts it unlocked;
+the UI. An optional `VAELKEEP_VAULT_KEK` in the env file starts it unlocked;
 treat that key as highly sensitive.
 
 `vael.jsonc` also provides `server:build` and `server:dev`. For custom server
-options, set `VAELGUARD_SERVER_ARGS` inline before the `.vts` entrypoint. The
+options, set `VAELKEEP_SERVER_ARGS` inline before the `.vts` entrypoint. The
 scripts support direct `KEY=VALUE` assignments and space-delimited `*_ARGS`;
 paths containing whitespace are not supported. For example:
 
 ```sh
-VAELGUARD_SERVER_ARGS='up --db postgres --build --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.vts
-VAELGUARD_SERVER_ARGS='down --db postgres --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.vts
+VAELKEEP_SERVER_ARGS='up --db postgres --build --port 8888 --env-file .vaelkeep/postgres.env' vjs eng/server.vts
+VAELKEEP_SERVER_ARGS='down --db postgres --port 8888 --env-file .vaelkeep/postgres.env' vjs eng/server.vts
 ```
 
 Use `mysql` or `mariadb` in place of `postgres`. Use a separate env file for
 each database. Database containers expose their default ports on loopback; set
-`VAELGUARD_DB_PORT` if the port is occupied. `down --volumes` **permanently
+`VAELKEEP_DB_PORT` if the port is occupied. `down --volumes` **permanently
 deletes** the project's named volumes. `dev` runs Cargo locally, and starts
 the selected database container when necessary; it currently supports only
-server port 8787. Set `VAELGUARD_DB_PORT` consistently when starting the
+server port 8787. Set `VAELKEEP_DB_PORT` consistently when starting the
 database and local server on a non-default database port.
 
 ## Raw Docker Compose: SQLite
@@ -43,40 +43,40 @@ The following creates fresh credentials. Do not run it over an existing file.
 It requires OpenSSL; use a secure terminal and protect the generated file.
 
 ```sh
-mkdir -p .vaelguard
+mkdir -p .vaelkeep
 umask 077
 (
   set -C
-  printf 'VAELGUARD_AUTH_KEY=%s\nVAELGUARD_ADMIN_EMAIL=admin@vaelguard.local\nVAELGUARD_ADMIN_PASSWORD=%s\n' \
-    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .vaelguard/server.env
+  printf 'VAELKEEP_AUTH_KEY=%s\nVAELKEEP_ADMIN_EMAIL=admin@vaelkeep.local\nVAELKEEP_ADMIN_PASSWORD=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 24)" > .vaelkeep/server.env
 )
-(set -C; cat > .vaelguard/server-8787.toml <<'EOF'
+(set -C; cat > .vaelkeep/server-8787.toml <<'EOF'
 allowed_hosts = ["127.0.0.1:8787", "127.0.0.1:8787", "localhost:8787", "[::1]:8787"]
 allowed_origins = ["http://127.0.0.1:8787", "http://localhost:8787", "http://[::1]:8787"]
 EOF
 )
-chmod 644 .vaelguard/server-8787.toml
-docker compose --env-file .vaelguard/server.env up -d --build vaelguard
+chmod 644 .vaelkeep/server-8787.toml
+docker compose --env-file .vaelkeep/server.env up -d --build vaelkeep
 curl -fsS http://127.0.0.1:8787/health
-docker compose --env-file .vaelguard/server.env logs -f vaelguard
-docker compose --env-file .vaelguard/server.env down
+docker compose --env-file .vaelkeep/server.env logs -f vaelkeep
+docker compose --env-file .vaelkeep/server.env down
 ```
 
 For PostgreSQL, MySQL or MariaDB, the `vjs` helper creates a matching env file.
 The equivalent raw command is
-`docker compose --env-file FILE --profile postgres up -d --build vaelguard-postgres`
+`docker compose --env-file FILE --profile postgres up -d --build vaelkeep-postgres`
 (replace both occurrences of `postgres` for the other providers). Also set
-`VAELGUARD_ENV_FILE=FILE` so the server container receives optional values
-such as `VAELGUARD_VAULT_KEK`. Select the server service explicitly: enabling a
+`VAELKEEP_ENV_FILE=FILE` so the server container receives optional values
+such as `VAELKEEP_VAULT_KEK`. Select the server service explicitly: enabling a
 profile alone also enables the default SQLite service.
 
-The server reads its allowlists from TOML, not `VAELGUARD_ALLOWED_HOSTS` or
-`VAELGUARD_ALLOWED_ORIGINS`. The helper generates a non-secret TOML config
-for the chosen port; Compose mounts it read-only and sets `VAELGUARD_LISTEN`
+The server reads its allowlists from TOML, not `VAELKEEP_ALLOWED_HOSTS` or
+`VAELKEEP_ALLOWED_ORIGINS`. The helper generates a non-secret TOML config
+for the chosen port; Compose mounts it read-only and sets `VAELKEEP_LISTEN`
 inside the container. For raw Compose with a custom port, create an appropriate
-config and set both `VAELGUARD_PORT` and `VAELGUARD_CONFIG_FILE`.
-SQLite uses `/data/vaelguard.sqlite` via the server's working directory; it
-does not read `VAELGUARD_DB`. `VAELGUARD_DATABASE_URL` supports `postgres://`,
+config and set both `VAELKEEP_PORT` and `VAELKEEP_CONFIG_FILE`.
+SQLite uses `/data/vaelkeep.sqlite` via the server's working directory; it
+does not read `VAELKEEP_DB`. `VAELKEEP_DATABASE_URL` supports `postgres://`,
 `mysql://`, and `mssql://` for authentication; `mariadb://` and `libsql://`
 are vault-only URLs. The MariaDB profile uses `mysql://` for authentication.
 

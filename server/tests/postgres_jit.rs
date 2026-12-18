@@ -1,8 +1,8 @@
 //! Live PostgreSQL role provisioning/authentication/revocation; SQLite holds
 //! vault data. Ported to Mark 2 (`CreateSecretDto` flat addressing,
-//! `POST /api/v1/vg/resolve`, `scope_id`/`remote_server` capabilities, and
+//! `POST /api/v1/vk/resolve`, `scope_id`/`remote_server` capabilities, and
 //! canonical policy capabilities) and skipped unless
-//! `VAELGUARD_TEST_POSTGRES_URL` names a disposable loopback PostgreSQL 17.
+//! `VAELKEEP_TEST_POSTGRES_URL` names a disposable loopback PostgreSQL 17.
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_lines)]
 
@@ -10,9 +10,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
-use vaelguard_core::KeyBytes;
-use vaelguard_server::{Settings, app_with_handles};
-use vaelguard_store::postgres::{OpenOptions, connect_postgres_url};
+use vaelkeep_core::KeyBytes;
+use vaelkeep_server::{Settings, app_with_handles};
+use vaelkeep_store::postgres::{OpenOptions, connect_postgres_url};
 
 const PASSWORD: &str = "DisposableJitPassword123!";
 
@@ -107,7 +107,7 @@ fn rule(caps: &[&str]) -> Value {
 
 #[tokio::test]
 async fn postgres_jit_live_lifecycle() {
-    let Some(raw) = std::env::var("VAELGUARD_TEST_POSTGRES_URL")
+    let Some(raw) = std::env::var("VAELKEEP_TEST_POSTGRES_URL")
         .ok()
         .filter(|v| !v.trim().is_empty())
     else {
@@ -135,18 +135,18 @@ async fn postgres_jit_live_lifecycle() {
                 )),
         "only one canonical TLS option is allowed"
     );
-    if std::env::var("VAELGUARD_JIT_LIVE_CHILD").as_deref() != Ok("1") {
+    if std::env::var("VAELKEEP_JIT_LIVE_CHILD").as_deref() != Ok("1") {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("VAELGUARD_") {
+            if key.to_string_lossy().starts_with("VAELKEEP_") {
                 child.env_remove(key);
             }
         }
         assert!(
             child
                 .args(["--exact", "postgres_jit_live_lifecycle", "--nocapture"])
-                .env("VAELGUARD_TEST_POSTGRES_URL", endpoint.as_str())
-                .env("VAELGUARD_JIT_LIVE_CHILD", "1")
+                .env("VAELKEEP_TEST_POSTGRES_URL", endpoint.as_str())
+                .env("VAELKEEP_JIT_LIVE_CHILD", "1")
                 .status()
                 .unwrap()
                 .success(),
@@ -178,7 +178,7 @@ async fn postgres_jit_live_lifecycle() {
     // Mark 2 vault smoke (SQLite-held vault data; live PostgreSQL below is
     // the JIT-provisioned target database): capabilities pin the
     // remote-server scope, CreateSecretDto writes by flat key, and
-    // POST /api/v1/vg/resolve canonicalizes #password to the value.
+    // POST /api/v1/vk/resolve canonicalizes #password to the value.
     let caps = admin
         .request(Method::GET, "/api/v1/capabilities", Value::Null, 200)
         .await;
@@ -215,8 +215,8 @@ async fn postgres_jit_live_lifecycle() {
     let smoke_resolved = admin
         .request(
             Method::POST,
-            "/api/v1/vg/resolve",
-            json!({"uri":"vg://jitvault/db/main#password"}),
+            "/api/v1/vk/resolve",
+            json!({"uri":"vk://jitvault/db/main#password"}),
             200,
         )
         .await;
@@ -301,7 +301,7 @@ async fn postgres_jit_live_lifecycle() {
     let approver = &users[1];
     let database = endpoint.path().trim_start_matches('/');
     let target = admin.request(Method::POST, "/api/v1/jit/targets", json!({
-        "name":"live-postgres","credential_env":"VAELGUARD_TEST_POSTGRES_URL",
+        "name":"live-postgres","credential_env":"VAELKEEP_TEST_POSTGRES_URL",
         "approval_required":true,"config":{"max_ttl_secs":300,"provider":{
             "kind":"postgres","config":{"endpoint_id":"livepg","database":database,"grant_roles":["pg_read_all_data"]}
         }}}), 201).await;

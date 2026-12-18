@@ -4,8 +4,8 @@
 //! `Zeroizing` 4 KiB chunk buffer), `Fido2HmacSecret` (32B PRF), `OsKeyring` (32B), and
 //! `Recovery` (32B) with canonical binary factor descriptors and `HKDF-SHA256` into a
 //! 32-byte `slot_kek`, then seals/opens the Mark 2 `WrappedLocalMkBody` (exact 32-byte
-//! `local_mk` plaintext via `WrappedLocalMkBody::encode_key`/`decode`) in a `VG01` (`kdf_id = 0`)
-//! envelope under `"vaelguard-local-unlock-v1"` AAD.
+//! `local_mk` plaintext via `WrappedLocalMkBody::encode_key`/`decode`) in a `VK01` (`kdf_id = 0`)
+//! envelope under `"vaelkeep-local-unlock-v1"` AAD.
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -17,11 +17,11 @@ use hkdf::Hkdf;
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, WrappedLocalMkBody};
+use vaelkeep_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, WrappedLocalMkBody};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aad::ContextAad;
-use crate::envelope::{KeyMaterial, SealConfig, VgEnvelope};
+use crate::envelope::{KeyMaterial, SealConfig, VkEnvelope};
 use crate::error::SealError;
 use crate::header::{CipherId, HeaderExt, KeyKind, OpenLimits};
 
@@ -187,7 +187,7 @@ pub fn yubikey_domain_challenge(
     }
     let idx_u16 = u16::try_from(factor_idx).map_err(|_| SealError::InvalidInput)?;
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-yk-chal-v1\0");
+    hasher.update(b"vaelkeep-yk-chal-v1\0");
     hasher.update(db_id);
     hasher.update(slot_id.as_bytes());
     hasher.update(idx_u16.to_le_bytes());
@@ -602,7 +602,7 @@ fn decode_descriptor(
 }
 
 /// Combine `1..=8` [`LocalFactorInput`]s with fresh per-factor CSPRNG salts and wrap
-/// `local_mk` into a self-contained `VG01` envelope (`kdf_id = 0`, `vaelguard-local-unlock-v1` AAD).
+/// `local_mk` into a self-contained `VK01` envelope (`kdf_id = 0`, `vaelkeep-local-unlock-v1` AAD).
 ///
 /// Returns `(factor_manifest_bytes, wrapped_local_mk_envelope)`.
 ///
@@ -816,7 +816,7 @@ fn seal_local_mk_with_manifest_config(
         ..HeaderExt::default()
     };
     let aad = ContextAad::local_unlock_slot(db_id, slot_id, &manifest_sha256, epoch)?;
-    let wrapped = VgEnvelope::seal(
+    let wrapped = VkEnvelope::seal(
         seal_cfg,
         KeyMaterial::Symmetric(&slot_kek),
         &ext,
@@ -829,7 +829,7 @@ fn seal_local_mk_with_manifest_config(
 
 /// Derive `slot_kek` from `factors` + `manifest_bytes` and unwrap `local_mk` (`KeyBytes`).
 ///
-/// Validates the `wrapped_local_mk` `VG01` header, `slot_id`, `mk_epoch`, TLV restrictions,
+/// Validates the `wrapped_local_mk` `VK01` header, `slot_id`, `mk_epoch`, TLV restrictions,
 /// and exact ciphertext length **before** decoding the manifest or invoking any KDF.
 ///
 /// # Errors
@@ -848,7 +848,7 @@ pub fn unlock_local_mk(
         return Err(SealError::Corrupt);
     }
     // Pre-KDF structural check BEFORE manifest decode or Argon2id/HKDF execution.
-    let pre_header = VgEnvelope::parse_header(wrapped_local_mk, KeyKind::SymmetricKey, limits)?;
+    let pre_header = VkEnvelope::parse_header(wrapped_local_mk, KeyKind::SymmetricKey, limits)?;
     if pre_header.header_ext.slot_id != Some(slot_id)
         || pre_header.header_ext.dek_epoch != Some(epoch)
         || pre_header.header_ext.kek_id.is_some()
@@ -881,7 +881,7 @@ pub fn unlock_local_mk(
     )?;
 
     let aad = ContextAad::local_unlock_slot(db_id, slot_id, &manifest_sha256, epoch)?;
-    let (_header, plaintext) = VgEnvelope::open(
+    let (_header, plaintext) = VkEnvelope::open(
         KeyMaterial::Symmetric(&slot_kek),
         KeyKind::SymmetricKey,
         limits,
@@ -961,7 +961,7 @@ fn derive_slot_kek(
     manifest_sha256: &[u8; 32],
     factors: &[LocalFactorInput<'_>],
 ) -> Result<KeyBytes, SealError> {
-    const DOMAIN: &[u8] = b"vaelguard-local-unlock-v1\0";
+    const DOMAIN: &[u8] = b"vaelkeep-local-unlock-v1\0";
     let mut shares = Zeroizing::new(vec![0u8; manifest.descriptors.len() * 32]);
     let mut keyfile_hashes: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(factors.len());
 
@@ -1014,7 +1014,7 @@ fn derive_password_factor_share(
         .map_err(|_| SealError::Corrupt)?;
     expand_factor_share(
         salt,
-        b"vaelguard-local-password-v1\0",
+        b"vaelkeep-local-password-v1\0",
         slot_id,
         idx,
         &*raw_pw,
@@ -1034,7 +1034,7 @@ fn derive_pbkdf2_password_factor_share(
     pbkdf2_hmac::<Sha256>(pwd.expose(), salt, iterations, &mut *raw_pw);
     expand_factor_share(
         salt,
-        b"vaelguard-local-password-pbkdf2-v1\0",
+        b"vaelkeep-local-password-pbkdf2-v1\0",
         slot_id,
         idx,
         &*raw_pw,
@@ -1117,7 +1117,7 @@ fn derive_single_factor_share(
             idx,
             salt,
             KeyfileHashKind::Blake3,
-            b"vaelguard-local-keyfile-v1\0",
+            b"vaelkeep-local-keyfile-v1\0",
             input,
             out,
         )?)),
@@ -1129,7 +1129,7 @@ fn derive_single_factor_share(
             idx,
             salt,
             KeyfileHashKind::Sha256,
-            b"vaelguard-local-keyfile-sha256-v1\0",
+            b"vaelkeep-local-keyfile-sha256-v1\0",
             input,
             out,
         )?)),
@@ -1138,17 +1138,17 @@ fn derive_single_factor_share(
                 (
                     LocalFactorDescriptor::Fido2HmacSecret { salt },
                     LocalFactorInput::Fido2HmacSecret(key),
-                ) => (salt, b"vaelguard-local-fido2-v1\0", key.expose()),
+                ) => (salt, b"vaelkeep-local-fido2-v1\0", key.expose()),
                 (LocalFactorDescriptor::OsKeyring { salt }, LocalFactorInput::OsKeyring(key)) => {
-                    (salt, b"vaelguard-local-keyring-v1\0", key.expose())
+                    (salt, b"vaelkeep-local-keyring-v1\0", key.expose())
                 }
                 (LocalFactorDescriptor::Recovery { salt }, LocalFactorInput::Recovery(key)) => {
-                    (salt, b"vaelguard-local-recovery-v1\0", key.expose())
+                    (salt, b"vaelkeep-local-recovery-v1\0", key.expose())
                 }
                 (
                     LocalFactorDescriptor::YubiKeyChallenge { slot: _, challenge },
                     LocalFactorInput::YubiKeyResponse(resp),
-                ) => (challenge, b"vaelguard-local-yubikey-v1\0", resp.expose()),
+                ) => (challenge, b"vaelkeep-local-yubikey-v1\0", resp.expose()),
                 _ => return Err(SealError::InvalidInput),
             };
             expand_factor_share(salt, label, slot_id, idx, ikm, out)?;

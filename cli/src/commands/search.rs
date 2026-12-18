@@ -6,9 +6,9 @@ use super::{SlotOverride, TargetMode, open_local, resolve_local_group_id, resolv
 use crate::factors::UnlockPasswordOverride;
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard_client::{RemoteSearchQuery, RemoteSearchResponse};
-use vaelguard_core::{Timestamp, format_rfc3339_micros, parse_rfc3339_micros};
+use vaelkeep::error::CliError;
+use vaelkeep_client::{RemoteSearchQuery, RemoteSearchResponse};
+use vaelkeep_core::{Timestamp, format_rfc3339_micros, parse_rfc3339_micros};
 
 struct SearchRow {
     hit: SearchHitOut,
@@ -115,7 +115,7 @@ async fn local_search(root: &ArgMatches, args: &ArgMatches) -> Result<SearchOut,
         None => None,
     };
     let group_prefix_filter = match group_arg {
-        Some(g) if vaelguard_core::Id::parse_str(g).is_err() && g != "root" => {
+        Some(g) if vaelkeep_core::Id::parse_str(g).is_err() && g != "root" => {
             Some(g.trim_matches('/').to_owned())
         }
         _ => None,

@@ -1,10 +1,10 @@
-//! Fuzz bounded PBES2 PKCS#8 PEM/DER and RFC 7292 PKCS#12/PFX parsers in `vaelguard-seal`.
+//! Fuzz bounded PBES2 PKCS#8 PEM/DER and RFC 7292 PKCS#12/PFX parsers in `vaelkeep-seal`.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::KeyUsage;
-use vaelguard_seal::{
+use vaelkeep_core::KeyUsage;
+use vaelkeep_seal::{
     decode_plain_private_key_pem, decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem,
     is_pfx_der, open_pfx, unified_key_from_pkcs8_der,
 };

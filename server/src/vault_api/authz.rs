@@ -6,13 +6,13 @@ use super::common::{
 };
 use crate::{vault_auth::CallerContext, vault_state::VaultServerState};
 use axum::{http::StatusCode, response::Response};
-use vaelguard_access::{
+use vaelkeep_access::{
     AccessCapability, AccessDecision, AccessKind, AccessRequest, Binding, Effect, EmptyPolicy,
     Policy, Principal, PrincipalKind, evaluate, evaluate_with_template,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, FieldKey, Id, SecretKey, SecretTemplateManifest, Vault, VaultCapability,
-    VaultSecret, VaultSecretTag, VaultStore, VgAuthority, VgSelector, VgUri,
+    VaultSecret, VaultSecretTag, VaultStore, VkAuthority, VkSelector, VkUri,
 };
 
 pub(super) struct PolicySnapshot {
@@ -46,11 +46,11 @@ pub(super) async fn load_snapshot(
     Ok(PolicySnapshot {
         policies: policies
             .iter()
-            .map(vaelguard_access::AccessPolicyRecord::evaluation_policy)
+            .map(vaelkeep_access::AccessPolicyRecord::evaluation_policy)
             .collect(),
         bindings: bindings
             .iter()
-            .map(vaelguard_access::AccessPolicyBindingRecord::evaluation_binding)
+            .map(vaelkeep_access::AccessPolicyBindingRecord::evaluation_binding)
             .collect(),
         principal: principal_context(caller),
     })
@@ -100,11 +100,11 @@ pub(super) async fn evaluate_for_principal(
         .map_err(map_store_error)?;
     let policies: Vec<Policy> = records
         .iter()
-        .map(vaelguard_access::AccessPolicyRecord::evaluation_policy)
+        .map(vaelkeep_access::AccessPolicyRecord::evaluation_policy)
         .collect();
     let bindings: Vec<Binding> = binding_records
         .iter()
-        .map(vaelguard_access::AccessPolicyBindingRecord::evaluation_binding)
+        .map(vaelkeep_access::AccessPolicyBindingRecord::evaluation_binding)
         .collect();
     Ok(evaluate(&policies, &bindings, principal, request, empty))
 }
@@ -121,7 +121,7 @@ pub async fn evaluate_secret_with_template(
     secret: &VaultSecret,
     mut request: AccessRequest,
     template: &SecretTemplateManifest,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
     custom_field_keys: &[FieldKey],
     field_id: Option<Id>,
     empty: EmptyPolicy,
@@ -248,8 +248,8 @@ pub(super) fn native_request(
         format!("slug:{}", vault.slug.as_str()),
     ];
     if let Some(key) = &secret_key {
-        // Canonical percent-encoding: raw spaces fail `VgUri::parse` and fail closed.
-        let uri = VgUri::new(VgAuthority::Vault(vault.slug.clone()), key.clone(), None);
+        // Canonical percent-encoding: raw spaces fail `VkUri::parse` and fail closed.
+        let uri = VkUri::new(VkAuthority::Vault(vault.slug.clone()), key.clone(), None);
         targets.push(uri.to_string());
     }
     AccessRequest {

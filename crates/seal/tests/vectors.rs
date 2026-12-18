@@ -1,22 +1,22 @@
-//! Cryptographic contract and vector tests for `vaelguard-seal`.
+//! Cryptographic contract and vector tests for `vaelkeep-seal`.
 
 use std::fmt::Write as _;
 
-use vaelguard_core::{
-    Id, KeyBytes, PrincipalKind, SecretBytes, SlotLayer, Vgpm2Codec, Vgpm2Payload,
+use vaelkeep_core::{
+    Id, KeyBytes, PrincipalKind, SecretBytes, SlotLayer, Vkpm2Codec, Vkpm2Payload,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor,
     LocalFactorInput, LocalPasswordParams, MAX_ATTACHMENT_ENVELOPE_BYTES, MAX_DECODED_INNER_BYTES,
     OpenLimits, OtpAlgorithm, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
-    Pbkdf2Hash, SealConfig, SealError, VgEnvelope, WORDLIST, WriteKdfConfig, YubiKeyResponse,
+    Pbkdf2Hash, SealConfig, SealError, VkEnvelope, WORDLIST, WriteKdfConfig, YubiKeyResponse,
     check_password_offline, combine_factors_and_seal_local_mk, compute_hotp, compute_totp,
     generate_passphrase, generate_password, parse_hibp_range_response, seal_local_mk_with_manifest,
     sha1_prefix_and_suffix, unlock_local_mk, yubikey_domain_challenge,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const SENTINEL: &str = "VAELGUARD_SEAL_SENTINEL_998877";
+const SENTINEL: &str = "VAELKEEP_SEAL_SENTINEL_998877";
 
 #[test]
 fn symmetric_config_switch_still_opens_historical_blobs() {
@@ -34,7 +34,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     };
 
     let cfg_xchacha = SealConfig::symmetric_default();
-    let env_v1 = VgEnvelope::seal(
+    let env_v1 = VkEnvelope::seal(
         &cfg_xchacha,
         KeyMaterial::Symmetric(&dek),
         &ext,
@@ -45,7 +45,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
 
     let mut cfg_aes = SealConfig::symmetric_default();
     cfg_aes.cipher = CipherId::Aes256Gcm;
-    let env_v2 = VgEnvelope::seal(
+    let env_v2 = VkEnvelope::seal(
         &cfg_aes,
         KeyMaterial::Symmetric(&dek),
         &ext,
@@ -54,7 +54,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     )
     .expect("seal aes");
 
-    let (h1, p1) = VgEnvelope::open(
+    let (h1, p1) = VkEnvelope::open(
         KeyMaterial::Symmetric(&dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -65,7 +65,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     assert_eq!(h1.cipher_id, CipherId::XChaCha20Poly1305);
     assert_eq!(p1.expose(), b"v1-secret");
 
-    let (h2, p2) = VgEnvelope::open(
+    let (h2, p2) = VkEnvelope::open(
         KeyMaterial::Symmetric(&dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -112,10 +112,10 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
-        max_envelope_bytes: vaelguard_seal::MAX_ENVELOPE_BYTES,
+        max_envelope_bytes: vaelkeep_seal::MAX_ENVELOPE_BYTES,
         fips_only: false,
     };
-    let blob_argon = VgEnvelope::seal(
+    let blob_argon = VkEnvelope::seal(
         &cfg_argon,
         KeyMaterial::Passphrase(&pwd),
         &slot_ext,
@@ -132,10 +132,10 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
-        max_envelope_bytes: vaelguard_seal::MAX_ENVELOPE_BYTES,
+        max_envelope_bytes: vaelkeep_seal::MAX_ENVELOPE_BYTES,
         fips_only: false,
     };
-    let blob_pbkdf2 = VgEnvelope::seal(
+    let blob_pbkdf2 = VkEnvelope::seal(
         &cfg_pbkdf2,
         KeyMaterial::Passphrase(&pwd),
         &slot_ext,
@@ -144,7 +144,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
     )
     .expect("seal pbkdf2");
 
-    let (_, o1) = VgEnvelope::open(
+    let (_, o1) = VkEnvelope::open(
         KeyMaterial::Passphrase(&pwd),
         KeyKind::Passphrase,
         &OpenLimits::for_inner(),
@@ -154,7 +154,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
     .expect("open argon2");
     assert_eq!(o1.expose(), b"dek-material");
 
-    let (_, o2) = VgEnvelope::open(
+    let (_, o2) = VkEnvelope::open(
         KeyMaterial::Passphrase(&pwd),
         KeyKind::Passphrase,
         &OpenLimits::for_inner(),
@@ -172,7 +172,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     let inner_dek = KeyBytes::new([0x11; 32]);
     let outer_dek = KeyBytes::new([0x22; 32]);
 
-    let payload = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(
+    let payload = Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(
         SENTINEL.as_bytes(),
     )))
     .expect("encode payload");
@@ -184,7 +184,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
         dek_id: Some(inner_dek_id),
         ..HeaderExt::default()
     };
-    let inner_env = VgEnvelope::seal(
+    let inner_env = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&inner_dek),
         &inner_ext,
@@ -201,7 +201,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
         dek_id: Some(outer_dek_id),
         ..HeaderExt::default()
     };
-    let outer_env = VgEnvelope::seal(
+    let outer_env = VkEnvelope::seal(
         &SealConfig::outer_default(),
         KeyMaterial::Symmetric(&outer_dek),
         &outer_ext,
@@ -210,7 +210,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )
     .expect("seal outer");
 
-    let (_, unwrapped_inner) = VgEnvelope::open(
+    let (_, unwrapped_inner) = VkEnvelope::open(
         KeyMaterial::Symmetric(&outer_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_outer(),
@@ -220,7 +220,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     .expect("open outer");
     assert_eq!(unwrapped_inner.expose(), inner_env.as_slice());
 
-    let (_, plaintext) = VgEnvelope::open(
+    let (_, plaintext) = VkEnvelope::open(
         KeyMaterial::Symmetric(&inner_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -234,7 +234,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
         ContextAad::outer_secret_value(tid, vid, iid, ver_id, inner_dek_id, 2, outer_dek_id, 1)
             .expect("swapped aad");
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&outer_dek),
             KeyKind::SymmetricKey,
             &OpenLimits::for_outer(),
@@ -278,7 +278,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
         ..HeaderExt::default()
     };
 
-    let wrapped = VgEnvelope::seal(
+    let wrapped = VkEnvelope::seal(
         &SealConfig::x25519_default(),
         KeyMaterial::X25519RecipientPub(&recipient_pub),
         &ext,
@@ -288,12 +288,12 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     .expect("seal x25519");
 
     assert_eq!(
-        VgEnvelope::parse_header(&wrapped, KeyKind::SymmetricKey, &OpenLimits::for_inner())
+        VkEnvelope::parse_header(&wrapped, KeyKind::SymmetricKey, &OpenLimits::for_inner())
             .unwrap_err(),
         SealError::WrongKeyKind
     );
 
-    let (hdr, opened) = VgEnvelope::open(
+    let (hdr, opened) = VkEnvelope::open(
         KeyMaterial::X25519RecipientSk(&recipient_sk_raw),
         KeyKind::X25519,
         &OpenLimits::for_inner(),
@@ -313,7 +313,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     );
 
     assert_eq!(
-        VgEnvelope::seal(
+        VkEnvelope::seal(
             &SealConfig::x25519_default(),
             KeyMaterial::X25519RecipientPub(&[0u8; 32]),
             &ext,
@@ -327,7 +327,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     let mut forged = wrapped.clone();
     forged[12..44].fill(0);
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::X25519RecipientSk(&recipient_sk_raw),
             KeyKind::X25519,
             &OpenLimits::for_inner(),
@@ -345,7 +345,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
         .expect("find tag");
     bad_tlv[idx + 1] = 0x80;
     assert_eq!(
-        VgEnvelope::parse_header(&bad_tlv, KeyKind::X25519, &OpenLimits::for_inner()).unwrap_err(),
+        VkEnvelope::parse_header(&bad_tlv, KeyKind::X25519, &OpenLimits::for_inner()).unwrap_err(),
         SealError::UnsupportedHeaderExtension
     );
 }
@@ -562,7 +562,7 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
         Err(SealError::Corrupt)
     );
 
-    // seal_outer_envelope rejects non-VG01 bytes.
+    // seal_outer_envelope rejects non-VK01 bytes.
     let outer_key = KeyBytes::new([0x22; 32]);
     let aad = ContextAad::secret_value(
         Id::now_v7(),
@@ -574,12 +574,12 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
     )
     .expect("aad");
     assert!(
-        VgEnvelope::seal_outer_envelope(
+        VkEnvelope::seal_outer_envelope(
             &SealConfig::outer_default(),
             &outer_key,
             &HeaderExt::default(),
             &aad,
-            b"not-a-vg01-envelope",
+            b"not-a-vk01-envelope",
         )
         .is_err()
     );
@@ -587,7 +587,7 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
     // KeyMaterial / KeyKind mismatch rejected before parse_header.
     let sym = KeyBytes::new([0x11; 32]);
     assert_eq!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&sym),
             KeyKind::Passphrase,
             &OpenLimits::standard(),
@@ -780,7 +780,7 @@ fn rfc4226_hotp_and_rfc6238_totp_vectors_and_otpauth_uri() {
         parsed
             .issuer
             .as_ref()
-            .map(vaelguard_core::SecretText::as_str),
+            .map(vaelkeep_core::SecretText::as_str),
         Some("Example")
     );
     let uri_dbg = format!("{parsed:?}");
@@ -1031,7 +1031,7 @@ fn large_attachment_envelope_roundtrip() {
     let att_aad = ContextAad::secret_attachment(tid, vid, item_id, att_id, seal_id, dek_id, 1)
         .expect("att aad");
     let big_payload = vec![0x7Eu8; 256 * 1024];
-    let sealed_att = VgEnvelope::seal(
+    let sealed_att = VkEnvelope::seal(
         &SealConfig::attachment_default(),
         KeyMaterial::Symmetric(&dek),
         &HeaderExt {
@@ -1045,7 +1045,7 @@ fn large_attachment_envelope_roundtrip() {
     .expect("seal 256 KiB attachment");
     assert!(sealed_att.len() <= MAX_ATTACHMENT_ENVELOPE_BYTES);
 
-    let (_, opened_att) = VgEnvelope::open(
+    let (_, opened_att) = VkEnvelope::open(
         KeyMaterial::Symmetric(&dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_attachment(),
@@ -1057,7 +1057,7 @@ fn large_attachment_envelope_roundtrip() {
 
     // Standard inner limits must still reject >128 KiB attachment blobs
     assert!(
-        VgEnvelope::open(
+        VkEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
             &OpenLimits::for_inner(),
@@ -1082,7 +1082,7 @@ fn large_attachment_envelope_roundtrip() {
         1,
     )
     .expect("outer aad");
-    let outer_256k = VgEnvelope::seal_outer_envelope(
+    let outer_256k = VkEnvelope::seal_outer_envelope(
         &SealConfig::outer_attachment_default(),
         &outer_dek,
         &HeaderExt {
@@ -1094,7 +1094,7 @@ fn large_attachment_envelope_roundtrip() {
         &sealed_att,
     )
     .expect("seal outer 256 KiB attachment");
-    let (_, unwrapped_256k) = VgEnvelope::open(
+    let (_, unwrapped_256k) = VkEnvelope::open(
         KeyMaterial::Symmetric(&outer_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_outer_attachment(),
@@ -1105,8 +1105,8 @@ fn large_attachment_envelope_roundtrip() {
     assert_eq!(unwrapped_256k.expose(), sealed_att.as_slice());
 
     // Full 16 MiB double-layer attachment roundtrip
-    let max_payload = vec![0xA5u8; vaelguard_seal::MAX_ATTACHMENT_PLAINTEXT_BYTES];
-    let inner_16m = VgEnvelope::seal(
+    let max_payload = vec![0xA5u8; vaelkeep_seal::MAX_ATTACHMENT_PLAINTEXT_BYTES];
+    let inner_16m = VkEnvelope::seal(
         &SealConfig::attachment_default(),
         KeyMaterial::Symmetric(&dek),
         &HeaderExt {
@@ -1118,7 +1118,7 @@ fn large_attachment_envelope_roundtrip() {
         &max_payload,
     )
     .expect("seal 16 MiB inner attachment");
-    let outer_16m = VgEnvelope::seal_outer_envelope(
+    let outer_16m = VkEnvelope::seal_outer_envelope(
         &SealConfig::outer_attachment_default(),
         &outer_dek,
         &HeaderExt {
@@ -1130,7 +1130,7 @@ fn large_attachment_envelope_roundtrip() {
         &inner_16m,
     )
     .expect("seal 16 MiB outer attachment");
-    let (_, unwrapped_16m) = VgEnvelope::open(
+    let (_, unwrapped_16m) = VkEnvelope::open(
         KeyMaterial::Symmetric(&outer_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_outer_attachment(),

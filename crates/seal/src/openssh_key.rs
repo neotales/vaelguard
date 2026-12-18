@@ -26,7 +26,7 @@ use rsa::{
 use sec1::EcPrivateKey;
 use spki::SubjectPublicKeyInfoRef;
 use subtle::ConstantTimeEq;
-use vaelguard_core::{KeyKind, KeyUsage, SecretBytes, UnifiedKeyMaterial};
+use vaelkeep_core::{KeyKind, KeyUsage, SecretBytes, UnifiedKeyMaterial};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
@@ -530,7 +530,7 @@ fn validate_expected_public_key(expected_public_key: &str, fips: bool) -> Result
 /// Rejects empty `data` and `data` longer than [`MAX_SSH_SIGN_DATA_BYTES`] before any key
 /// work. Decrypts/parses the private key strictly inside zeroizing buffers, enforcing
 /// `fips` (disallowing Ed25519 and other non-FIPS algorithms when `fips == true`, matching
-/// existing `vaelguard-seal` FIPS policy). `expected_public_key` is required: the
+/// existing `vaelkeep-seal` FIPS policy). `expected_public_key` is required: the
 /// derived OpenSSH public key is verified against it with
 /// [`openssh_public_key_matches`] *before* signing; an empty or mismatched
 /// value fails closed.
@@ -1685,13 +1685,13 @@ impl<'a> SshCursor<'a> {
 mod tests {
     use ed25519_dalek::{Signature as EdSignature, Verifier as _};
     use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
-    use vaelguard_core::{KeyBodyFormat, KeyUsage};
+    use vaelkeep_core::{KeyBodyFormat, KeyUsage};
 
     use super::*;
     use crate::keygen::{encode_pkcs8_plain_pem, generate_key};
 
     const TEST_PASS: &[u8] = b"correct horse battery staple";
-    const MESSAGE: &[u8] = b"vaelguard openssh signing test message";
+    const MESSAGE: &[u8] = b"vaelkeep openssh signing test message";
 
     fn unified_ssh_key(kind: KeyKind) -> UnifiedKeyMaterial {
         let kb = generate_key(kind, KeyUsage::Ssh, "test@host", false).expect("keygen");

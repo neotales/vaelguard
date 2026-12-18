@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-daemon"
+name = "vaelkeep-daemon"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,10 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Single-process split-socket local session daemon, VGDA1 IPC, idle auto-lock, and hardened AgentExec for vaelguard."
+description = "Single-process split-socket local session daemon, VKDA1 IPC, idle auto-lock, and hardened AgentExec for vaelkeep."
 
 [[bin]]
-name = "vaelguard-daemon"
+name = "vaelkeep-daemon"
 path = "src/main.rs"
 
 [dependencies]
@@ -24,9 +24,9 @@ sha2 = "0.11"
 subtle = "2.6.1"
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
-vaelguard-client = { path = "../client" }
-vaelguard-core = { path = "../core" }
-vaelguard-seal = { path = "../seal" }
+vaelkeep-client = { path = "../client" }
+vaelkeep-core = { path = "../core" }
+vaelkeep-seal = { path = "../seal" }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -1,18 +1,18 @@
-//! Mark 2 `VGPM2` framed secret payload codec plus Cert/Key body validation.
+//! Mark 2 `VKPM2` framed secret payload codec plus Cert/Key body validation.
 //!
 //! Mark 2 replaces the pre-Mark-2 `v1`/`v2`/`v3` content profiles (which carried logins, notes,
 //! passkeys, metadata, and attachment manifests inside one payload) with a single fixed frame:
 //!
 //! ```text
 //! +---------+------------+-------------+-----------------+--------------------+
-//! | "VGPM2" | version u8 | body_tag u8 | body_len u32_le | body_bytes[len]    |
+//! | "VKPM2" | version u8 | body_tag u8 | body_len u32_le | body_bytes[len]    |
 //! |   5 B   |    (1)     |   (1..=5)   |                 |                    |
 //! +---------+------------+-------------+-----------------+--------------------+
 //! ```
 //!
 //! `body_tag` `1` is primary secret bytes, `2` is notes UTF-8, `3` is one custom field UTF-8
 //! (clamped by its `type_hint`), `4` is a [`CertificateBody`] (`vault_cert`), and `5` is a
-//! [`KeyBody`] (`vault_key`). Attachments use the raw `VG01` attachment envelope without `VGPM2`
+//! [`KeyBody`] (`vault_key`). Attachments use the raw `VK01` attachment envelope without `VKPM2`
 //! framing.
 //!
 //! The decoder bounds `body_len` against the per-tag cap and the remaining slice length **before**
@@ -41,10 +41,10 @@ use zeroize::Zeroizing;
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
 use crate::types::{CertEncoding, KeyKind, KeyUsage, KeyVisibility};
 
-/// `VGPM2` 5-byte frame magic (`0x56 0x47 0x50 0x4D 0x32`).
-pub const VGPM2_MAGIC: [u8; 5] = *b"VGPM2";
-/// Supported `VGPM2` frame version (`1`).
-pub const VGPM2_VERSION: u8 = 1;
+/// `VKPM2` 5-byte frame magic (`0x56 0x4B 0x50 0x4D 0x32`).
+pub const VKPM2_MAGIC: [u8; 5] = *b"VKPM2";
+/// Supported `VKPM2` frame version (`1`).
+pub const VKPM2_VERSION: u8 = 1;
 /// Maximum body byte length for any tag (`64 KiB`).
 pub const MAX_PAYLOAD_BYTES: usize = 65_536;
 /// Maximum UTF-8 byte length of a standard custom field body (`16 KiB`).
@@ -58,11 +58,11 @@ pub const MAX_ATTACHMENT_BYTES: u64 = 16_777_216;
 /// Maximum combined byte length of RSA private components (`e_be`, `p_be`, `q_be`).
 pub const MAX_RSA_PRIVATE_BYTES: usize = 8192;
 
-/// Fixed `VGPM2` frame header length: magic (5) + version (1) + tag (1) + `body_len` (4).
-const VGPM2_HEADER_LEN: usize = 11;
+/// Fixed `VKPM2` frame header length: magic (5) + version (1) + tag (1) + `body_len` (4).
+const VKPM2_HEADER_LEN: usize = 11;
 
-/// `VGPM2` body tag identifiers.
-pub mod vgpm2_tag {
+/// `VKPM2` body tag identifiers.
+pub mod vkpm2_tag {
     /// Primary secret bytes (`<= 64 KiB`).
     pub const VALUE: u8 = 1;
     /// Notes UTF-8 (`<= 64 KiB`).
@@ -75,7 +75,7 @@ pub mod vgpm2_tag {
     pub const KEY: u8 = 5;
 }
 
-/// Sanitized error returned by [`Vgpm2Codec`] and the key/cert body codecs.
+/// Sanitized error returned by [`Vkpm2Codec`] and the key/cert body codecs.
 ///
 /// Never embeds decoded payload bytes or secret values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub enum CodecError {
     Truncated,
     /// Extra bytes remained after the frame `body_len` or a body field.
     TrailingBytes,
-    /// Missing `VGPM2` magic (including pre-Mark-2 `0x01..=0x03`), unknown version, or unknown tag.
+    /// Missing `VKPM2` magic (including pre-Mark-2 `0x01..=0x03`), unknown version, or unknown tag.
     UnsupportedVersionOrTag,
     /// Payload violates structural, UTF-8, uniqueness, SSH, key, or certificate rules.
     Refused,
@@ -98,10 +98,10 @@ impl fmt::Display for CodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => f.write_str("payload exceeds size or structural bounds"),
-            Self::Truncated => f.write_str("truncated VGPM2 payload"),
-            Self::TrailingBytes => f.write_str("trailing bytes in VGPM2 payload"),
+            Self::Truncated => f.write_str("truncated VKPM2 payload"),
+            Self::TrailingBytes => f.write_str("trailing bytes in VKPM2 payload"),
             Self::UnsupportedVersionOrTag => {
-                f.write_str("unsupported VGPM2 magic, version, or body tag")
+                f.write_str("unsupported VKPM2 magic, version, or body tag")
             }
             Self::Refused => f.write_str("invalid or refused payload structure"),
             Self::KindMismatch => f.write_str("payload body tag does not match the expected tag"),
@@ -111,8 +111,8 @@ impl fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
-/// One decoded `VGPM2` frame body.
-pub enum Vgpm2Payload {
+/// One decoded `VKPM2` frame body.
+pub enum Vkpm2Payload {
     /// Tag `1`: primary secret bytes (`<= 64 KiB`).
     Value(SecretBytes),
     /// Tag `2`: notes UTF-8 (`<= 64 KiB`).
@@ -125,57 +125,57 @@ pub enum Vgpm2Payload {
     Key(KeyBody),
 }
 
-impl Vgpm2Payload {
+impl Vkpm2Payload {
     /// Return the `body_tag` byte for this payload.
     #[must_use]
     pub const fn tag(&self) -> u8 {
         match self {
-            Self::Value(_) => vgpm2_tag::VALUE,
-            Self::Notes(_) => vgpm2_tag::NOTES,
-            Self::Field(_) => vgpm2_tag::FIELD,
-            Self::Certificate(_) => vgpm2_tag::CERTIFICATE,
-            Self::Key(_) => vgpm2_tag::KEY,
+            Self::Value(_) => vkpm2_tag::VALUE,
+            Self::Notes(_) => vkpm2_tag::NOTES,
+            Self::Field(_) => vkpm2_tag::FIELD,
+            Self::Certificate(_) => vkpm2_tag::CERTIFICATE,
+            Self::Key(_) => vkpm2_tag::KEY,
         }
     }
 }
 
-impl fmt::Debug for Vgpm2Payload {
+impl fmt::Debug for Vkpm2Payload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Value(_) => f.write_str("Vgpm2Payload::Value([redacted])"),
-            Self::Notes(_) => f.write_str("Vgpm2Payload::Notes([redacted])"),
-            Self::Field(_) => f.write_str("Vgpm2Payload::Field([redacted])"),
+            Self::Value(_) => f.write_str("Vkpm2Payload::Value([redacted])"),
+            Self::Notes(_) => f.write_str("Vkpm2Payload::Notes([redacted])"),
+            Self::Field(_) => f.write_str("Vkpm2Payload::Field([redacted])"),
             Self::Certificate(body) => f
-                .debug_tuple("Vgpm2Payload::Certificate")
+                .debug_tuple("Vkpm2Payload::Certificate")
                 .field(body)
                 .finish(),
-            Self::Key(body) => f.debug_tuple("Vgpm2Payload::Key").field(body).finish(),
+            Self::Key(body) => f.debug_tuple("Vkpm2Payload::Key").field(body).finish(),
         }
     }
 }
 
-/// `VGPM2` frame encoder and decoder.
-pub struct Vgpm2Codec;
+/// `VKPM2` frame encoder and decoder.
+pub struct Vkpm2Codec;
 
-impl Vgpm2Codec {
+impl Vkpm2Codec {
     /// Validate and encode `payload` into one pre-sized [`SecretBytes`] buffer.
     ///
     /// # Errors
     /// Returns [`CodecError::TooLarge`] when the body exceeds its tag cap or
     /// [`MAX_PAYLOAD_BYTES`], and [`CodecError::Refused`] when any body field violates domain
     /// invariants (certificate structure, key usage/visibility, RSA/SEC1 parameters, UTF-8).
-    pub fn encode(payload: &Vgpm2Payload) -> Result<SecretBytes, CodecError> {
+    pub fn encode(payload: &Vkpm2Payload) -> Result<SecretBytes, CodecError> {
         let body_len = measure_body(payload)?;
         if body_len > MAX_PAYLOAD_BYTES {
             return Err(CodecError::TooLarge);
         }
-        let total = VGPM2_HEADER_LEN
+        let total = VKPM2_HEADER_LEN
             .checked_add(body_len)
             .ok_or(CodecError::TooLarge)?;
         let mut frame = Zeroizing::new(vec![0u8; total]);
         let mut pos = 0usize;
-        write_slice(&mut frame, &mut pos, &VGPM2_MAGIC)?;
-        write_u8(&mut frame, &mut pos, VGPM2_VERSION)?;
+        write_slice(&mut frame, &mut pos, &VKPM2_MAGIC)?;
+        write_u8(&mut frame, &mut pos, VKPM2_VERSION)?;
         write_u8(&mut frame, &mut pos, payload.tag())?;
         write_u32(
             &mut frame,
@@ -187,7 +187,7 @@ impl Vgpm2Codec {
         Ok(SecretBytes::from_zeroizing(frame))
     }
 
-    /// Decode and strictly validate one `VGPM2` frame.
+    /// Decode and strictly validate one `VKPM2` frame.
     ///
     /// # Errors
     /// Returns [`CodecError::UnsupportedVersionOrTag`] for a missing magic (including pre-Mark-2
@@ -195,22 +195,22 @@ impl Vgpm2Codec {
     /// [`CodecError::TooLarge`] when `body_len` exceeds the tag cap; [`CodecError::Truncated`] or
     /// [`CodecError::TrailingBytes`] for frame length mismatches; and [`CodecError::Refused`] for
     /// invalid UTF-8 or invalid certificate/key bodies.
-    pub fn decode(bytes: &[u8]) -> Result<Vgpm2Payload, CodecError> {
-        if bytes.len() < VGPM2_MAGIC.len() {
+    pub fn decode(bytes: &[u8]) -> Result<Vkpm2Payload, CodecError> {
+        if bytes.len() < VKPM2_MAGIC.len() {
             return Err(CodecError::Truncated);
         }
-        if bytes[..VGPM2_MAGIC.len()] != VGPM2_MAGIC {
+        if bytes[..VKPM2_MAGIC.len()] != VKPM2_MAGIC {
             return Err(CodecError::UnsupportedVersionOrTag);
         }
-        if bytes.len() < VGPM2_HEADER_LEN {
+        if bytes.len() < VKPM2_HEADER_LEN {
             return Err(CodecError::Truncated);
         }
-        if bytes[VGPM2_MAGIC.len()] != VGPM2_VERSION {
+        if bytes[VKPM2_MAGIC.len()] != VKPM2_VERSION {
             return Err(CodecError::UnsupportedVersionOrTag);
         }
-        let tag = bytes[VGPM2_MAGIC.len() + 1];
+        let tag = bytes[VKPM2_MAGIC.len() + 1];
         let cap = tag_cap(tag).ok_or(CodecError::UnsupportedVersionOrTag)?;
-        let len_bytes: [u8; 4] = bytes[VGPM2_MAGIC.len() + 2..VGPM2_HEADER_LEN]
+        let len_bytes: [u8; 4] = bytes[VKPM2_MAGIC.len() + 2..VKPM2_HEADER_LEN]
             .try_into()
             .map_err(|_| CodecError::Truncated)?;
         let body_len =
@@ -218,7 +218,7 @@ impl Vgpm2Codec {
         if body_len > cap {
             return Err(CodecError::TooLarge);
         }
-        let available = bytes.len() - VGPM2_HEADER_LEN;
+        let available = bytes.len() - VKPM2_HEADER_LEN;
         if available < body_len {
             return Err(CodecError::Truncated);
         }
@@ -226,16 +226,16 @@ impl Vgpm2Codec {
             return Err(CodecError::TrailingBytes);
         }
         let mut body = Zeroizing::new(vec![0u8; body_len]);
-        body.copy_from_slice(&bytes[VGPM2_HEADER_LEN..]);
+        body.copy_from_slice(&bytes[VKPM2_HEADER_LEN..]);
         decode_body(tag, body)
     }
 
     /// Decode `bytes` and require its `body_tag` to equal `expected_tag`.
     ///
     /// # Errors
-    /// Returns any [`Vgpm2Codec::decode`] error, or [`CodecError::KindMismatch`] when the frame is a
+    /// Returns any [`Vkpm2Codec::decode`] error, or [`CodecError::KindMismatch`] when the frame is a
     /// different but valid tag.
-    pub fn decode_expected(bytes: &[u8], expected_tag: u8) -> Result<Vgpm2Payload, CodecError> {
+    pub fn decode_expected(bytes: &[u8], expected_tag: u8) -> Result<Vkpm2Payload, CodecError> {
         let payload = Self::decode(bytes)?;
         if payload.tag() != expected_tag {
             return Err(CodecError::KindMismatch);
@@ -247,26 +247,26 @@ impl Vgpm2Codec {
 /// Return the `body_len` cap for `tag`, or `None` for an unknown tag.
 const fn tag_cap(tag: u8) -> Option<usize> {
     match tag {
-        vgpm2_tag::VALUE | vgpm2_tag::NOTES | vgpm2_tag::CERTIFICATE | vgpm2_tag::KEY => {
+        vkpm2_tag::VALUE | vkpm2_tag::NOTES | vkpm2_tag::CERTIFICATE | vkpm2_tag::KEY => {
             Some(MAX_PAYLOAD_BYTES)
         }
-        vgpm2_tag::FIELD => Some(MAX_FIELD_BYTES_EXTENDED),
+        vkpm2_tag::FIELD => Some(MAX_FIELD_BYTES_EXTENDED),
         _ => None,
     }
 }
 
-fn measure_body(payload: &Vgpm2Payload) -> Result<usize, CodecError> {
+fn measure_body(payload: &Vkpm2Payload) -> Result<usize, CodecError> {
     match payload {
-        Vgpm2Payload::Value(bytes) => {
+        Vkpm2Payload::Value(bytes) => {
             if bytes.len() > MAX_PAYLOAD_BYTES {
                 return Err(CodecError::TooLarge);
             }
             Ok(bytes.len())
         }
-        Vgpm2Payload::Notes(text) => measure_text(text, MAX_PAYLOAD_BYTES),
-        Vgpm2Payload::Field(text) => measure_text(text, MAX_FIELD_BYTES_EXTENDED),
-        Vgpm2Payload::Certificate(body) => measure_certificate(body),
-        Vgpm2Payload::Key(body) => measure_key(body),
+        Vkpm2Payload::Notes(text) => measure_text(text, MAX_PAYLOAD_BYTES),
+        Vkpm2Payload::Field(text) => measure_text(text, MAX_FIELD_BYTES_EXTENDED),
+        Vkpm2Payload::Certificate(body) => measure_certificate(body),
+        Vkpm2Payload::Key(body) => measure_key(body),
     }
 }
 
@@ -277,43 +277,43 @@ fn measure_text(text: &SecretText, cap: usize) -> Result<usize, CodecError> {
     Ok(text.len())
 }
 
-fn write_body(payload: &Vgpm2Payload, frame: &mut [u8], pos: &mut usize) -> Result<(), CodecError> {
+fn write_body(payload: &Vkpm2Payload, frame: &mut [u8], pos: &mut usize) -> Result<(), CodecError> {
     match payload {
-        Vgpm2Payload::Value(bytes) => write_slice(frame, pos, bytes.expose()),
-        Vgpm2Payload::Notes(text) | Vgpm2Payload::Field(text) => {
+        Vkpm2Payload::Value(bytes) => write_slice(frame, pos, bytes.expose()),
+        Vkpm2Payload::Notes(text) | Vkpm2Payload::Field(text) => {
             write_slice(frame, pos, text.as_bytes())
         }
-        Vgpm2Payload::Certificate(body) => write_certificate(body, frame, pos),
-        Vgpm2Payload::Key(body) => write_key(body, frame, pos),
+        Vkpm2Payload::Certificate(body) => write_certificate(body, frame, pos),
+        Vkpm2Payload::Key(body) => write_key(body, frame, pos),
     }
 }
 
-fn decode_body(tag: u8, body: Zeroizing<Vec<u8>>) -> Result<Vgpm2Payload, CodecError> {
+fn decode_body(tag: u8, body: Zeroizing<Vec<u8>>) -> Result<Vkpm2Payload, CodecError> {
     match tag {
-        vgpm2_tag::VALUE => Ok(Vgpm2Payload::Value(SecretBytes::from_zeroizing(body))),
-        vgpm2_tag::NOTES => {
+        vkpm2_tag::VALUE => Ok(Vkpm2Payload::Value(SecretBytes::from_zeroizing(body))),
+        vkpm2_tag::NOTES => {
             let text = SecretText::from_utf8(&body).map_err(|_| CodecError::Refused)?;
-            Ok(Vgpm2Payload::Notes(text))
+            Ok(Vkpm2Payload::Notes(text))
         }
-        vgpm2_tag::FIELD => {
+        vkpm2_tag::FIELD => {
             let text = SecretText::from_utf8(&body).map_err(|_| CodecError::Refused)?;
-            Ok(Vgpm2Payload::Field(text))
+            Ok(Vkpm2Payload::Field(text))
         }
-        vgpm2_tag::CERTIFICATE => {
+        vkpm2_tag::CERTIFICATE => {
             let mut reader = Reader::new(&body);
             let certificate = decode_certificate(&mut reader)?;
             if reader.remaining() != 0 {
                 return Err(CodecError::TrailingBytes);
             }
-            Ok(Vgpm2Payload::Certificate(certificate))
+            Ok(Vkpm2Payload::Certificate(certificate))
         }
-        vgpm2_tag::KEY => {
+        vkpm2_tag::KEY => {
             let mut reader = Reader::new(&body);
             let key = decode_key(&mut reader)?;
             if reader.remaining() != 0 {
                 return Err(CodecError::TrailingBytes);
             }
-            Ok(Vgpm2Payload::Key(key))
+            Ok(Vkpm2Payload::Key(key))
         }
         _ => Err(CodecError::UnsupportedVersionOrTag),
     }
@@ -1921,8 +1921,8 @@ mod tests {
         ]
     }
 
-    fn cert_payload() -> Vgpm2Payload {
-        Vgpm2Payload::Certificate(CertificateBody {
+    fn cert_payload() -> Vkpm2Payload {
+        Vkpm2Payload::Certificate(CertificateBody {
             encoding: CertEncoding::Der,
             leaf: minimal_cert_der(),
             chain: Vec::new(),
@@ -1939,22 +1939,22 @@ mod tests {
     }
 
     fn frame(tag: u8, body: &[u8], declared_len: u32) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(VGPM2_HEADER_LEN + body.len());
-        bytes.extend_from_slice(&VGPM2_MAGIC);
-        bytes.push(VGPM2_VERSION);
+        let mut bytes = Vec::with_capacity(VKPM2_HEADER_LEN + body.len());
+        bytes.extend_from_slice(&VKPM2_MAGIC);
+        bytes.push(VKPM2_VERSION);
         bytes.push(tag);
         bytes.extend_from_slice(&declared_len.to_le_bytes());
         bytes.extend_from_slice(body);
         bytes
     }
 
-    fn sample_payloads() -> Vec<Vgpm2Payload> {
+    fn sample_payloads() -> Vec<Vkpm2Payload> {
         vec![
-            Vgpm2Payload::Value(SecretBytes::from_slice(b"correct horse battery staple")),
-            Vgpm2Payload::Notes(SecretText::new("notes\ntext")),
-            Vgpm2Payload::Field(SecretText::new("field-value")),
+            Vkpm2Payload::Value(SecretBytes::from_slice(b"correct horse battery staple")),
+            Vkpm2Payload::Notes(SecretText::new("notes\ntext")),
+            Vkpm2Payload::Field(SecretText::new("field-value")),
             cert_payload(),
-            Vgpm2Payload::Key(raw_key_body()),
+            Vkpm2Payload::Key(raw_key_body()),
         ]
     }
 
@@ -1963,20 +1963,20 @@ mod tests {
         let payloads = sample_payloads();
         let mut tags = Vec::new();
         for payload in &payloads {
-            let encoded = Vgpm2Codec::encode(payload).expect("encode");
-            let decoded = Vgpm2Codec::decode(encoded.expose()).expect("decode");
+            let encoded = Vkpm2Codec::encode(payload).expect("encode");
+            let decoded = Vkpm2Codec::decode(encoded.expose()).expect("decode");
             assert_eq!(decoded.tag(), payload.tag());
             tags.push(payload.tag());
             match (&decoded, payload) {
-                (Vgpm2Payload::Value(left), Vgpm2Payload::Value(right)) => assert_eq!(left, right),
-                (Vgpm2Payload::Notes(left), Vgpm2Payload::Notes(right))
-                | (Vgpm2Payload::Field(left), Vgpm2Payload::Field(right)) => {
+                (Vkpm2Payload::Value(left), Vkpm2Payload::Value(right)) => assert_eq!(left, right),
+                (Vkpm2Payload::Notes(left), Vkpm2Payload::Notes(right))
+                | (Vkpm2Payload::Field(left), Vkpm2Payload::Field(right)) => {
                     assert_eq!(left.as_str(), right.as_str());
                 }
-                (Vgpm2Payload::Certificate(left), Vgpm2Payload::Certificate(right)) => {
+                (Vkpm2Payload::Certificate(left), Vkpm2Payload::Certificate(right)) => {
                     assert_eq!(left, right);
                 }
-                (Vgpm2Payload::Key(left), Vgpm2Payload::Key(right)) => {
+                (Vkpm2Payload::Key(left), Vkpm2Payload::Key(right)) => {
                     assert_eq!(left.key_usage, right.key_usage);
                     assert_eq!(left.visibility, right.visibility);
                     assert_eq!(left.algorithm, right.algorithm);
@@ -1988,44 +1988,44 @@ mod tests {
         assert_eq!(
             tags,
             vec![
-                vgpm2_tag::VALUE,
-                vgpm2_tag::NOTES,
-                vgpm2_tag::FIELD,
-                vgpm2_tag::CERTIFICATE,
-                vgpm2_tag::KEY
+                vkpm2_tag::VALUE,
+                vkpm2_tag::NOTES,
+                vkpm2_tag::FIELD,
+                vkpm2_tag::CERTIFICATE,
+                vkpm2_tag::KEY
             ]
         );
     }
 
     #[test]
     fn round_trips_empty_and_maximum_value_bodies() {
-        let empty = Vgpm2Payload::Value(SecretBytes::new(Vec::new()));
-        let encoded = Vgpm2Codec::encode(&empty).expect("encode empty");
-        assert_eq!(encoded.len(), VGPM2_HEADER_LEN);
+        let empty = Vkpm2Payload::Value(SecretBytes::new(Vec::new()));
+        let encoded = Vkpm2Codec::encode(&empty).expect("encode empty");
+        assert_eq!(encoded.len(), VKPM2_HEADER_LEN);
         assert!(matches!(
-            Vgpm2Codec::decode(encoded.expose()),
-            Ok(Vgpm2Payload::Value(bytes)) if bytes.is_empty()
+            Vkpm2Codec::decode(encoded.expose()),
+            Ok(Vkpm2Payload::Value(bytes)) if bytes.is_empty()
         ));
 
-        let max = Vgpm2Payload::Value(SecretBytes::from_slice(&vec![7u8; MAX_PAYLOAD_BYTES]));
-        let encoded = Vgpm2Codec::encode(&max).expect("encode max");
-        assert_eq!(encoded.len(), VGPM2_HEADER_LEN + MAX_PAYLOAD_BYTES);
-        assert!(Vgpm2Codec::decode(encoded.expose()).is_ok());
+        let max = Vkpm2Payload::Value(SecretBytes::from_slice(&vec![7u8; MAX_PAYLOAD_BYTES]));
+        let encoded = Vkpm2Codec::encode(&max).expect("encode max");
+        assert_eq!(encoded.len(), VKPM2_HEADER_LEN + MAX_PAYLOAD_BYTES);
+        assert!(Vkpm2Codec::decode(encoded.expose()).is_ok());
 
-        let over = Vgpm2Payload::Value(SecretBytes::from_slice(&vec![7u8; MAX_PAYLOAD_BYTES + 1]));
-        assert_eq!(Vgpm2Codec::encode(&over), Err(CodecError::TooLarge));
+        let over = Vkpm2Payload::Value(SecretBytes::from_slice(&vec![7u8; MAX_PAYLOAD_BYTES + 1]));
+        assert_eq!(Vkpm2Codec::encode(&over), Err(CodecError::TooLarge));
     }
 
     #[test]
     fn field_body_cap_and_notes_body_cap() {
-        let max_field = Vgpm2Payload::Field(SecretText::new("a".repeat(MAX_FIELD_BYTES_EXTENDED)));
-        assert!(Vgpm2Codec::encode(&max_field).is_ok());
+        let max_field = Vkpm2Payload::Field(SecretText::new("a".repeat(MAX_FIELD_BYTES_EXTENDED)));
+        assert!(Vkpm2Codec::encode(&max_field).is_ok());
         let over_field =
-            Vgpm2Payload::Field(SecretText::new("a".repeat(MAX_FIELD_BYTES_EXTENDED + 1)));
-        assert_eq!(Vgpm2Codec::encode(&over_field), Err(CodecError::TooLarge));
+            Vkpm2Payload::Field(SecretText::new("a".repeat(MAX_FIELD_BYTES_EXTENDED + 1)));
+        assert_eq!(Vkpm2Codec::encode(&over_field), Err(CodecError::TooLarge));
 
-        let max_notes = Vgpm2Payload::Notes(SecretText::new("a".repeat(MAX_PAYLOAD_BYTES)));
-        assert!(Vgpm2Codec::encode(&max_notes).is_ok());
+        let max_notes = Vkpm2Payload::Notes(SecretText::new("a".repeat(MAX_PAYLOAD_BYTES)));
+        assert!(Vkpm2Codec::encode(&max_notes).is_ok());
     }
 
     #[test]
@@ -2033,30 +2033,30 @@ mod tests {
         for legacy in [0x01u8, 0x02, 0x03] {
             let bytes = vec![legacy, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00];
             assert_eq!(
-                Vgpm2Codec::decode(&bytes).err(),
+                Vkpm2Codec::decode(&bytes).err(),
                 Some(CodecError::UnsupportedVersionOrTag),
                 "pre-Mark-2 leading byte {legacy:#04x} must fail closed"
             );
         }
-        let mut wrong_magic = frame(vgpm2_tag::VALUE, b"x", 1);
+        let mut wrong_magic = frame(vkpm2_tag::VALUE, b"x", 1);
         wrong_magic[4] = b'3';
         assert_eq!(
-            Vgpm2Codec::decode(&wrong_magic).err(),
+            Vkpm2Codec::decode(&wrong_magic).err(),
             Some(CodecError::UnsupportedVersionOrTag)
         );
     }
 
     #[test]
     fn rejects_unknown_versions_and_tags() {
-        let mut bad_version = frame(vgpm2_tag::VALUE, b"x", 1);
+        let mut bad_version = frame(vkpm2_tag::VALUE, b"x", 1);
         bad_version[5] = 2;
         assert_eq!(
-            Vgpm2Codec::decode(&bad_version).err(),
+            Vkpm2Codec::decode(&bad_version).err(),
             Some(CodecError::UnsupportedVersionOrTag)
         );
         for tag in [0u8, 6, 7, 0xFF] {
             assert_eq!(
-                Vgpm2Codec::decode(&frame(tag, b"", 0)).err(),
+                Vkpm2Codec::decode(&frame(tag, b"", 0)).err(),
                 Some(CodecError::UnsupportedVersionOrTag),
                 "tag {tag} must be rejected"
             );
@@ -2067,79 +2067,79 @@ mod tests {
     fn rejects_oversized_declared_body_len_before_allocation() {
         let field_over = u32::try_from(MAX_FIELD_BYTES_EXTENDED).expect("fits") + 1;
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::FIELD, b"", field_over)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::FIELD, b"", field_over)).err(),
             Some(CodecError::TooLarge)
         );
         let value_over = u32::try_from(MAX_PAYLOAD_BYTES).expect("fits") + 1;
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::VALUE, b"", value_over)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::VALUE, b"", value_over)).err(),
             Some(CodecError::TooLarge)
         );
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::NOTES, b"", u32::MAX)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::NOTES, b"", u32::MAX)).err(),
             Some(CodecError::TooLarge)
         );
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::CERTIFICATE, b"", u32::MAX)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::CERTIFICATE, b"", u32::MAX)).err(),
             Some(CodecError::TooLarge)
         );
     }
 
     #[test]
     fn rejects_truncated_and_trailing_frames() {
-        assert_eq!(Vgpm2Codec::decode(&[]).err(), Some(CodecError::Truncated));
+        assert_eq!(Vkpm2Codec::decode(&[]).err(), Some(CodecError::Truncated));
         assert_eq!(
-            Vgpm2Codec::decode(&VGPM2_MAGIC).err(),
+            Vkpm2Codec::decode(&VKPM2_MAGIC).err(),
             Some(CodecError::Truncated)
         );
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::VALUE, b"abc", 10)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::VALUE, b"abc", 10)).err(),
             Some(CodecError::Truncated)
         );
         assert_eq!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::VALUE, b"abc", 2)).err(),
+            Vkpm2Codec::decode(&frame(vkpm2_tag::VALUE, b"abc", 2)).err(),
             Some(CodecError::TrailingBytes)
         );
-        let mut trailing = Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new("ok")))
+        let mut trailing = Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new("ok")))
             .expect("encode")
             .expose()
             .to_vec();
         trailing.push(0);
         assert_eq!(
-            Vgpm2Codec::decode(&trailing).err(),
+            Vkpm2Codec::decode(&trailing).err(),
             Some(CodecError::TrailingBytes)
         );
     }
 
     #[test]
     fn rejects_invalid_utf8_on_text_tags() {
-        for tag in [vgpm2_tag::NOTES, vgpm2_tag::FIELD] {
+        for tag in [vkpm2_tag::NOTES, vkpm2_tag::FIELD] {
             let body = [0xFF, 0xFE, 0xFD];
             assert_eq!(
-                Vgpm2Codec::decode(&frame(tag, &body, 3)).err(),
+                Vkpm2Codec::decode(&frame(tag, &body, 3)).err(),
                 Some(CodecError::Refused)
             );
             let truncated_char = [0xE2, 0x82];
             assert_eq!(
-                Vgpm2Codec::decode(&frame(tag, &truncated_char, 2)).err(),
+                Vkpm2Codec::decode(&frame(tag, &truncated_char, 2)).err(),
                 Some(CodecError::Refused)
             );
         }
         // Value bytes are opaque and must accept arbitrary bytes.
         let body = [0xFF, 0xFE, 0xFD];
         assert!(matches!(
-            Vgpm2Codec::decode(&frame(vgpm2_tag::VALUE, &body, 3)),
-            Ok(Vgpm2Payload::Value(_))
+            Vkpm2Codec::decode(&frame(vkpm2_tag::VALUE, &body, 3)),
+            Ok(Vkpm2Payload::Value(_))
         ));
     }
 
     #[test]
     fn decode_expected_enforces_the_tag() {
         let encoded =
-            Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new("notes"))).expect("encode");
-        assert!(Vgpm2Codec::decode_expected(encoded.expose(), vgpm2_tag::NOTES).is_ok());
+            Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new("notes"))).expect("encode");
+        assert!(Vkpm2Codec::decode_expected(encoded.expose(), vkpm2_tag::NOTES).is_ok());
         assert_eq!(
-            Vgpm2Codec::decode_expected(encoded.expose(), vgpm2_tag::VALUE).err(),
+            Vkpm2Codec::decode_expected(encoded.expose(), vkpm2_tag::VALUE).err(),
             Some(CodecError::KindMismatch)
         );
     }
@@ -2151,9 +2151,9 @@ mod tests {
             leaf: minimal_cert_der(),
             chain: vec![minimal_cert_der()],
         };
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Certificate(body)).expect("encode");
-        match Vgpm2Codec::decode(encoded.expose()).expect("decode") {
-            Vgpm2Payload::Certificate(decoded) => assert_eq!(decoded.chain.len(), 1),
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Certificate(body)).expect("encode");
+        match Vkpm2Codec::decode(encoded.expose()).expect("decode") {
+            Vkpm2Payload::Certificate(decoded) => assert_eq!(decoded.chain.len(), 1),
             other => panic!("unexpected payload {other:?}"),
         }
 
@@ -2163,7 +2163,7 @@ mod tests {
             chain: Vec::new(),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Certificate(private_marker)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Certificate(private_marker)),
             Err(CodecError::Refused)
         );
 
@@ -2173,7 +2173,7 @@ mod tests {
             chain: Vec::new(),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Certificate(not_x509)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Certificate(not_x509)),
             Err(CodecError::Refused)
         );
 
@@ -2183,7 +2183,7 @@ mod tests {
             chain: Vec::new(),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Certificate(bad_pem)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Certificate(bad_pem)),
             Err(CodecError::Refused)
         );
 
@@ -2193,7 +2193,7 @@ mod tests {
             chain: vec![minimal_cert_der(); 17],
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Certificate(too_many_chain)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Certificate(too_many_chain)),
             Err(CodecError::TooLarge)
         );
 
@@ -2203,17 +2203,17 @@ mod tests {
             chain: Vec::new(),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Certificate(empty_leaf)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Certificate(empty_leaf)),
             Err(CodecError::Refused)
         );
     }
 
     #[test]
     fn key_bodies_are_validated() {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(raw_key_body())).expect("encode");
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(raw_key_body())).expect("encode");
         assert!(matches!(
-            Vgpm2Codec::decode_expected(encoded.expose(), vgpm2_tag::KEY),
-            Ok(Vgpm2Payload::Key(_))
+            Vkpm2Codec::decode_expected(encoded.expose(), vkpm2_tag::KEY),
+            Ok(Vkpm2Payload::Key(_))
         ));
 
         let ssh_raw = KeyBody {
@@ -2223,7 +2223,7 @@ mod tests {
             format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"raw")),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(ssh_raw)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(ssh_raw)),
             Err(CodecError::Refused)
         );
 
@@ -2234,7 +2234,7 @@ mod tests {
             format: KeyBodyFormat::GenericRaw(SecretBytes::new(Vec::new())),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(empty_raw)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(empty_raw)),
             Err(CodecError::Refused)
         );
 
@@ -2245,7 +2245,7 @@ mod tests {
             format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"raw")),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(bad_algorithm)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(bad_algorithm)),
             Err(CodecError::Refused)
         );
     }
@@ -2263,9 +2263,9 @@ mod tests {
                 comment: "backup".to_owned(),
             }),
         };
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(key)).expect("encode");
-        match Vgpm2Codec::decode(encoded.expose()).expect("decode") {
-            Vgpm2Payload::Key(decoded) => {
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(key)).expect("encode");
+        match Vkpm2Codec::decode(encoded.expose()).expect("decode") {
+            Vkpm2Payload::Key(decoded) => {
                 assert_eq!(decoded.algorithm, "symmetric-256");
                 assert!(matches!(decoded.format, KeyBodyFormat::Unified(_)));
             }
@@ -2284,7 +2284,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(wrong_length)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(wrong_length)),
             Err(CodecError::Refused)
         );
 
@@ -2300,7 +2300,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            Vgpm2Codec::encode(&Vgpm2Payload::Key(public_with_private)),
+            Vkpm2Codec::encode(&Vkpm2Payload::Key(public_with_private)),
             Err(CodecError::Refused)
         );
     }
@@ -2368,11 +2368,11 @@ mod tests {
 
     #[test]
     fn debug_output_never_leaks_secret_material() {
-        let payload = Vgpm2Payload::Value(SecretBytes::from_slice(b"super-secret"));
+        let payload = Vkpm2Payload::Value(SecretBytes::from_slice(b"super-secret"));
         assert!(!format!("{payload:?}").contains("super-secret"));
-        let key = Vgpm2Payload::Key(raw_key_body());
+        let key = Vkpm2Payload::Key(raw_key_body());
         assert!(!format!("{key:?}").contains("private-material"));
-        let notes = Vgpm2Payload::Field(SecretText::new("field-secret"));
+        let notes = Vkpm2Payload::Field(SecretText::new("field-secret"));
         assert!(!format!("{notes:?}").contains("field-secret"));
     }
 

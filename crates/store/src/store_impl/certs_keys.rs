@@ -1,7 +1,7 @@
 //! Standalone certificates (`vault_cert`) and keys (`vault_key`).
 
 use neotales_dbapi::query::prelude::{Delete, Select, Update, col};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, Id, KeyVisibility, StoreError, Timestamp, VaultAuditInput,
     VaultCert, VaultCertMeta, VaultKey, VaultKeyMeta,
 };

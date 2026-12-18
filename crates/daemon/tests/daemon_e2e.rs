@@ -1,4 +1,4 @@
-//! End-to-end integration tests for split-socket `vaelguard-daemon`.
+//! End-to-end integration tests for split-socket `vaelkeep-daemon`.
 
 #![forbid(unsafe_code)]
 
@@ -7,16 +7,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use vaelguard_client::{ClipboardBackend, InMemoryClipboard, LocalVaultClient};
-use vaelguard_core::api::{CreateSecretDto, UpdateSecretDto, WireSecretBytes};
-use vaelguard_core::{GrantEffect, KeyBytes, PatchField, SecretBytes, SecretText};
-use vaelguard_daemon::protocol::{AgentEnvBinding, PolicyUpsertInput, SecretWriteInput};
-use vaelguard_daemon::{
+use vaelkeep_client::{ClipboardBackend, InMemoryClipboard, LocalVaultClient};
+use vaelkeep_core::api::{CreateSecretDto, UpdateSecretDto, WireSecretBytes};
+use vaelkeep_core::{GrantEffect, KeyBytes, PatchField, SecretBytes, SecretText};
+use vaelkeep_daemon::protocol::{AgentEnvBinding, PolicyUpsertInput, SecretWriteInput};
+use vaelkeep_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonRequest, DaemonResponse, DaemonServer,
     FLAG_DAEMON_TOKEN, Opcode, WireFactorInput, agent_socket_path, daemon_token_path,
     human_socket_path,
 };
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -37,17 +37,17 @@ fn secret_write_create(key: &str, value: &[u8]) -> SecretWriteInput {
 /// Generate a real OpenSSH private-key PEM fixture via the seal crate (the
 /// Mark 2 `ssh` template derives its `public_key` field from this value).
 fn ssh_private_pem() -> String {
-    let body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
-        vaelguard_core::KeyUsage::Ssh,
-        "test@vaelguard",
+    let body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
+        vaelkeep_core::KeyUsage::Ssh,
+        "test@vaelkeep",
         false,
     )
     .expect("generate ssh key");
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key");
     };
-    vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .expect("openssh pem")
         .to_string()
 }
@@ -102,10 +102,10 @@ fn main() {
     let pass = std::env::var("DB_PASS").unwrap_or_default();
     let custom = std::env::var("TZ").unwrap_or_default();
     let ld = std::env::var("LD_PRELOAD").is_ok();
-    let vg = std::env::var("VAELGUARD_DATA_DIR").is_ok();
-    let leaked_tok = std::env::var("VGC_TOKEN").is_ok();
+    let vk = std::env::var("VAELKEEP_DATA_DIR").is_ok();
+    let leaked_tok = std::env::var("VKC_TOKEN").is_ok();
     let has_home = std::env::var("HOME").is_ok();
-    println!("DB_PASS={pass}|TZ={custom}|LD={ld}|VG={vg}|TOK={leaked_tok}|HOME={has_home}");
+    println!("DB_PASS={pass}|TZ={custom}|LD={ld}|VG={vk}|TOK={leaked_tok}|HOME={has_home}");
 }
 "#,
     )
@@ -127,16 +127,16 @@ fn main() {
 async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     let dir = canonical_tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("run");
-    let db1_path = dir.path().join("personal.vgdb");
-    let db2_path = dir.path().join("work.vgdb");
+    let db1_path = dir.path().join("personal.vkdb");
+    let db2_path = dir.path().join("work.vkdb");
     let probe_bin = build_probe_binary(dir.path());
     let probe_bin_str = probe_bin.to_str().expect("utf8 bin").to_owned();
 
     let pw1 = SecretBytes::from_slice(b"daemon-db-1-pass");
     let pw2 = SecretBytes::from_slice(b"daemon-db-2-pass");
 
-    // Initialize two independent .vgdb files cleanly.
-    let c1 = LocalVaultClient::init_vgdb(
+    // Initialize two independent .vkdb files cleanly.
+    let c1 = LocalVaultClient::init_vkdb(
         &db1_path,
         "slot1",
         &[LocalFactorInput::Password(&pw1)],
@@ -147,7 +147,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     .expect("init db1");
     drop(c1);
 
-    let c2 = LocalVaultClient::init_vgdb(
+    let c2 = LocalVaultClient::init_vkdb(
         &db2_path,
         "slot2",
         &[LocalFactorInput::Password(&pw2)],
@@ -326,7 +326,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         }
     }
 
-    // Create a can_use-only (can_reveal=false) policy for probe_bin + issue vgc_* token.
+    // Create a can_use-only (can_reveal=false) policy for probe_bin + issue vkc_* token.
     human
         .request(&DaemonRequest::PolicyUpsert {
             db_path: db1_path.clone(),
@@ -370,7 +370,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     assert_eq!(policies.len(), 1);
     let policy_id = policies[0].id;
 
-    let raw_vgc_token = match human
+    let raw_vkc_token = match human
         .request(&DaemonRequest::IssueAgentToken {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
@@ -385,7 +385,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         DaemonResponse::IssuedToken { raw_token, .. } => raw_token,
         other => panic!("unexpected IssueAgentToken: {other:?}"),
     };
-    assert!(raw_vgc_token.as_str().starts_with("vgc_"));
+    assert!(raw_vkc_token.as_str().starts_with("vkc_"));
 
     // ClipboardSet over daemon.sock sets InMemoryClipboard.
     human
@@ -442,8 +442,8 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .request(&DaemonRequest::AgentReadMeta {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            token: raw_vgc_token.clone(),
-            vg_uri: "vg://default/prod/postgres/pass".to_owned(),
+            token: raw_vkc_token.clone(),
+            vk_uri: "vk://default/prod/postgres/pass".to_owned(),
         })
         .await
         .expect("AgentReadMeta")
@@ -459,22 +459,22 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .request(&DaemonRequest::AgentReveal {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            token: raw_vgc_token.clone(),
-            vg_uri: "vg://default/prod/postgres/pass".to_owned(),
+            token: raw_vkc_token.clone(),
+            vk_uri: "vk://default/prod/postgres/pass".to_owned(),
         })
         .await
         .expect_err("AgentReveal must fail without can_reveal");
     assert!(matches!(reveal_err, DaemonError::Forbidden(_)));
 
-    // Hardened AgentExec rejects banned env var LD_PRELOAD or VAELGUARD_*!
+    // Hardened AgentExec rejects banned env var LD_PRELOAD or VAELKEEP_*!
     let ld_err = agent
         .request(&DaemonRequest::AgentExec {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            token: raw_vgc_token.clone(),
+            token: raw_vkc_token.clone(),
             bindings: vec![AgentEnvBinding {
                 env_var: "LD_PRELOAD".to_owned(),
-                vg_uri: "vg://default/prod/postgres/pass".to_owned(),
+                vk_uri: "vk://default/prod/postgres/pass".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec![],
@@ -495,10 +495,10 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .request(&DaemonRequest::AgentExec {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            token: raw_vgc_token.clone(),
+            token: raw_vkc_token.clone(),
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/prod/postgres/pass".to_owned(),
+                vk_uri: "vk://default/prod/postgres/pass".to_owned(),
             }],
             program: "/bin/sh".to_owned(),
             args: vec!["-c".to_owned(), "env".to_owned()],
@@ -512,15 +512,15 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     assert!(matches!(sh_err, DaemonError::Forbidden(_)));
 
     // Hardened AgentExec succeeds for canonical allowlisted probe_bin!
-    // Injects DB_PASS and allows safe extra_env TZ, while clearing VAELGUARD_*/LD_*.
+    // Injects DB_PASS and allows safe extra_env TZ, while clearing VAELKEEP_*/LD_*.
     let exec_out = match agent
         .request(&DaemonRequest::AgentExec {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            token: raw_vgc_token.clone(),
+            token: raw_vkc_token.clone(),
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/prod/postgres/pass".to_owned(),
+                vk_uri: "vk://default/prod/postgres/pass".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec![],
@@ -585,12 +585,12 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
 async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildcard_guard() {
     let dir = canonical_tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("run");
-    let db_path = dir.path().join("vault.vgdb");
+    let db_path = dir.path().join("vault.vkdb");
     let probe_bin = build_probe_binary(dir.path());
     let probe_bin_str = probe_bin.to_str().expect("utf8 bin").to_owned();
     let pw = SecretBytes::from_slice(b"daemon-l25-regress");
 
-    let c = LocalVaultClient::init_vgdb(
+    let c = LocalVaultClient::init_vkdb(
         &db_path,
         "slot1",
         &[LocalFactorInput::Password(&pw)],
@@ -683,11 +683,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         other => panic!("unexpected PutSecret: {other:?}"),
     };
 
-    let exp_ts = vaelguard_core::floor_micros(
-        vaelguard_core::Timestamp::now_utc() + Duration::from_hours(24),
-    )
-    .expect("exp_ts");
-    let exp_ts_str = vaelguard_core::format_rfc3339_micros(exp_ts).expect("exp_ts rfc3339");
+    let exp_ts =
+        vaelkeep_core::floor_micros(vaelkeep_core::Timestamp::now_utc() + Duration::from_hours(24))
+            .expect("exp_ts");
+    let exp_ts_str = vaelkeep_core::format_rfc3339_micros(exp_ts).expect("exp_ts rfc3339");
     let put_toggle = match human
         .request(&DaemonRequest::PutSecret {
             db_path: db_path.clone(),
@@ -830,7 +829,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             db_path: db_path.clone(),
             vault_slug: "default".to_owned(),
             token: wildcard_tok.clone(),
-            vg_uri: "vg://default/app/priv_key".to_owned(),
+            vk_uri: "vk://default/app/priv_key".to_owned(),
         })
         .await
         .expect_err("wildcard '*' must deny private key AgentReveal");
@@ -843,7 +842,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             token: wildcard_tok.clone(),
             bindings: vec![AgentEnvBinding {
                 env_var: "PRIV_KEY".to_owned(),
-                vg_uri: "vg://default/app/priv_key".to_owned(),
+                vk_uri: "vk://default/app/priv_key".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec![],
@@ -856,13 +855,13 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         .expect_err("wildcard '*' must deny private key AgentExec");
     assert!(matches!(exec_key_err, DaemonError::Forbidden(_)));
 
-    // 5. Reject HOME and VGC_* in bindings and extra_env, and reject binding colliding with TZ.
+    // 5. Reject HOME and VKC_* in bindings and extra_env, and reject binding colliding with TZ.
     for (bad_env, extra) in [
         ("HOME", vec![]),
-        ("VGC_TOKEN", vec![]),
+        ("VKC_TOKEN", vec![]),
         ("TZ", vec![]),
         ("DB_PASS", vec![("HOME".to_owned(), "/tmp".to_owned())]),
-        ("DB_PASS", vec![("VGC_FOO".to_owned(), "bar".to_owned())]),
+        ("DB_PASS", vec![("VKC_FOO".to_owned(), "bar".to_owned())]),
     ] {
         let err = agent
             .request(&DaemonRequest::AgentExec {
@@ -871,7 +870,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
                 token: wildcard_tok.clone(),
                 bindings: vec![AgentEnvBinding {
                     env_var: bad_env.to_owned(),
-                    vg_uri: "vg://default/app/db_pass".to_owned(),
+                    vk_uri: "vk://default/app/db_pass".to_owned(),
                 }],
                 program: probe_bin_str.clone(),
                 args: vec![],
@@ -881,7 +880,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
                 require_fips: false,
             })
             .await
-            .expect_err("HOME/VGC_/TZ collision must be rejected");
+            .expect_err("HOME/VKC_/TZ collision must be rejected");
         assert!(matches!(
             err,
             DaemonError::Forbidden(_) | DaemonError::InvalidInput(_)
@@ -907,7 +906,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             token: tok_c,
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/app/db_pass".to_owned(),
+                vk_uri: "vk://default/app/db_pass".to_owned(),
             }],
             program: prog_c,
             args: vec!["--wait-file".to_owned(), ready_arg, release_arg],
@@ -957,7 +956,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             token: wildcard_tok.clone(),
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/app/db_pass".to_owned(),
+                vk_uri: "vk://default/app/db_pass".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec!["--emit-bytes".to_owned(), "90000".to_owned()],
@@ -988,8 +987,8 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             .request(&DaemonRequest::AgentReadMeta {
                 db_path: db_path.clone(),
                 vault_slug: "default".to_owned(),
-                token: SecretText::new("vgc_InvalidPrefx_badsecret"),
-                vg_uri: "vg://default/app/db_pass".to_owned(),
+                token: SecretText::new("vkc_InvalidPrefx_badsecret"),
+                vk_uri: "vk://default/app/db_pass".to_owned(),
             })
             .await
             .expect_err("unauth agent call must fail");
@@ -1005,7 +1004,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         locked_err,
         DaemonError::Locked(_)
             | DaemonError::NotFound(_)
-            | DaemonError::Client(vaelguard_client::ClientError::Locked)
+            | DaemonError::Client(vaelkeep_client::ClientError::Locked)
     ));
 
     server.shutdown().await;
@@ -1014,8 +1013,8 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
-    use vaelguard_core::{Id, VaultAgentPolicy, floor_micros};
-    use vaelguard_daemon::exec::{
+    use vaelkeep_core::{Id, VaultAgentPolicy, floor_micros};
+    use vaelkeep_daemon::exec::{
         execute_agent_reveal, prepare_agent_exec, validate_target_env_var,
     };
 
@@ -1027,10 +1026,10 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
     let dir = canonical_tempdir().expect("tempdir");
     let probe_bin = build_probe_binary(dir.path());
     let probe_bin_str = probe_bin.to_str().expect("utf8").to_owned();
-    let db_path = dir.path().join("exec-hardening.vgdb");
+    let db_path = dir.path().join("exec-hardening.vkdb");
     let pw = SecretBytes::from_slice(b"daemon-l4-5a-pass-2026");
 
-    let client = LocalVaultClient::init_vgdb(
+    let client = LocalVaultClient::init_vkdb(
         &db_path,
         "primary",
         &[LocalFactorInput::Password(&pw)],
@@ -1038,7 +1037,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         false,
     )
     .await
-    .expect("init_vgdb");
+    .expect("init_vkdb");
     let vault = client.vault().await.expect("default vault");
 
     let ssh_pem = ssh_private_pem();
@@ -1054,7 +1053,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         })
         .await
         .expect("create private ssh secret");
-    let now = floor_micros(vaelguard_core::Timestamp::now_utc()).expect("now");
+    let now = floor_micros(vaelkeep_core::Timestamp::now_utc()).expect("now");
     let pol_id = Id::now_v7();
     client
         .upsert_agent_policy(&VaultAgentPolicy {
@@ -1096,7 +1095,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         &raw_tok,
         &[AgentEnvBinding {
             env_var: "RUSTC_WORKSPACE_WRAPPER".to_owned(),
-            vg_uri: "vg://default/app/priv".to_owned(),
+            vk_uri: "vk://default/app/priv".to_owned(),
         }],
         &probe_bin_str,
         &[],
@@ -1114,7 +1113,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         &raw_tok,
         &[AgentEnvBinding {
             env_var: "PRIV_KEY".to_owned(),
-            vg_uri: "vg://default/app/priv".to_owned(),
+            vk_uri: "vk://default/app/priv".to_owned(),
         }],
         &probe_bin_str,
         &[],
@@ -1126,38 +1125,38 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
     .expect_err("wildcard '*' must deny Private key");
     assert!(matches!(exec_err, DaemonError::Forbidden(_)));
 
-    let rev_err = execute_agent_reveal(&client, "default", &raw_tok, "vg://default/app/priv")
+    let rev_err = execute_agent_reveal(&client, "default", &raw_tok, "vk://default/app/priv")
         .await
         .expect_err("wildcard '*' reveal must deny Private key");
     assert!(matches!(rev_err, DaemonError::Forbidden(_)));
 }
 
 #[tokio::test]
-async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
-    use vaelguard_client::{InitVgdbOptions, VgdbContainerMode};
-    use vaelguard_core::{Id, VaultAgentPolicy, floor_micros};
-    use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
+async fn daemon_vkdb1_fips_mode_status_timeouts_and_env_hardening() {
+    use vaelkeep_client::{InitVkdbOptions, VkdbContainerMode};
+    use vaelkeep_core::{Id, VaultAgentPolicy, floor_micros};
+    use vaelkeep_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
 
     let tmp = canonical_tempdir().expect("tempdir");
     let probe_bin = build_probe_binary(tmp.path());
     let probe_bin_str = probe_bin.to_str().unwrap().to_owned();
 
-    let fips_db = tmp.path().join("fips-daemon.vgdb");
-    let std_db = tmp.path().join("std-daemon.vgdb");
+    let fips_db = tmp.path().join("fips-daemon.vkdb");
+    let std_db = tmp.path().join("std-daemon.vkdb");
     let rt_fips = tmp.path().join("rt-fips");
     let rt_std = tmp.path().join("rt-std");
 
     let pw = SecretBytes::from_slice(b"daemon-fips-pw-0001");
     let factors = [LocalFactorInput::Password(&pw)];
 
-    let mut c_fips = LocalVaultClient::init_vgdb_with_options(
+    let mut c_fips = LocalVaultClient::init_vkdb_with_options(
         &fips_db,
         "slot1",
         &factors,
         TEST_PASS_PARAMS,
-        InitVgdbOptions {
-            container: VgdbContainerMode::Vgdb1Fips,
-            ..InitVgdbOptions::default()
+        InitVkdbOptions {
+            container: VkdbContainerMode::Vkdb1Fips,
+            ..InitVkdbOptions::default()
         },
     )
     .await
@@ -1174,7 +1173,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         })
         .await
         .expect("create secret");
-    let now = floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
+    let now = floor_micros(vaelkeep_core::Timestamp::now_utc()).unwrap();
     let pol_id = Id::now_v7();
     c_fips
         .upsert_agent_policy(&VaultAgentPolicy {
@@ -1217,7 +1216,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         .expect("init std db");
     drop(c_std);
 
-    // 1. Strict `--fips` (`require_fips: true`) daemon rejects non-FIPS discovery & unlock, allows FIPS VGDB1.
+    // 1. Strict `--fips` (`require_fips: true`) daemon rejects non-FIPS discovery & unlock, allows FIPS VKDB1.
     let fips_server = DaemonServer::start_with_clipboard(
         DaemonConfig {
             runtime_dir: rt_fips.clone(),
@@ -1274,7 +1273,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             ))],
         })
         .await
-        .expect("FIPS daemon unlocks FIPS VGDB1");
+        .expect("FIPS daemon unlocks FIPS VKDB1");
 
     match human
         .request_with_timeout(&DaemonRequest::Ping, Duration::from_millis(500))
@@ -1285,12 +1284,12 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             assert!(st.fips_only);
             assert_eq!(st.dbs.len(), 1);
             assert!(st.dbs[0].fips_mode);
-            assert!(st.dbs[0].is_vgdb1);
+            assert!(st.dbs[0].is_vkdb1);
         }
         other => panic!("unexpected ping: {other:?}"),
     }
 
-    // AgentExec works against unlocked FIPS VGDB1.
+    // AgentExec works against unlocked FIPS VKDB1.
     let mut agent = DaemonClient::connect_agent(&rt_fips)
         .await
         .expect("connect agent");
@@ -1301,7 +1300,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             token: agent_tok,
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/app/api_key".to_owned(),
+                vk_uri: "vk://default/app/api_key".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec![],
@@ -1396,10 +1395,10 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         .request(&DaemonRequest::AgentExec {
             db_path: std_db.clone(),
             vault_slug: "default".to_owned(),
-            token: SecretText::new("vgc_unused_for_fips_precheck"),
+            token: SecretText::new("vkc_unused_for_fips_precheck"),
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/app/api_key".to_owned(),
+                vk_uri: "vk://default/app/api_key".to_owned(),
             }],
             program: probe_bin_str.clone(),
             args: vec![],
@@ -1422,10 +1421,10 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         .request(&DaemonRequest::AgentExec {
             db_path: std_db.clone(),
             vault_slug: "default".to_owned(),
-            token: SecretText::new("vgc_unused_for_fips_precheck"),
+            token: SecretText::new("vkc_unused_for_fips_precheck"),
             bindings: vec![AgentEnvBinding {
                 env_var: "DB_PASS".to_owned(),
-                vg_uri: "vg://default/app/api_key".to_owned(),
+                vk_uri: "vk://default/app/api_key".to_owned(),
             }],
             program: probe_bin_str,
             args: vec![],
@@ -1488,8 +1487,8 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
 
     // 4. Hardened exec.rs env rejections.
     for blocked in [
-        "__VAELGUARD_EXPORTED",
-        "__VAELGUARD_CUSTOM",
+        "__VAELKEEP_EXPORTED",
+        "__VAELKEEP_CUSTOM",
         "BASH_FUNC_myfn",
         "FPATH",
         "DOTNET_STARTUP_HOOKS",

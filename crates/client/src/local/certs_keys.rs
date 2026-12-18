@@ -8,19 +8,19 @@
 
 use std::path::Path;
 
-use vaelguard_core::api::{CreateCertDto, CreateKeyDto, UpdateCertDto, UpdateKeyDto};
-use vaelguard_core::{
+use vaelkeep_core::api::{CreateCertDto, CreateKeyDto, UpdateCertDto, UpdateKeyDto};
+use vaelkeep_core::{
     CertEncoding, CertificateBody, Id, KeyBody, KeyBodyFormat, KeyKind as CoreKeyKind, KeyUsage,
     KeyVisibility, SecretBytes, SecretText, SshKeyAlg, StoreError, Timestamp, UnifiedKeyMaterial,
     VaultCert, VaultCertMeta, VaultKey, VaultKeyMeta, VaultStore, parse_rfc3339_micros,
     validate_domain_name, validate_uuid_v7,
 };
-use vaelguard_seal::MAX_CRYPTO_FILE_BYTES;
+use vaelkeep_seal::MAX_CRYPTO_FILE_BYTES;
 use zeroize::Zeroizing;
 
 use super::{LocalVaultClient, now_micros, sha256_hex};
 use crate::error::ClientError;
-use crate::vgdb1_io::write_bytes_atomic_0600;
+use crate::vkdb1_io::write_bytes_atomic_0600;
 
 /// Summary of all items created by [`LocalVaultClient::import_key_or_cert_bundle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +109,7 @@ fn build_private_key_body(
         });
     }
     let material = parse_ssh_private_material(private_bytes, fips)?;
-    let line = vaelguard_seal::format_openssh_public_key(&material)?;
+    let line = vaelkeep_seal::format_openssh_public_key(&material)?;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as B64;
     let token = line
@@ -140,16 +140,16 @@ fn build_private_key_body(
 fn parse_ssh_private_material(bytes: &[u8], fips: bool) -> Result<UnifiedKeyMaterial, ClientError> {
     let text = String::from_utf8_lossy(bytes);
     if text.contains("BEGIN OPENSSH PRIVATE KEY") {
-        return vaelguard_seal::decrypt_openssh_private_key(bytes, None, fips)
+        return vaelkeep_seal::decrypt_openssh_private_key(bytes, None, fips)
             .map_err(|_| invalid("invalid key"));
     }
     if let Ok(material) = (|| {
-        let der = vaelguard_seal::decode_plain_private_key_pem(bytes, fips)?;
-        vaelguard_seal::unified_key_from_pkcs8_der(&der, KeyUsage::Ssh, "", fips)
+        let der = vaelkeep_seal::decode_plain_private_key_pem(bytes, fips)?;
+        vaelkeep_seal::unified_key_from_pkcs8_der(&der, KeyUsage::Ssh, "", fips)
     })() {
         return Ok(material);
     }
-    vaelguard_seal::unified_key_from_pkcs8_der(bytes, KeyUsage::Ssh, "", fips)
+    vaelkeep_seal::unified_key_from_pkcs8_der(bytes, KeyUsage::Ssh, "", fips)
         .map_err(|_| invalid("invalid key"))
 }
 
@@ -157,10 +157,10 @@ fn cert_body_to_der(cb: &CertificateBody) -> Result<(Vec<u8>, Vec<Vec<u8>>), Cli
     match cb.encoding {
         CertEncoding::Der => Ok((cb.leaf.clone(), cb.chain.clone())),
         CertEncoding::Pem => {
-            let leaf_der = vaelguard_seal::decode_cert_pem_to_der(&cb.leaf)?;
+            let leaf_der = vaelkeep_seal::decode_cert_pem_to_der(&cb.leaf)?;
             let mut chain_der = Vec::with_capacity(cb.chain.len());
             for c in &cb.chain {
-                chain_der.push(vaelguard_seal::decode_cert_pem_to_der(c)?);
+                chain_der.push(vaelkeep_seal::decode_cert_pem_to_der(c)?);
             }
             Ok((leaf_der, chain_der))
         }
@@ -1012,7 +1012,7 @@ impl LocalVaultClient {
         let comment_owned = comment.to_owned();
         let fips = self.fips_mode;
         let body = tokio::task::spawn_blocking(move || {
-            vaelguard_seal::generate_key(key_kind, key_usage, &comment_owned, fips)
+            vaelkeep_seal::generate_key(key_kind, key_usage, &comment_owned, fips)
         })
         .await
         .map_err(|_| ClientError::Io("key generation task failed"))??;
@@ -1066,7 +1066,7 @@ impl LocalVaultClient {
             return Err(invalid("empty import input"));
         }
         if raw_bytes.len() > MAX_CRYPTO_FILE_BYTES {
-            return Err(ClientError::Seal(vaelguard_seal::SealError::Oversized));
+            return Err(ClientError::Seal(vaelkeep_seal::SealError::Oversized));
         }
         validate_domain_name(entry_name).map_err(|_| invalid("invalid entry name"))?;
         let fips = self.fips_mode;
@@ -1078,7 +1078,7 @@ impl LocalVaultClient {
         }
         struct ParsedCert {
             body: CertificateBody,
-            meta: vaelguard_seal::ParsedCertMetadata,
+            meta: vaelkeep_seal::ParsedCertMetadata,
         }
         let mut parsed_key: Option<ParsedKey> = None;
         let mut parsed_cert: Option<ParsedCert> = None;
@@ -1095,9 +1095,9 @@ impl LocalVaultClient {
             let raw_copy = raw_bytes.to_vec();
             let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
             let mut unified = tokio::task::spawn_blocking(move || {
-                let der = vaelguard_seal::decrypt_pkcs8_encrypted_pem(&raw_copy, &pp_bytes, fips)?;
+                let der = vaelkeep_seal::decrypt_pkcs8_encrypted_pem(&raw_copy, &pp_bytes, fips)?;
                 let initial = key_usage_hint.unwrap_or(KeyUsage::Pgp);
-                vaelguard_seal::unified_key_from_pkcs8_der(&der, initial, "", fips)
+                vaelkeep_seal::unified_key_from_pkcs8_der(&der, initial, "", fips)
             })
             .await
             .map_err(|_| ClientError::Io("PKCS#8 decrypt task failed"))??;
@@ -1107,7 +1107,7 @@ impl LocalVaultClient {
                 KeyUsage::Tls
             });
             if key_usage_hint.is_none() {
-                vaelguard_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
+                vaelkeep_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
             }
             parsed_key = Some(ParsedKey { usage, unified });
         } else if trimmed.starts_with(b"-----BEGIN PRIVATE KEY-----")
@@ -1117,8 +1117,8 @@ impl LocalVaultClient {
             if passphrase.is_some() {
                 return Err(invalid("file is not passphrase-protected"));
             }
-            let der = vaelguard_seal::decode_plain_private_key_pem(raw_bytes, fips)?;
-            let mut unified = vaelguard_seal::unified_key_from_pkcs8_der(
+            let der = vaelkeep_seal::decode_plain_private_key_pem(raw_bytes, fips)?;
+            let mut unified = vaelkeep_seal::unified_key_from_pkcs8_der(
                 &der,
                 key_usage_hint.unwrap_or(KeyUsage::Pgp),
                 "",
@@ -1130,17 +1130,17 @@ impl LocalVaultClient {
                 KeyUsage::Tls
             });
             if key_usage_hint.is_none() {
-                vaelguard_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
+                vaelkeep_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
             }
             parsed_key = Some(ParsedKey { usage, unified });
         } else if trimmed.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-            let encrypted = vaelguard_seal::is_openssh_private_key_encrypted(raw_bytes)?;
+            let encrypted = vaelkeep_seal::is_openssh_private_key_encrypted(raw_bytes)?;
             let mut unified = if encrypted {
                 let pp = resolve_pp(&passphrase)?;
                 let raw_copy = raw_bytes.to_vec();
                 let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
                 tokio::task::spawn_blocking(move || {
-                    vaelguard_seal::decrypt_openssh_private_key(&raw_copy, Some(&pp_bytes), fips)
+                    vaelkeep_seal::decrypt_openssh_private_key(&raw_copy, Some(&pp_bytes), fips)
                 })
                 .await
                 .map_err(|_| ClientError::Io("OpenSSH decrypt task failed"))??
@@ -1148,10 +1148,10 @@ impl LocalVaultClient {
                 if passphrase.is_some() {
                     return Err(invalid("file is not passphrase-protected"));
                 }
-                vaelguard_seal::decrypt_openssh_private_key(raw_bytes, None, fips)?
+                vaelkeep_seal::decrypt_openssh_private_key(raw_bytes, None, fips)?
             };
             let usage = key_usage_hint.unwrap_or(KeyUsage::Ssh);
-            vaelguard_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
+            vaelkeep_seal::convert_unified_public_key_for_usage(&mut unified, usage, fips)?;
             parsed_key = Some(ParsedKey { usage, unified });
         } else if trimmed.starts_with(b"AGE-SECRET-KEY-1")
             || trimmed.starts_with(b"age-secret-key-1")
@@ -1159,24 +1159,24 @@ impl LocalVaultClient {
             if passphrase.is_some() {
                 return Err(invalid("file is not passphrase-protected"));
             }
-            let unified = vaelguard_seal::parse_age_secret_key(raw_bytes, fips)?;
+            let unified = vaelkeep_seal::parse_age_secret_key(raw_bytes, fips)?;
             let usage = key_usage_hint.unwrap_or(KeyUsage::Age);
             unified
                 .key_kind
                 .validate_for_usage(usage, fips)
                 .map_err(|_| invalid("incompatible key usage for age key"))?;
             parsed_key = Some(ParsedKey { usage, unified });
-        } else if vaelguard_seal::is_pfx_der(raw_bytes) {
+        } else if vaelkeep_seal::is_pfx_der(raw_bytes) {
             let pp = resolve_pp(&passphrase)?;
             let raw_copy = raw_bytes.to_vec();
             let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
             let pfx = tokio::task::spawn_blocking(move || {
-                vaelguard_seal::open_pfx(&raw_copy, &pp_bytes, fips)
+                vaelkeep_seal::open_pfx(&raw_copy, &pp_bytes, fips)
             })
             .await
             .map_err(|_| ClientError::Io("PFX decrypt task failed"))??;
             if pfx.leaf_cert_der.is_none() && pfx.private_key_der.is_none() {
-                return Err(ClientError::Seal(vaelguard_seal::SealError::Corrupt));
+                return Err(ClientError::Seal(vaelkeep_seal::SealError::Corrupt));
             }
             if pfx.chain_certs_der.len() > 16 {
                 return Err(invalid("certificate chain exceeds 16 certs"));
@@ -1184,20 +1184,18 @@ impl LocalVaultClient {
             if let (Some(leaf_der), Some(priv_der)) =
                 (pfx.leaf_cert_der.as_deref(), pfx.private_key_der.as_ref())
             {
-                let spki =
-                    vaelguard_seal::extract_leaf_spki_der(leaf_der, Some(CertEncoding::Der))?;
-                if !vaelguard_seal::spki_matches_private_key_der(&spki, priv_der)? {
+                let spki = vaelkeep_seal::extract_leaf_spki_der(leaf_der, Some(CertEncoding::Der))?;
+                if !vaelkeep_seal::spki_matches_private_key_der(&spki, priv_der)? {
                     return Err(invalid("certificate and private key SPKI mismatch"));
                 }
             }
             if let Some(priv_der) = &pfx.private_key_der {
                 let usage = key_usage_hint.unwrap_or(KeyUsage::Tls);
-                let unified =
-                    vaelguard_seal::unified_key_from_pkcs8_der(priv_der, usage, "", fips)?;
+                let unified = vaelkeep_seal::unified_key_from_pkcs8_der(priv_der, usage, "", fips)?;
                 parsed_key = Some(ParsedKey { usage, unified });
             }
             if let Some(leaf_der) = &pfx.leaf_cert_der {
-                let meta = vaelguard_seal::parse_cert_metadata(leaf_der, Some(CertEncoding::Der))?;
+                let meta = vaelkeep_seal::parse_cert_metadata(leaf_der, Some(CertEncoding::Der))?;
                 parsed_cert = Some(ParsedCert {
                     body: CertificateBody {
                         encoding: CertEncoding::Der,
@@ -1211,18 +1209,18 @@ impl LocalVaultClient {
             if passphrase.is_some() {
                 return Err(invalid("file is not passphrase-protected"));
             }
-            let encoding = vaelguard_seal::detect_cert_encoding(raw_bytes);
-            let meta = vaelguard_seal::parse_cert_metadata(raw_bytes, Some(encoding))?;
+            let encoding = vaelkeep_seal::detect_cert_encoding(raw_bytes);
+            let meta = vaelkeep_seal::parse_cert_metadata(raw_bytes, Some(encoding))?;
             let body = match encoding {
                 CertEncoding::Pem => {
-                    let (leaf, chain) = vaelguard_seal::extract_pem_cert_chain(raw_bytes)?;
+                    let (leaf, chain) = vaelkeep_seal::extract_pem_cert_chain(raw_bytes)?;
                     CertificateBody {
                         encoding: CertEncoding::Pem,
-                        leaf: vaelguard_seal::encode_cert_pem_bundle(&leaf, &[])?.into_bytes(),
+                        leaf: vaelkeep_seal::encode_cert_pem_bundle(&leaf, &[])?.into_bytes(),
                         chain: chain
                             .iter()
                             .map(|c| {
-                                vaelguard_seal::encode_cert_pem_bundle(c, &[])
+                                vaelkeep_seal::encode_cert_pem_bundle(c, &[])
                                     .map(String::into_bytes)
                             })
                             .collect::<Result<Vec<_>, _>>()?,
@@ -1420,7 +1418,7 @@ impl LocalVaultClient {
                     let priv_copy = Zeroizing::new(priv_der.expose().to_vec());
                     let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
                     tokio::task::spawn_blocking(move || {
-                        vaelguard_seal::create_pfx(
+                        vaelkeep_seal::create_pfx(
                             &priv_copy, &leaf_der, &chain_der, &pp_bytes, fips,
                         )
                     })
@@ -1444,7 +1442,7 @@ impl LocalVaultClient {
                                 Zeroizing::new(out)
                             }
                             CertEncoding::Der => Zeroizing::new(
-                                vaelguard_seal::encode_cert_pem_bundle(&cb.leaf, &cb.chain)?
+                                vaelkeep_seal::encode_cert_pem_bundle(&cb.leaf, &cb.chain)?
                                     .into_bytes(),
                             ),
                             CertEncoding::OpensshCert => {
@@ -1456,7 +1454,7 @@ impl LocalVaultClient {
                         KeyOrCertExportFormat::CertDer => match cb.encoding {
                             CertEncoding::Der => Zeroizing::new(cb.leaf.clone()),
                             CertEncoding::Pem => {
-                                Zeroizing::new(vaelguard_seal::decode_cert_pem_to_der(&cb.leaf)?)
+                                Zeroizing::new(vaelkeep_seal::decode_cert_pem_to_der(&cb.leaf)?)
                             }
                             CertEncoding::OpensshCert => {
                                 return Err(invalid(
@@ -1531,11 +1529,11 @@ impl LocalVaultClient {
                     }
                     match format {
                         KeyOrCertExportFormat::OpenSshPublicLine => {
-                            let line = vaelguard_seal::format_openssh_public_key(&unified)?;
+                            let line = vaelkeep_seal::format_openssh_public_key(&unified)?;
                             Zeroizing::new(format!("{line}\n").into_bytes())
                         }
                         KeyOrCertExportFormat::SpkiPublicPem => Zeroizing::new(
-                            vaelguard_seal::encode_spki_public_pem(&unified)?.into_bytes(),
+                            vaelkeep_seal::encode_spki_public_pem(&unified)?.into_bytes(),
                         ),
                         KeyOrCertExportFormat::AgeRecipient => {
                             if meta.key_usage != KeyUsage::Age
@@ -1592,7 +1590,7 @@ impl LocalVaultClient {
                             if key_usage == KeyUsage::Age || unified.key_kind.is_symmetric() {
                                 return Err(invalid("key cannot be exported as PKCS#8 PEM"));
                             }
-                            let pem = vaelguard_seal::encode_pkcs8_plain_pem(
+                            let pem = vaelkeep_seal::encode_pkcs8_plain_pem(
                                 priv_bytes.expose(),
                                 self.fips_mode,
                             )?;
@@ -1611,14 +1609,14 @@ impl LocalVaultClient {
                             let priv_copy = Zeroizing::new(priv_bytes.expose().to_vec());
                             let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
                             let pem = tokio::task::spawn_blocking(move || {
-                                vaelguard_seal::encrypt_pkcs8_pem(&priv_copy, &pp_bytes, fips)
+                                vaelkeep_seal::encrypt_pkcs8_pem(&priv_copy, &pp_bytes, fips)
                             })
                             .await
                             .map_err(|_| ClientError::Io("PKCS#8 export task failed"))??;
                             Zeroizing::new(pem.as_bytes().to_vec())
                         }
                         KeyOrCertExportFormat::OpenSshPlainPem => {
-                            let pem = vaelguard_seal::encrypt_openssh_private_key(
+                            let pem = vaelkeep_seal::encrypt_openssh_private_key(
                                 &unified,
                                 None,
                                 self.fips_mode,
@@ -1632,7 +1630,7 @@ impl LocalVaultClient {
                             let fips = self.fips_mode;
                             let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
                             let pem = tokio::task::spawn_blocking(move || {
-                                vaelguard_seal::encrypt_openssh_private_key(
+                                vaelkeep_seal::encrypt_openssh_private_key(
                                     &unified,
                                     Some(&pp_bytes),
                                     fips,

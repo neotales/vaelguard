@@ -2,7 +2,7 @@
 use crate::{
     AttachmentKey, CanonicalSelector, Id, ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry,
     KdbxImportError, KdbxOtpKind, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, ObjectStore, RemoteError,
-    RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes, SecretKey, VgSelector,
+    RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes, SecretKey, VkSelector,
     decoded_path, export_bytes, import_bytes, path_matches_prefix, server_limits,
     validate_mark2_key, validate_path,
 };
@@ -324,12 +324,12 @@ fn copy_entry(entry: &KdbxEntry) -> KdbxEntry {
 ///
 /// Returns [`RemoteError::Unsupported`] for an ambiguous alias.
 fn canonicalize_kdbx_selector(
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
 ) -> Result<CanonicalSelector, RemoteError> {
     match selector {
         None => Ok(CanonicalSelector::Value),
-        Some(VgSelector::Attachment(key)) => Ok(CanonicalSelector::Attachment(key.clone())),
-        Some(VgSelector::Field(field)) => match field.as_str() {
+        Some(VkSelector::Attachment(key)) => Ok(CanonicalSelector::Attachment(key.clone())),
+        Some(VkSelector::Field(field)) => match field.as_str() {
             "value" => Ok(CanonicalSelector::Value),
             "username" => Ok(CanonicalSelector::Username),
             "url" => Ok(CanonicalSelector::Url),
@@ -399,7 +399,7 @@ pub fn resolve_kdbx_canonical(
 /// absent or empty on the entry.
 pub fn resolve_kdbx_selector(
     entry: &KdbxEntry,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
 ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
     let canonical = canonicalize_kdbx_selector(selector)?;
     resolve_kdbx_canonical(entry, &canonical)
@@ -490,7 +490,7 @@ impl RemoteStore for KdbxRemoteStore {
 
     fn canonicalize_selector(
         &self,
-        selector: Option<&VgSelector>,
+        selector: Option<&VkSelector>,
     ) -> Result<CanonicalSelector, RemoteError> {
         canonicalize_kdbx_selector(selector)
     }
@@ -500,7 +500,7 @@ impl RemoteStore for KdbxRemoteStore {
         kind: RemoteKind,
         scope_id: Id,
         key: &SecretKey,
-        selector: Option<&VgSelector>,
+        selector: Option<&VkSelector>,
     ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
         let canonical = self.canonicalize_selector(selector)?;
         secret_kind(kind)?;
@@ -523,7 +523,7 @@ impl RemoteStore for KdbxRemoteStore {
             RemoteKind::Secret,
             scope_id,
             key,
-            Some(&VgSelector::Attachment(attachment.clone())),
+            Some(&VkSelector::Attachment(attachment.clone())),
         )
         .await
     }
@@ -597,7 +597,7 @@ impl RemoteStore for KdbxRemoteStore {
                 Ok(e) => copy_entry(e),
                 Err(KdbxImportError::NotFound) => {
                     let mut entry = KdbxEntry::new("entry");
-                    entry.id = *vaelguard_core::Id::now_v7().as_bytes();
+                    entry.id = *vaelkeep_core::Id::now_v7().as_bytes();
                     entry
                 }
                 Err(e) => return Err(error(e)),
@@ -620,8 +620,8 @@ impl RemoteStore for KdbxRemoteStore {
 mod tests {
     use super::*;
 
-    fn selector(raw: &str) -> VgSelector {
-        VgSelector::parse(raw).expect("selector")
+    fn selector(raw: &str) -> VkSelector {
+        VkSelector::parse(raw).expect("selector")
     }
 
     fn custom(key: &str, value: &str) -> crate::KdbxCustomField {

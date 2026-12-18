@@ -12,14 +12,14 @@ use neotales_migration::{Migration, Migrations};
 #[cfg(feature = "server")]
 use vaelx_laravel_dbapi::MigrationModule;
 
-/// Highest `vault_meta.schema_version` supported by vaelguard (Mark 2).
+/// Highest `vault_meta.schema_version` supported by vaelkeep (Mark 2).
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 /// Minimum `vault_meta.min_reader_version` a Mark 2 reader requires.
 pub const MIN_READER_VERSION: i64 = 1;
 
 /// `vault_meta.schema_family` value for the Mark 2 clean-slate schema.
-pub const SCHEMA_FAMILY: &str = "vgmk2";
+pub const SCHEMA_FAMILY: &str = "vkmk2";
 
 /// Ledger shared by the SQLite and PostgreSQL vault migration drivers.
 pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
@@ -29,14 +29,14 @@ pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
 /// [`crate::schema::TableBlueprint`] definitions across SQLite, PostgreSQL,
 /// MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
 ///
-/// Module identity is `vaelguard_vault_mark2` / `vaelguard-vault/mark2`;
-/// pre-Mark-2 `vaelguard-vault/v1` databases fail closed against it.
+/// Module identity is `vaelkeep_vault_mark2` / `vaelkeep-vault/mark2`;
+/// pre-Mark-2 `vaelkeep-vault/v1` databases fail closed against it.
 ///
 /// # Errors
 /// Returns an error string if any dialect migration fails validation.
 #[cfg(feature = "server")]
-pub fn vaelguard_vault_module() -> Result<MigrationModule, &'static str> {
-    let mut module = MigrationModule::new("vaelguard_vault_mark2", "vaelguard-vault/mark2")
+pub fn vaelkeep_vault_module() -> Result<MigrationModule, &'static str> {
+    let mut module = MigrationModule::new("vaelkeep_vault_mark2", "vaelkeep-vault/mark2")
         .map_err(|_| "invalid vault module")?
         .managed_objects(REMOTE_VAULT_TABLE_NAMES);
 
@@ -65,8 +65,8 @@ mod tests {
 
     #[test]
     fn vault_module_constructs_cleanly() {
-        let vault = vaelguard_vault_module().expect("vault module");
-        assert_eq!(vault.name(), "vaelguard_vault_mark2");
+        let vault = vaelkeep_vault_module().expect("vault module");
+        assert_eq!(vault.name(), "vaelkeep_vault_mark2");
         for dialect in PORTABLE_DIALECTS {
             assert!(vault.supports_dialect(dialect));
         }
@@ -76,7 +76,7 @@ mod tests {
     fn mark2_constants_are_pinned() {
         assert_eq!(SUPPORTED_SCHEMA_VERSION, 1);
         assert_eq!(MIN_READER_VERSION, 1);
-        assert_eq!(SCHEMA_FAMILY, "vgmk2");
+        assert_eq!(SCHEMA_FAMILY, "vkmk2");
         assert_eq!(VAULT_MIGRATION_LEDGER, "vault_schema_history");
     }
 }

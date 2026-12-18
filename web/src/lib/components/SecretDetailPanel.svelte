@@ -599,7 +599,7 @@
 			<p class="mt-1 text-xs text-muted-foreground">
 				{typeLabel}
 				{#if vaultSlug}
-					· <code class="font-mono">vg://{vaultSlug}/{fullKey}</code>
+					· <code class="font-mono">vk://{vaultSlug}/{fullKey}</code>
 				{/if}
 			</p>
 		</div>

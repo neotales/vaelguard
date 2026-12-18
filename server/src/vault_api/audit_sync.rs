@@ -6,10 +6,10 @@ use axum::Json;
 use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     AuditEntryDto, ChangeLogEntryDto, ListAuditResponseDto, ListChangesResponseDto,
 };
-use vaelguard_core::{Id, VaultAudit, VaultCapability, VaultStore};
+use vaelkeep_core::{Id, VaultAudit, VaultCapability, VaultStore};
 
 use crate::vault_auth::CallerContext;
 use crate::vault_query::{parse_audit_query, parse_changes_query};

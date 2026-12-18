@@ -316,7 +316,7 @@ impl KdbxMark2Tag {
     ///
     /// Returns [`KdbxImportError::Invalid`] for a bare tag or any key/value
     /// violation. NFC validation of the value is performed by
-    /// `vaelguard-core::parse_tag_pair` at vault insert time.
+    /// `vaelkeep-core::parse_tag_pair` at vault insert time.
     pub fn parse_pair(raw: &str) -> Result<Self, KdbxImportError> {
         let (key, value) = raw.split_once('=').ok_or(KdbxImportError::Invalid)?;
         Self::new(key.trim(), value.trim())
@@ -592,7 +592,7 @@ impl fmt::Debug for KdbxAttachment {
     }
 }
 
-/// One `KeePass` entry projected into vaelguard kinds.
+/// One `KeePass` entry projected into vaelkeep kinds.
 pub struct KdbxEntry {
     /// `KeePass` UUID bytes. Not a secret.
     pub id: [u8; 16],
@@ -1921,7 +1921,7 @@ pub(crate) fn database_from_bundle(
 
 fn empty_database(name: &str) -> KeePassDatabase {
     let mut database = KeePassDatabase::default();
-    "vaelguard-import-kdbx".clone_into(&mut database.meta.generator);
+    "vaelkeep-import-kdbx".clone_into(&mut database.meta.generator);
     name.clone_into(&mut database.meta.name);
     database.meta.protect_password = true;
     database.meta.memory_protection = true;

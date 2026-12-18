@@ -375,7 +375,7 @@ function isUnreservedByte(byte: number): boolean {
  * Encode one path segment in canonical Mark 2 wire syntax: unreserved RFC 3986
  * ASCII stays literal and every other UTF-8 byte becomes uppercase `%XX`.
  */
-export function encodeVgSegment(segment: string): string {
+export function encodeVkSegment(segment: string): string {
 	const normalized = segment.normalize('NFC');
 	let out = '';
 	for (const byte of new TextEncoder().encode(normalized)) {
@@ -386,19 +386,19 @@ export function encodeVgSegment(segment: string): string {
 }
 
 /** Encode a full canonical key, keeping raw `/` separators literal between segments. */
-export function encodeVgKey(key: string): string {
+export function encodeVkKey(key: string): string {
 	return key
 		.split('/')
-		.map((segment) => encodeVgSegment(segment))
+		.map((segment) => encodeVkSegment(segment))
 		.join('/');
 }
 
 /**
- * Build the live canonical `vg://<vault_slug>/<encoded_key>` preview string,
+ * Build the live canonical `vk://<vault_slug>/<encoded_key>` preview string,
  * optionally with a `#<selector>` field or attachment suffix appended literally.
  * Throws when the vault slug or any key segment is empty, `.`/`..`, or missing.
  */
-export function buildVgUri(vaultSlug: string, key: string, selector?: string | null): string {
+export function buildVkUri(vaultSlug: string, key: string, selector?: string | null): string {
 	if (vaultSlug.length === 0 || vaultSlug.length > 64 || !vaultSlugPattern.test(vaultSlug)) {
 		throw new Error('Invalid vault slug');
 	}
@@ -410,10 +410,10 @@ export function buildVgUri(vaultSlug: string, key: string, selector?: string | n
 		throw new Error('Invalid secret key');
 	}
 	const suffix = selector ? `#${selector}` : '';
-	return `vg://${vaultSlug}/${segments.map((segment) => encodeVgSegment(segment)).join('/')}${suffix}`;
+	return `vk://${vaultSlug}/${segments.map((segment) => encodeVkSegment(segment)).join('/')}${suffix}`;
 }
 
-// Share tokens are opaque URL-safe strings (server-minted `vgs_<43 chars>`);
+// Share tokens are opaque URL-safe strings (server-minted `vks_<43 chars>`);
 export const shareTokenPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,511}$/;
 
 /**

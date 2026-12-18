@@ -118,15 +118,15 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
 /// # Errors
 /// Returns an error for invalid static module definitions.
 #[cfg(feature = "server")]
-pub fn vaelguard_vault_ext_access() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
+pub fn vaelkeep_vault_ext_access() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
     use neotales_migration::Migrations;
     let mut module = vaelx_laravel_dbapi::MigrationModule::new(
-        "vaelguard_vault_ext_access",
-        "vaelguard-vault-ext/access/v1",
+        "vaelkeep_vault_ext_access",
+        "vaelkeep-vault-ext/access/v1",
     )
     .map_err(|_| "invalid access module")?
     .managed_objects(TABLES)
-    .depends_on("vaelguard_vault_mark2");
+    .depends_on("vaelkeep_vault_mark2");
     for dialect in crate::PORTABLE_DIALECTS {
         let migration = migrations(dialect).remove(0);
         module = module.dialect(
@@ -142,7 +142,7 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn portable_module_covers_seven_dialects() {
-        let module = super::vaelguard_vault_ext_access().expect("access module");
+        let module = super::vaelkeep_vault_ext_access().expect("access module");
         for dialect in crate::PORTABLE_DIALECTS {
             assert!(module.supports_dialect(dialect));
         }

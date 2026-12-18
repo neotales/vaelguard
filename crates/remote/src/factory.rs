@@ -1,6 +1,6 @@
 //! Provider construction using environment credentials at dispatch time.
 //!
-//! The server's Mark 2 `vg://~<mount>/<key>[#<selector>]` mount address is
+//! The server's Mark 2 `vk://~<mount>/<key>[#<selector>]` mount address is
 //! translated to the nv resource tuple `(vault, ResourceKind, name)` through
 //! the typed Client methods below. Selectors other than the primary value
 //! fail closed as unsupported for these flat external adapters.
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 /// Non-secret provider configuration. Credentials are environment names only.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderSettings {
-    /// Configured vg mount, also the internal nv vault name.
+    /// Configured vk mount, also the internal nv vault name.
     pub name: String,
     /// vault, aws, azure, gcp, or infisical.
     pub provider: String,

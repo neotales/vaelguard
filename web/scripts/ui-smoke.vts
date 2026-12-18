@@ -100,7 +100,7 @@ function fixture(path, method, body) {
 	}
 	if (path.endsWith('/agent-tokens'))
 		return method === 'POST'
-			? { token: 'vgc_synthetic_test_token', meta: { id: ca.id, label: body.label } }
+			? { token: 'vkc_synthetic_test_token', meta: { id: ca.id, label: body.label } }
 			: { tokens: [] };
 	if (path.endsWith('/passkeys'))
 		return { passkeys: [{ credential_id: 'test-key', label: 'Test passkey', alg: 'ed25519' }] };
@@ -382,7 +382,7 @@ try {
 	);
 	assert.equal(
 		await evaluate(`document.querySelector('.secret-result pre')?.textContent`),
-		'vgc_synthetic_test_token'
+		'vkc_synthetic_test_token'
 	);
 	await evaluate(`smoke.form('Issue agent token').querySelector('button[type="button"]').click()`);
 	for (const width of [1440, 390]) {
@@ -467,7 +467,7 @@ try {
 		signedOut = true;
 		await evaluate(`localStorage.setItem('vael-theme', 'fantasy-vault')`);
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
-		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelguard')`, 'Sign in did not load');
+		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelkeep')`, 'Sign in did not load');
 		const darkShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
 		await writeFile(resolve(directory, 'signin-dark-1440.png'), Buffer.from(darkShot.data, 'base64'));
 		await cdp('Emulation.setDeviceMetricsOverride', {
@@ -475,7 +475,7 @@ try {
 		});
 		await evaluate(`localStorage.setItem('vael-theme', 'parchment-vault')`);
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
-		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault'`, 'Sign in did not load');
+		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelkeep') && document.documentElement.dataset.vaelTheme === 'parchment-vault'`, 'Sign in did not load');
 		const lightShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
 		await writeFile(resolve(directory, 'signin-light-390.png'), Buffer.from(lightShot.data, 'base64'));
 	}

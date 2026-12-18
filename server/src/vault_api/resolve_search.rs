@@ -1,4 +1,4 @@
-//! Canonical `vg://` resolution (`POST /api/v1/vg/resolve`), permission-filtered
+//! Canonical `vk://` resolution (`POST /api/v1/vk/resolve`), permission-filtered
 //! metadata search (`GET /api/v1/search`), agent policies/tokens, and backend
 //! discovery (`GET /api/v1/backends`).
 //!
@@ -23,18 +23,18 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use neotales_dbapi::{Dialect, IsolationLevel, QueryOptions, RowLimit, TxOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vaelguard_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
-use vaelguard_core::api::{
-    SyncSeqResponseDto, VgResolveRequest, VgResolveResponse, WireSecretBytes, WireSecretText,
+use vaelkeep_access::{AccessCapability, AccessKind, Effect, EmptyPolicy};
+use vaelkeep_core::api::{
+    SyncSeqResponseDto, VkResolveRequest, VkResolveResponse, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, CanonicalSelector, EncryptionMode, FieldKey, FieldStorage,
     FieldTypeHint, GrantEffect, Id, KeyBytes, PathSegment, ROOT_UUID, SecretBytes, StoreError,
-    Timestamp, VaultCapability, VaultSecret, VaultStore, VgAuthority, VgSelector, VgUri,
+    Timestamp, VaultCapability, VaultSecret, VaultStore, VkAuthority, VkSelector, VkUri,
     resolve_selector, validate_agent_policy, validate_plaintext_url, validate_uuid_v7,
 };
-use vaelguard_remote::{RemoteError, RemoteKind, RemoteStore};
-use vaelguard_store::params::{
+use vaelkeep_remote::{RemoteError, RemoteKind, RemoteStore};
+use vaelkeep_store::params::{
     id as id_param, map_db_error, read_bool, read_i64, read_id, read_opt_id, read_opt_ts, read_ts,
     read_u64, read_varbinary, varbinary,
 };
@@ -83,33 +83,33 @@ pub(super) fn router() -> Router<VaultServerState> {
         )
 }
 
-/// `POST /vg/resolve`, mounted outside `require_unlocked_middleware` so
+/// `POST /vk/resolve`, mounted outside `require_unlocked_middleware` so
 /// non-KDBX remote mounts resolve while the server KEK is locked; native and
 /// DB-KDBX resolution check `require_unlocked_kek` in-handler.
 pub(super) fn resolve_router() -> Router<VaultServerState> {
-    Router::new().route("/vg/resolve", post(vg_resolve_handler))
+    Router::new().route("/vk/resolve", post(vk_resolve_handler))
 }
 
 // ---------------------------------------------------------------------------
-// POST /vg/resolve
+// POST /vk/resolve
 // ---------------------------------------------------------------------------
 
-pub(super) async fn vg_resolve_handler(
+pub(super) async fn vk_resolve_handler(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
-    let req: VgResolveRequest = match parse_json_bytes(&body) {
+    let req: VkResolveRequest = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let uri = match VgUri::parse(&req.uri) {
+    let uri = match VkUri::parse(&req.uri) {
         Ok(u) => u,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_uri"),
     };
     match uri.authority() {
-        VgAuthority::Vault(slug) => native_resolve(&state, &caller, &uri, slug.as_str()).await,
-        VgAuthority::Mount(slug) => remote_resolve(&state, &caller, &uri, slug.as_str()).await,
+        VkAuthority::Vault(slug) => native_resolve(&state, &caller, &uri, slug.as_str()).await,
+        VkAuthority::Mount(slug) => remote_resolve(&state, &caller, &uri, slug.as_str()).await,
     }
 }
 
@@ -125,7 +125,7 @@ async fn append_resolve_audit(
         .append_audit(make_audit_input(
             caller,
             Some(vault_id),
-            "vg.resolve",
+            "vk.resolve",
             Some("secret"),
             Some(secret_id),
             AuditOutcome::Ok,
@@ -141,14 +141,14 @@ async fn append_resolve_audit(
 async fn native_resolve(
     state: &VaultServerState,
     caller: &CallerContext,
-    uri: &VgUri,
+    uri: &VkUri,
     vault_slug: &str,
 ) -> Response {
     let (_kek_id, kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let slug = match vaelguard_core::VaultSlug::parse(vault_slug) {
+    let slug = match vaelkeep_core::VaultSlug::parse(vault_slug) {
         Ok(s) => s,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_uri"),
     };
@@ -213,7 +213,7 @@ async fn native_resolve(
     };
     let secret_key = secret_key_for(&secret, &prefixes);
     let canonical_target = canonical.to_string();
-    let base = VgResolveResponse {
+    let base = VkResolveResponse {
         uri: uri.to_string(),
         canonical_target: canonical_target.clone(),
         secret_id: Some(secret.id),
@@ -243,7 +243,7 @@ async fn native_resolve(
                     Err(resp) => return resp,
                 },
                 now,
-                "vg.resolve",
+                "vk.resolve",
             )
             .await
             {
@@ -262,7 +262,7 @@ async fn native_resolve(
             if let Err(resp) = append_resolve_audit(state, caller, vault.id, secret.id, now).await {
                 return resp;
             }
-            let dto = VgResolveResponse {
+            let dto = VkResolveResponse {
                 attachment: Some(attachment_meta_dto(&attachment.meta)),
                 ..base
             };
@@ -289,7 +289,7 @@ async fn native_resolve(
                 None,
                 &snapshot,
                 now,
-                "vg.resolve",
+                "vk.resolve",
             )
             .await
             {
@@ -305,7 +305,7 @@ async fn native_resolve(
             if let Err(resp) = append_resolve_audit(state, caller, vault.id, secret.id, now).await {
                 return resp;
             }
-            let dto = VgResolveResponse {
+            let dto = VkResolveResponse {
                 value_text: Some(WireSecretText::from_str_slice(&value)),
                 ..base
             };
@@ -340,7 +340,7 @@ async fn native_resolve(
                 Some(stored.field_id),
                 &snapshot,
                 now,
-                "vg.resolve",
+                "vk.resolve",
             )
             .await
             {
@@ -352,7 +352,7 @@ async fn native_resolve(
             if let Err(resp) = append_resolve_audit(state, caller, vault.id, secret.id, now).await {
                 return resp;
             }
-            let dto = VgResolveResponse {
+            let dto = VkResolveResponse {
                 value_text: Some(WireSecretText::from_str_slice(plain)),
                 ..base
             };
@@ -395,7 +395,7 @@ async fn native_resolve(
                 stored.map(|f| f.field_id),
                 &snapshot,
                 now,
-                "vg.resolve",
+                "vk.resolve",
             )
             .await
             {
@@ -421,7 +421,7 @@ async fn native_resolve(
                         Ok(b) => b,
                         Err(resp) => return resp,
                     };
-                    VgResolveResponse {
+                    VkResolveResponse {
                         value_bytes: Some(WireSecretBytes::new(bytes)),
                         ..base
                     }
@@ -457,7 +457,7 @@ async fn native_resolve(
                             return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                         }
                     };
-                    VgResolveResponse {
+                    VkResolveResponse {
                         value_text: Some(WireSecretText::from_str_slice(&text)),
                         ..base
                     }
@@ -495,7 +495,7 @@ async fn native_resolve(
                             return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                         }
                     };
-                    VgResolveResponse {
+                    VkResolveResponse {
                         value_text: Some(WireSecretText::from_str_slice(&text)),
                         ..base
                     }
@@ -515,11 +515,11 @@ async fn native_resolve(
 /// Canonical target for a legacy external-backend selector: omitted and
 /// `#value` address the primary value, reserved names keep their reserved
 /// targets, attachments stay attachments, everything else is a custom field.
-fn backend_canonical(selector: Option<&VgSelector>) -> CanonicalSelector {
+fn backend_canonical(selector: Option<&VkSelector>) -> CanonicalSelector {
     match selector {
         None => CanonicalSelector::Value,
-        Some(VgSelector::Attachment(key)) => CanonicalSelector::Attachment(key.clone()),
-        Some(VgSelector::Field(field)) => match field.as_str() {
+        Some(VkSelector::Attachment(key)) => CanonicalSelector::Attachment(key.clone()),
+        Some(VkSelector::Field(field)) => match field.as_str() {
             "value" => CanonicalSelector::Value,
             "username" => CanonicalSelector::Username,
             "url" => CanonicalSelector::Url,
@@ -529,17 +529,17 @@ fn backend_canonical(selector: Option<&VgSelector>) -> CanonicalSelector {
     }
 }
 
-/// Render a canonical selector back as the `VgSelector` to dispatch, so the
+/// Render a canonical selector back as the `VkSelector` to dispatch, so the
 /// exact target that was authorized is the target that is revealed.
-fn canonical_to_vg_selector(canonical: &CanonicalSelector) -> VgSelector {
-    let field = |name: &str| VgSelector::Field(FieldKey::parse(name).expect("valid field key"));
+fn canonical_to_vk_selector(canonical: &CanonicalSelector) -> VkSelector {
+    let field = |name: &str| VkSelector::Field(FieldKey::parse(name).expect("valid field key"));
     match canonical {
         CanonicalSelector::Value => field("value"),
         CanonicalSelector::Username => field("username"),
         CanonicalSelector::Url => field("url"),
         CanonicalSelector::Notes => field("notes"),
-        CanonicalSelector::CustomField(key) => VgSelector::Field(key.clone()),
-        CanonicalSelector::Attachment(key) => VgSelector::Attachment(key.clone()),
+        CanonicalSelector::CustomField(key) => VkSelector::Field(key.clone()),
+        CanonicalSelector::Attachment(key) => VkSelector::Attachment(key.clone()),
     }
 }
 
@@ -547,7 +547,7 @@ fn canonical_to_vg_selector(canonical: &CanonicalSelector) -> VgSelector {
 async fn remote_resolve(
     state: &VaultServerState,
     caller: &CallerContext,
-    uri: &VgUri,
+    uri: &VkUri,
     mount_name: &str,
 ) -> Response {
     if let Err(resp) = require_scope(caller, "vault:reveal") {
@@ -591,7 +591,7 @@ async fn remote_resolve(
             return resp;
         }
         let canonical_target = canonical.to_string();
-        let dispatched = canonical_to_vg_selector(&canonical);
+        let dispatched = canonical_to_vk_selector(&canonical);
         let bytes = match driver
             .reveal_selector(
                 RemoteKind::Secret,
@@ -615,7 +615,7 @@ async fn remote_resolve(
                 return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked");
             }
         };
-        if let Err(resp) = remote_audit(state, caller, "vg.resolve").await {
+        if let Err(resp) = remote_audit(state, caller, "vk.resolve").await {
             return resp;
         }
         let (value_text, value_bytes) = match std::str::from_utf8(&bytes) {
@@ -625,7 +625,7 @@ async fn remote_resolve(
                 Some(WireSecretBytes::new(SecretBytes::from_slice(&bytes))),
             ),
         };
-        let dto = VgResolveResponse {
+        let dto = VkResolveResponse {
             uri: uri.to_string(),
             canonical_target,
             key: uri.key().as_str().to_owned(),
@@ -684,7 +684,7 @@ async fn remote_resolve(
         .append_audit(make_audit_input(
             caller,
             None,
-            "vg.resolve",
+            "vk.resolve",
             Some("external_backend"),
             None,
             AuditOutcome::Ok,
@@ -695,7 +695,7 @@ async fn remote_resolve(
     {
         return map_store_error(err);
     }
-    let dto = VgResolveResponse {
+    let dto = VkResolveResponse {
         uri: uri.to_string(),
         canonical_target: canonical.to_string(),
         key: uri.key().as_str().to_owned(),
@@ -707,18 +707,18 @@ async fn remote_resolve(
 
 fn native_request_for_remote(
     mount_name: &str,
-    uri: &VgUri,
+    uri: &VkUri,
     capability: AccessCapability,
     scope_id: Id,
-) -> vaelguard_access::AccessRequest {
-    vaelguard_access::AccessRequest {
+) -> vaelkeep_access::AccessRequest {
+    vaelkeep_access::AccessRequest {
         targets: vec![format!("backend:{mount_name}")],
         entry_id: Some(uri.key().as_str().to_owned()),
         path: Some(uri.key().as_str().to_owned()),
         kind: AccessKind::Secret,
         capability,
         scope_id: Some(scope_id),
-        ..vaelguard_access::AccessRequest::default()
+        ..vaelkeep_access::AccessRequest::default()
     }
 }
 
@@ -775,7 +775,7 @@ struct SearchSecretMeta {
     secret_type: String,
     template_revision: i64,
     url: Option<String>,
-    url_origin: Option<vaelguard_core::UrlOrigin>,
+    url_origin: Option<vaelkeep_core::UrlOrigin>,
     username: Option<String>,
     icon_id: Option<String>,
     sort_order: i64,
@@ -834,7 +834,7 @@ async fn list_search_secret_metas(
     vault_id: Id,
     include_trashed: bool,
 ) -> Result<Vec<SearchSecretMeta>, Response> {
-    let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)
+    let dialect = vaelkeep_store::SqlDialect::from_dbapi(state.ext.dialect)
         .ok_or_else(|| map_store_error(StoreError::Unsupported))?;
     let mut session = state.ext.pool.acquire_async().await.map_err(db_response)?;
     let transaction = session
@@ -843,7 +843,7 @@ async fn list_search_secret_metas(
         ))
         .await
         .map_err(db_response)?;
-    let mut tx = vaelguard_store::DialectTx::from_transaction(dialect, transaction);
+    let mut tx = vaelkeep_store::DialectTx::from_transaction(dialect, transaction);
     let sql = if include_trashed {
         "SELECT id, vault_id, group_id, leaf_key, secret_type, template_revision, url, url_origin, username, icon_id, sort_order, disabled, expires_at, deleted_at, created_at, updated_at, row_version, CASE WHEN notes_seal_id IS NOT NULL THEN 1 ELSE 0 END AS has_notes FROM vault_secret WHERE vault_id = ?1 ORDER BY group_slot ASC, sort_order ASC, id ASC"
     } else {
@@ -863,7 +863,7 @@ async fn list_search_secret_metas(
         let leaf_raw = read_varbinary(row, "leaf_key").map_err(map_store_error)?;
         let leaf_key =
             PathSegment::parse(&leaf_raw).map_err(|_| map_store_error(StoreError::Corrupt))?;
-        let url_origin = match vaelguard_store::params::read_opt_varbinary(row, "url_origin")
+        let url_origin = match vaelkeep_store::params::read_opt_varbinary(row, "url_origin")
             .map_err(map_store_error)?
         {
             Some(raw) => Some(
@@ -910,7 +910,7 @@ async fn passkey_field_meta(
     vault_id: Id,
     secret_id: Id,
 ) -> Result<Option<SearchFieldMeta>, Response> {
-    let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)
+    let dialect = vaelkeep_store::SqlDialect::from_dbapi(state.ext.dialect)
         .ok_or_else(|| map_store_error(StoreError::Unsupported))?;
     let mut session = state.ext.pool.acquire_async().await.map_err(db_response)?;
     let transaction = session
@@ -919,7 +919,7 @@ async fn passkey_field_meta(
         ))
         .await
         .map_err(db_response)?;
-    let mut tx = vaelguard_store::DialectTx::from_transaction(dialect, transaction);
+    let mut tx = vaelkeep_store::DialectTx::from_transaction(dialect, transaction);
     let sql = "SELECT secret_id, field_id, field_key, type_hint FROM vault_secret_field WHERE vault_id = ?1 AND secret_id = ?2 AND field_key = ?3";
     let limit = RowLimit::new(4, 64 * 1024).map_err(db_response)?;
     let options = QueryOptions::new()
@@ -1039,7 +1039,7 @@ pub(super) async fn search_handler(
                         && secret
                             .url_origin
                             .as_ref()
-                            .map(vaelguard_core::UrlOrigin::as_str)
+                            .map(vaelkeep_core::UrlOrigin::as_str)
                             != Some(origin.as_str())
                     {
                         continue;
@@ -1168,7 +1168,7 @@ pub(super) async fn search_handler(
                     if !allowed {
                         continue;
                     }
-                    let dto = vaelguard_core::api::SearchHitDto {
+                    let dto = vaelkeep_core::api::SearchHitDto {
                         secret_id: secret.id,
                         vault_id: vault.id,
                         key: key_str.clone(),
@@ -1180,7 +1180,7 @@ pub(super) async fn search_handler(
                         url_origin: secret
                             .url_origin
                             .as_ref()
-                            .map(vaelguard_core::UrlOrigin::as_str)
+                            .map(vaelkeep_core::UrlOrigin::as_str)
                             .map(str::to_owned),
                         matched_fields: matched,
                     };
@@ -1194,7 +1194,7 @@ pub(super) async fn search_handler(
                         vault_slug: vault.slug.as_str().to_owned(),
                         tags: tags
                             .iter()
-                            .map(vaelguard_core::VaultSecretTag::as_pair)
+                            .map(vaelkeep_core::VaultSecretTag::as_pair)
                             .collect(),
                     });
                 }
@@ -1582,7 +1582,7 @@ struct AgentPolicyDto {
     row_version: u64,
 }
 
-fn policy_to_dto(p: &vaelguard_core::VaultAgentPolicy) -> Result<AgentPolicyDto, Response> {
+fn policy_to_dto(p: &vaelkeep_core::VaultAgentPolicy) -> Result<AgentPolicyDto, Response> {
     Ok(AgentPolicyDto {
         id: p.id,
         vault_id: p.vault_id,
@@ -1655,7 +1655,7 @@ struct UpsertAgentPolicyRequest {
 async fn authorize_agent_admin(
     state: &VaultServerState,
     caller: &CallerContext,
-    vault: &vaelguard_core::Vault,
+    vault: &vaelkeep_core::Vault,
     action: &str,
 ) -> Result<(), Response> {
     require_scope(caller, "vault:admin")?;
@@ -1743,7 +1743,7 @@ pub(super) async fn upsert_agent_policy_handler(
     if !validate_uuid_v7(policy_id) {
         return fail(StatusCode::BAD_REQUEST, "invalid_input");
     }
-    let policy = vaelguard_core::VaultAgentPolicy {
+    let policy = vaelkeep_core::VaultAgentPolicy {
         scope_id: caller.scope_id,
         vault_id,
         id: policy_id,
@@ -1873,7 +1873,7 @@ struct AgentTokenDto {
     row_version: u64,
 }
 
-fn token_to_dto(t: &vaelguard_core::VaultAgentToken) -> Result<AgentTokenDto, Response> {
+fn token_to_dto(t: &vaelkeep_core::VaultAgentToken) -> Result<AgentTokenDto, Response> {
     Ok(AgentTokenDto {
         id: t.id,
         vault_id: t.vault_id,
@@ -1994,18 +1994,18 @@ pub(super) async fn create_agent_token_handler(
         Some(_) => return fail(StatusCode::BAD_REQUEST, "invalid_ttl_secs"),
         None => None,
     };
-    // 33 random bytes -> 44 base64url chars; "vgc_" prefix -> 48 chars total.
+    // 33 random bytes -> 44 base64url chars; "vkc_" prefix -> 48 chars total.
     let mut rnd = Zeroizing::new([0u8; 33]);
     if getrandom::fill(&mut *rnd).is_err() {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
     let mut raw_token = Zeroizing::new(String::with_capacity(48));
-    raw_token.push_str("vgc_");
+    raw_token.push_str("vkc_");
     URL_SAFE_NO_PAD.encode_string(*rnd, &mut raw_token);
     let token_prefix = raw_token.as_str()[..16].to_owned();
     let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
     let token_id = Id::now_v7();
-    let token = vaelguard_core::VaultAgentToken {
+    let token = vaelkeep_core::VaultAgentToken {
         scope_id: caller.scope_id,
         vault_id,
         id: token_id,

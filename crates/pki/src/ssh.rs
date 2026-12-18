@@ -303,7 +303,7 @@ pub fn sign_ssh_certificate(
         })
         .to_be_bytes(),
     );
-    string(&mut out, format!("vaelguard-{serial}").as_bytes())?;
+    string(&mut out, format!("vaelkeep-{serial}").as_bytes())?;
     let mut principals = Vec::new();
     for p in &req.principals {
         string(&mut principals, p.as_bytes())?;

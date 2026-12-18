@@ -1,4 +1,4 @@
-//! Native Laravel Rust (`laravel-rust 0.2.0`) application bootstrap for `vaelguard-server`.
+//! Native Laravel Rust (`laravel-rust 0.2.0`) application bootstrap for `vaelkeep-server`.
 //!
 //! Replaces Laravel's default `sqlx`/bcrypt/env stack with our own crates:
 //! - [`vaelx_laravel_config`] (`neotales-config`) for non-secret layered configuration
@@ -23,17 +23,17 @@ use neotales_config::Value as ConfigValue;
 use neotales_dbapi::{Pool as DbPool, SqlitePool};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_notification_sinks::{AlertDispatcher, AlertHandle};
-use vaelguard_core::api::DbModeDto;
-use vaelguard_core::{
+use vaelkeep_core::api::DbModeDto;
+use vaelkeep_core::{
     Id as CoreId, InstanceFlavor, KeyBytes, MemberRole, MemberState, ScopeStatus, StoreError,
     StoreFormat, Timestamp, VaultMember, VaultScope, VaultStore, floor_micros,
 };
-use vaelguard_store::SqlDialect;
-use vaelguard_store::postgres::{
+use vaelkeep_store::SqlDialect;
+use vaelkeep_store::postgres::{
     OpenOptions as PgVaultOpenOptions, connect_postgres_url, open_url as open_pg_vault_url,
     open_with_pool as open_pg_vault_with_pool,
 };
-use vaelguard_store::sqlite::{
+use vaelkeep_store::sqlite::{
     OpenOptions as VaultOpenOptions, open_with_options as open_vault_with_options,
     open_with_pool as open_vault_with_pool, validate_sqlite_open_path,
 };
@@ -57,7 +57,7 @@ use crate::auth::{
 };
 use crate::backends::BackendRegistry;
 use crate::config::CONFIG_FILE_VARIABLE;
-use crate::migrations::{vaelguard_audit_sink_module, vaelguard_bootstrap_module};
+use crate::migrations::{vaelkeep_audit_sink_module, vaelkeep_bootstrap_module};
 use crate::proxy::TrustedProxySet;
 use crate::throttle::{RateLimitState, gcra_rate_limit_middleware};
 use crate::vault_api::vault_api_router;
@@ -104,7 +104,7 @@ pub(crate) fn startup_db_failure(
     StartupError::Query
 }
 
-/// Laravel [`ServiceProvider`] registering `vaelguard`'s vault state, audit pipeline, alert
+/// Laravel [`ServiceProvider`] registering `vaelkeep`'s vault state, audit pipeline, alert
 /// handle, health route, and hardened root auth routes into Laravel's container and router.
 #[derive(Clone)]
 pub struct VaultServiceProvider {
@@ -147,7 +147,7 @@ impl ServiceProvider for VaultServiceProvider {
         app.instance(self.alert_handle.clone());
         app.instance(Arc::clone(&self.alert_dispatcher));
 
-        // `vaelguard`'s own `host_allowlist` layer enforces exact host:port matching
+        // `vaelkeep`'s own `host_allowlist` layer enforces exact host:port matching
         // (`421 Misdirected Request` / `400 Bad Request`), so disable Laravel's `TrustHosts`
         // `APP_URL`-only filter from rejecting valid loopback hosts like `127.0.0.1:8787`.
         app.middleware()
@@ -164,7 +164,7 @@ impl ServiceProvider for VaultServiceProvider {
 
 /// Build the non-secret `neotales-config` bridge for Laravel Rust.
 ///
-/// Secrets (`VAELGUARD_AUTH_KEY`, `VAELGUARD_VAULT_KEK`, `VAELGUARD_ADMIN_PASSWORD`,
+/// Secrets (`VAELKEEP_AUTH_KEY`, `VAELKEEP_VAULT_KEK`, `VAELKEEP_ADMIN_PASSWORD`,
 /// database URLs carrying credentials) are NEVER placed into `neotales-config` snapshots.
 fn build_config_bridge(
     settings: &Settings,
@@ -174,7 +174,7 @@ fn build_config_bridge(
     let app_section = BTreeMap::from([
         (
             "name".to_owned(),
-            ConfigValue::String("vaelguard".to_owned()),
+            ConfigValue::String("vaelkeep".to_owned()),
         ),
         (
             "env".to_owned(),
@@ -202,8 +202,8 @@ fn build_config_bridge(
         ConfigValue::String("sync".to_owned()),
     );
 
-    let mut vaelguard_section = BTreeMap::new();
-    vaelguard_section.insert(
+    let mut vaelkeep_section = BTreeMap::new();
+    vaelkeep_section.insert(
         "db_driver".to_owned(),
         ConfigValue::String(
             match dialect {
@@ -218,7 +218,7 @@ fn build_config_bridge(
             .to_owned(),
         ),
     );
-    vaelguard_section.insert(
+    vaelkeep_section.insert(
         "db_mode".to_owned(),
         ConfigValue::String(
             match db_mode {
@@ -228,15 +228,15 @@ fn build_config_bridge(
             .to_owned(),
         ),
     );
-    vaelguard_section.insert(
+    vaelkeep_section.insert(
         "cookie_secure".to_owned(),
         ConfigValue::Bool(settings.cookie_secure()),
     );
-    vaelguard_section.insert(
+    vaelkeep_section.insert(
         "litestream_managed".to_owned(),
         ConfigValue::Bool(settings.litestream_managed()),
     );
-    vaelguard_section.insert(
+    vaelkeep_section.insert(
         "allowed_hosts".to_owned(),
         ConfigValue::Array(
             settings
@@ -247,7 +247,7 @@ fn build_config_bridge(
                 .collect(),
         ),
     );
-    vaelguard_section.insert(
+    vaelkeep_section.insert(
         "allowed_origins".to_owned(),
         ConfigValue::Array(
             settings
@@ -264,11 +264,11 @@ fn build_config_bridge(
     root.insert("cache".to_owned(), ConfigValue::Map(cache_section));
     root.insert("session".to_owned(), ConfigValue::Map(session_section));
     root.insert("queue".to_owned(), ConfigValue::Map(queue_section));
-    root.insert("vaelguard".to_owned(), ConfigValue::Map(vaelguard_section));
+    root.insert("vaelkeep".to_owned(), ConfigValue::Map(vaelkeep_section));
 
     let bridge = LaravelConfigBridge::new()
         .replace_env(true)
-        .memory("vaelguard-defaults", ConfigValue::Map(root));
+        .memory("vaelkeep-defaults", ConfigValue::Map(root));
 
     with_optional_config_file(bridge)
 }
@@ -278,7 +278,7 @@ fn with_optional_config_file(mut bridge: LaravelConfigBridge) -> LaravelConfigBr
         let trimmed = path.trim();
         if !trimmed.is_empty() {
             bridge = bridge.toml_file(
-                "vaelguard-toml",
+                "vaelkeep-toml",
                 neotales_config::TomlFile::new(trimmed).optional(true),
             );
         }
@@ -293,8 +293,8 @@ fn build_dbapi_config(
     vault_conn: Option<DbapiConnectionConfig>,
     include_auth_modules: bool,
 ) -> Result<DbapiConfig, StartupError> {
-    let bootstrap_module = vaelguard_bootstrap_module().map_err(|_| StartupError::Query)?;
-    let audit_module = vaelguard_audit_sink_module().map_err(|_| StartupError::Query)?;
+    let bootstrap_module = vaelkeep_bootstrap_module().map_err(|_| StartupError::Query)?;
+    let audit_module = vaelkeep_audit_sink_module().map_err(|_| StartupError::Query)?;
 
     let mut cfg = DbapiConfig::with_default(default_name, auth_conn)
         .migration_ledger(AUTH_MIGRATION_LEDGER)
@@ -336,7 +336,7 @@ fn vault_database_url(settings: &Settings) -> Result<Option<Zeroizing<String>>, 
             Ok(val) if !val.trim().is_empty() => Ok(Some(Zeroizing::new(val))),
             Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
             Err(std::env::VarError::NotUnicode(_)) => Err(StartupError::Key(
-                "VAELGUARD_VAULT_DATABASE_URL is not valid text",
+                "VAELKEEP_VAULT_DATABASE_URL is not valid text",
             )),
         },
     }
@@ -466,7 +466,7 @@ async fn open_vault_from_url(
         return Err(StartupError::Key(D1_RUNTIME_ERROR));
     }
     Err(StartupError::Key(
-        "unsupported VAELGUARD_VAULT_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://, SQLite path; gated: mysql://, mariadb://, mssql://, sqlserver://, libsql://; Workers-only: d1://)",
+        "unsupported VAELKEEP_VAULT_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://, SQLite path; gated: mysql://, mariadb://, mssql://, sqlserver://, libsql://; Workers-only: d1://)",
     ))
 }
 
@@ -481,7 +481,7 @@ async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, Startup
                 Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
                 Ok(_) | Err(std::env::VarError::NotPresent) => None,
                 Err(std::env::VarError::NotUnicode(_)) => {
-                    return Err(StartupError::Key("VAELGUARD_VAULT_DB is not valid text"));
+                    return Err(StartupError::Key("VAELKEEP_VAULT_DB is not valid text"));
                 }
             },
         }
@@ -584,8 +584,8 @@ async fn open_postgres_stores(
     let auth_pg_pool = connect_postgres_url(database_url, &pg_opts)?;
 
     // Run native PostgreSQL auth migrations first so ledger fingerprints match
-    // `vaelx-auth-store-postgres` (`neotales-auth/postgres/*`), then run vaelguard's own
-    // DB-agnostic modules (`vg_system_bootstrap`, `vaelx_audit_events`). Passkey persistence is
+    // `vaelx-auth-store-postgres` (`neotales-auth/postgres/*`), then run vaelkeep's own
+    // DB-agnostic modules (`vk_system_bootstrap`, `vaelx_audit_events`). Passkey persistence is
     // SQLite-only upstream; enabling that module on PostgreSQL is rejected as a configuration
     // error, so keep the module set aligned with the provider's supported capabilities.
     vaelx_auth_store_postgres::migrate_with_modules_and_ledger(
@@ -789,7 +789,7 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
 /// [`VaultServiceProvider`].
 ///
 /// Selects PostgreSQL using [`Settings::with_database_url`] or
-/// `VAELGUARD_DATABASE_URL`, otherwise uses SQLite (`settings.database()`).
+/// `VAELKEEP_DATABASE_URL`, otherwise uses SQLite (`settings.database()`).
 /// Locked Decision 1: MySQL/MariaDB/MSSQL/libSQL URLs are syntax-validated, then
 /// fail closed pending conformance & auth CI clearance; D1 requires a Workers runtime.
 ///
@@ -800,17 +800,17 @@ async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result
 pub async fn build_laravel_app(settings: Settings) -> Result<Application, StartupError> {
     if settings.vaelspire_client_secret_invalid() {
         return Err(StartupError::Key(
-            "VAELGUARD_VAELSPIRE_CLIENT_SECRET is not valid text",
+            "VAELKEEP_VAELSPIRE_CLIENT_SECRET is not valid text",
         ));
     }
     if settings.instance_flavor_env_invalid() {
         return Err(StartupError::Key(
-            "VAELGUARD_INSTANCE_FLAVOR must be 'user', 'family', or 'business'",
+            "VAELKEEP_INSTANCE_FLAVOR must be 'user', 'family', or 'business'",
         ));
     }
     if settings.cert_key_ui_env_invalid() {
         return Err(StartupError::Key(
-            "VAELGUARD_CERT_KEY_UI_ENABLED must be 'true' or 'false'",
+            "VAELKEEP_CERT_KEY_UI_ENABLED must be 'true' or 'false'",
         ));
     }
     crate::auth::vaelspire::validate_settings(settings.auth()).map_err(StartupError::Key)?;
@@ -820,12 +820,12 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             Ok(value) => {
                 let value = Zeroizing::new(value);
                 decode_hex(&value).ok_or(StartupError::Key(
-                    "VAELGUARD_AUTH_KEY must be 64 hexadecimal characters",
+                    "VAELKEEP_AUTH_KEY must be 64 hexadecimal characters",
                 ))?
             }
             Err(std::env::VarError::NotPresent) => load_or_create_key(settings.database())?,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELGUARD_AUTH_KEY is not valid text"));
+                return Err(StartupError::Key("VAELKEEP_AUTH_KEY is not valid text"));
             }
         },
     };
@@ -836,13 +836,13 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             Ok(value) => {
                 let value = Zeroizing::new(value);
                 let decoded = decode_key_hex(&value).ok_or(StartupError::Key(
-                    "VAELGUARD_VAULT_KEK must be 64 hexadecimal characters",
+                    "VAELKEEP_VAULT_KEK must be 64 hexadecimal characters",
                 ))?;
                 Some(decoded)
             }
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELGUARD_VAULT_KEK is not valid text"));
+                return Err(StartupError::Key("VAELKEEP_VAULT_KEK is not valid text"));
             }
         },
     };
@@ -854,9 +854,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             Ok(val) if !val.trim().is_empty() => Some(Zeroizing::new(val)),
             Ok(_) | Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key(
-                    "VAELGUARD_DATABASE_URL is not valid text",
-                ));
+                return Err(StartupError::Key("VAELKEEP_DATABASE_URL is not valid text"));
             }
         },
     };
@@ -891,7 +889,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             return Err(StartupError::Key(D1_RUNTIME_ERROR));
         } else {
             return Err(StartupError::Key(
-                "unsupported VAELGUARD_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://; omit URL for SQLite; Workers-only: d1://)",
+                "unsupported VAELKEEP_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://; omit URL for SQLite; Workers-only: d1://)",
             ));
         }
     } else {
@@ -925,7 +923,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             *key.as_bytes(),
         )
     } else {
-        VaelAuthConfig::from_dbapi("vaelguard", *key.as_bytes())
+        VaelAuthConfig::from_dbapi("vaelkeep", *key.as_bytes())
     };
     let ext_manager = DbapiManager::connect(&opened.dbapi_cfg)
         .await
@@ -997,7 +995,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             .is_err()
     {
         return Err(StartupError::Key(
-            "VAELGUARD_VAULT_KEK failed verification against existing vault key slots",
+            "VAELKEEP_VAULT_KEK failed verification against existing vault key slots",
         ));
     }
     if vault_state.lock_key.read().await.is_some() {
@@ -1092,7 +1090,7 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
     vault_state
         .ext
         .jit
-        .reap_once(&vault_state, vaelguard_core::Timestamp::now_utc())
+        .reap_once(&vault_state, vaelkeep_core::Timestamp::now_utc())
         .await
         .map_err(|_| StartupError::Query)?;
     let audit_pipeline = (*laravel_app.resolve::<Arc<AuditPipeline>>().await).clone();

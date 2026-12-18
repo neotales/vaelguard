@@ -1,4 +1,4 @@
-//! `vaelguard ssh-agent ...` — dedicated OpenSSH ssh-agent control commands.
+//! `vaelkeep ssh-agent ...` — dedicated OpenSSH ssh-agent control commands.
 //!
 //! The daemon serves a strict OpenSSH `ssh-agent` socket (`ssh-agent.sock`)
 //! alongside the human control channel (`daemon.sock`). `status`/`attach-remote`/
@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard_core::Id;
+use vaelkeep::error::CliError;
+use vaelkeep_core::Id;
 #[cfg(unix)]
-use vaelguard_daemon::ssh_agent_socket_path;
-use vaelguard_daemon::{DaemonClient, SshAgentStatus};
+use vaelkeep_daemon::ssh_agent_socket_path;
+use vaelkeep_daemon::{DaemonClient, SshAgentStatus};
 
 use crate::commands::resolve_runtime_dir;
 use crate::factors::{MAX_PASSWORD_STDIN_BYTES, read_env_secret_text, read_stdin_text};
@@ -43,7 +43,7 @@ struct SshAgentIdentityOut {
     key_bytes: usize,
 }
 
-/// Handle `vaelguard ssh-agent <subcommand>`.
+/// Handle `vaelkeep ssh-agent <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
@@ -81,11 +81,9 @@ pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(
         Some(("env", _)) => {
             #[cfg(not(unix))]
             {
-                Err(CliError::Client(
-                    vaelguard_client::ClientError::Unsupported(
-                        "ssh-agent env requires Unix sockets",
-                    ),
-                ))
+                Err(CliError::Client(vaelkeep_client::ClientError::Unsupported(
+                    "ssh-agent env requires Unix sockets",
+                )))
             }
             #[cfg(unix)]
             {
@@ -197,7 +195,7 @@ async fn handle_attach_remote(
     let base_url = match args.get_one::<String>("url") {
         Some(u) => u.clone(),
         None => root.get_one::<String>("server").cloned().ok_or_else(|| {
-            CliError::InvalidArgs("--url or --server (VAELGUARD_SERVER) is required".to_owned())
+            CliError::InvalidArgs("--url or --server (VAELKEEP_SERVER) is required".to_owned())
         })?,
     };
     let ttl = args.get_one::<u64>("ttl").copied().unwrap_or(900);
@@ -240,26 +238,26 @@ async fn handle_list(root: &ArgMatches, json: bool) -> Result<(), CliError> {
     use tokio::io::AsyncWriteExt as _;
 
     let runtime_dir = resolve_runtime_dir(root)?;
-    // `vaelguard_daemon::connect_ssh_agent` is the Unix-only free helper.
-    let mut stream = vaelguard_daemon::client::connect_ssh_agent(&runtime_dir).await?;
+    // `vaelkeep_daemon::connect_ssh_agent` is the Unix-only free helper.
+    let mut stream = vaelkeep_daemon::client::connect_ssh_agent(&runtime_dir).await?;
 
     // SSH_AGENTC_REQUEST_IDENTITIES (11) with no body, framed as
     // uint32be length || payload.
     let mut frame = Vec::with_capacity(5);
     frame.extend_from_slice(&1u32.to_be_bytes());
-    frame.push(vaelguard_daemon::SSH_AGENTC_REQUEST_IDENTITIES);
+    frame.push(vaelkeep_daemon::SSH_AGENTC_REQUEST_IDENTITIES);
     stream.write_all(&frame).await.map_err(|_| {
-        CliError::Daemon(vaelguard_daemon::DaemonError::Io(
+        CliError::Daemon(vaelkeep_daemon::DaemonError::Io(
             "failed writing ssh-agent request",
         ))
     })?;
     stream.flush().await.map_err(|_| {
-        CliError::Daemon(vaelguard_daemon::DaemonError::Io(
+        CliError::Daemon(vaelkeep_daemon::DaemonError::Io(
             "failed flushing ssh-agent request",
         ))
     })?;
 
-    let payload = vaelguard_daemon::read_ssh_agent_frame(&mut stream).await?;
+    let payload = vaelkeep_daemon::read_ssh_agent_frame(&mut stream).await?;
     let identities = parse_identities_answer(&payload)?;
     emit(json, &identities, |list| {
         if list.is_empty() {
@@ -276,26 +274,26 @@ async fn handle_list(root: &ArgMatches, json: bool) -> Result<(), CliError> {
 
 #[cfg(not(unix))]
 async fn handle_list(_root: &ArgMatches, _json: bool) -> Result<(), CliError> {
-    Err(CliError::Client(
-        vaelguard_client::ClientError::Unsupported("ssh-agent list requires Unix sockets"),
-    ))
+    Err(CliError::Client(vaelkeep_client::ClientError::Unsupported(
+        "ssh-agent list requires Unix sockets",
+    )))
 }
 
 /// Parse an `SSH_AGENT_IDENTITIES_ANSWER` payload (bounded; public blobs only).
 fn parse_identities_answer(payload: &[u8]) -> Result<Vec<SshAgentIdentityOut>, CliError> {
     let err = || CliError::InvalidArgs("malformed ssh-agent identities answer".to_owned());
-    if payload.len() < 5 || payload[0] != vaelguard_daemon::SSH_AGENT_IDENTITIES_ANSWER {
+    if payload.len() < 5 || payload[0] != vaelkeep_daemon::SSH_AGENT_IDENTITIES_ANSWER {
         return Err(err());
     }
     let count = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]) as usize;
-    if count > vaelguard_daemon::MAX_SSH_AGENT_IDENTITIES {
+    if count > vaelkeep_daemon::MAX_SSH_AGENT_IDENTITIES {
         return Err(err());
     }
     let mut pos = 5usize;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let blob = read_ssh_string(payload, &mut pos).ok_or_else(err)?;
-        if blob.is_empty() || blob.len() > vaelguard_daemon::MAX_SSH_AGENT_KEY_BLOB_BYTES {
+        if blob.is_empty() || blob.len() > vaelkeep_daemon::MAX_SSH_AGENT_KEY_BLOB_BYTES {
             return Err(err());
         }
         let comment_bytes = read_ssh_string(payload, &mut pos).ok_or_else(err)?;

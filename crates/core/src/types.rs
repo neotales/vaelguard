@@ -65,7 +65,7 @@ pub const MAX_MEMBER_SHARE_VIEWS: u64 = 1000;
 /// # Examples
 /// ```
 /// use uuid::Uuid;
-/// use vaelguard_core::slot_for_optional;
+/// use vaelkeep_core::slot_for_optional;
 ///
 /// assert_eq!(slot_for_optional(None), Uuid::nil());
 /// let id = Uuid::from_u128(7);
@@ -169,7 +169,7 @@ macro_rules! impl_str_enum {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreFormat {
-    /// Strictly one vault per local SQLite database (`.vgdb` / CLI / desktop / local `ssh-agent`).
+    /// Strictly one vault per local SQLite database (`.vkdb` / CLI / desktop / local `ssh-agent`).
     LocalSqlite,
     /// Single-instance multi-vault server deployment served over `/api/v1`.
     RemoteServer,
@@ -394,9 +394,9 @@ pub enum PrincipalKind {
     ServiceAccount,
     /// Internal system actor.
     System,
-    /// Organization escrow public key (enterprise custody; retained for `vaelguard-seal` compatibility).
+    /// Organization escrow public key (enterprise custody; retained for `vaelkeep-seal` compatibility).
     OrgEscrow,
-    /// Server master KEK (`VAELGUARD_VAULT_KEK`).
+    /// Server master KEK (`VAELKEEP_VAULT_KEK`).
     ServerKek,
     /// Passphrase / Argon2id recovery slot.
     Recovery,
@@ -486,7 +486,7 @@ impl_str_enum!(
     Error => "error"
 );
 
-/// Scope kind for a persisted encryption policy (retained for `vaelguard-seal` compatibility).
+/// Scope kind for a persisted encryption policy (retained for `vaelkeep-seal` compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyScopeKind {
@@ -503,7 +503,7 @@ impl_str_enum!(
     User => "user"
 );
 
-/// Key-slot layer (`vault_dek` vs `outer_server_dek`), retained for `vaelguard-seal` compatibility.
+/// Key-slot layer (`vault_dek` vs `outer_server_dek`), retained for `vaelkeep-seal` compatibility.
 ///
 /// Mark 2 persisted rows use [`KeyEpochLayer`]; this enum maps 1-to-1 onto it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -592,7 +592,7 @@ impl CertEncoding {
         }
     }
 
-    /// Binary tag used inside `CertificateBody` (`VGPM2` tag `4`).
+    /// Binary tag used inside `CertificateBody` (`VKPM2` tag `4`).
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         match self {
@@ -626,7 +626,7 @@ pub enum KeyUsage {
     Signing,
     /// Symmetric secret key.
     Symmetric,
-    /// Age key stored as a vault item (excluded from `VG01` slots).
+    /// Age key stored as a vault item (excluded from `VK01` slots).
     Age,
     /// PGP / `OpenPGP` key.
     Pgp,
@@ -662,7 +662,7 @@ impl KeyUsage {
         }
     }
 
-    /// Binary tag used inside `KeyBody` (`VGPM2` tag `5`).
+    /// Binary tag used inside `KeyBody` (`VKPM2` tag `5`).
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         match self {
@@ -722,7 +722,7 @@ impl KeyVisibility {
         }
     }
 
-    /// Binary tag used inside `KeyBody` (`VGPM2` tag `5`).
+    /// Binary tag used inside `KeyBody` (`VKPM2` tag `5`).
     #[must_use]
     pub const fn to_byte(self) -> u8 {
         match self {
@@ -1534,7 +1534,7 @@ pub struct VaultKeySlot {
     pub principal_id: Id,
     /// Recipient principal key identifier, when `principal_kind` requires one.
     pub recipient_key_id: Option<Id>,
-    /// `VG01` envelope wrapping the DEK bytes for this slot.
+    /// `VK01` envelope wrapping the DEK bytes for this slot.
     pub wrapped_key: Vec<u8>,
     /// Lifecycle status.
     pub status: KeyStatus,
@@ -1559,7 +1559,7 @@ pub struct VaultLocalUnlockSlot {
     pub slot_label: String,
     /// Canonical binary factor manifest bytes (non-secret salts, Argon2id params, factor kinds).
     pub factor_manifest: Vec<u8>,
-    /// `VG01` envelope wrapping the local master key (`None` once revoked).
+    /// `VK01` envelope wrapping the local master key (`None` once revoked).
     pub wrapped_local_mk: Option<Vec<u8>>,
     /// Lifecycle status (`active` or `revoked`).
     pub status: KeyStatus,
@@ -1848,7 +1848,7 @@ pub struct VaultSecret {
     pub updated_by_kind: ActorKind,
     /// Last updater actor identifier.
     pub updated_by_id: Option<Id>,
-    /// `VG01` envelope wrapping the `VGPM2` tag-`1` primary value bytes.
+    /// `VK01` envelope wrapping the `VKPM2` tag-`1` primary value bytes.
     pub value_cipher: Vec<u8>,
     /// Fresh seal identifier for `value_cipher`.
     pub value_seal_id: Id,
@@ -1856,7 +1856,7 @@ pub struct VaultSecret {
     pub value_key_id: Id,
     /// Outer DEK epoch key for `value_cipher` (`client_e2ee_double` server rows).
     pub value_outer_key_id: Option<Id>,
-    /// `VG01` envelope wrapping the `VGPM2` tag-`2` notes bytes (`None` across all `notes_*` when absent).
+    /// `VK01` envelope wrapping the `VKPM2` tag-`2` notes bytes (`None` across all `notes_*` when absent).
     pub notes_cipher: Option<Vec<u8>>,
     /// Seal identifier for `notes_cipher`.
     pub notes_seal_id: Option<Id>,
@@ -2111,7 +2111,7 @@ pub struct VaultSecretField {
     pub vault_id: Id,
     /// Owning secret identifier.
     pub secret_id: Id,
-    /// Immutable `UUIDv7` field identifier (durable `vg://` / policy binding).
+    /// Immutable `UUIDv7` field identifier (durable `vk://` / policy binding).
     pub field_id: Id,
     /// Immutable field key (`[a-z][a-z0-9_]{0,63}`).
     pub field_key: FieldKey,
@@ -2127,7 +2127,7 @@ pub struct VaultSecretField {
     pub plain_value: Option<String>,
     /// `SHA-256(plain_value)` exact-match index key (`plain` rows, optional; never on sealed rows).
     pub plain_digest: Option<[u8; 32]>,
-    /// `VG01` envelope wrapping the `VGPM2` tag-`3` field bytes (`sealed` rows only).
+    /// `VK01` envelope wrapping the `VKPM2` tag-`3` field bytes (`sealed` rows only).
     pub sealed_value: Option<Vec<u8>>,
     /// Seal identifier for `sealed_value`.
     pub seal_id: Option<Id>,
@@ -2520,7 +2520,7 @@ pub struct VaultAttachmentBlob {
     pub key_id: Id,
     /// Outer DEK epoch key, when double-encrypted.
     pub outer_key_id: Option<Id>,
-    /// `VG01` attachment envelope ciphertext (raw attachment bytes, no `VGPM2` framing).
+    /// `VK01` attachment envelope ciphertext (raw attachment bytes, no `VKPM2` framing).
     pub ciphertext: Vec<u8>,
 }
 
@@ -2649,7 +2649,7 @@ pub struct VaultCert {
     pub not_after: Timestamp,
     /// Optional paired standalone key (`vault_key.id` in the same vault).
     pub key_id: Option<Id>,
-    /// `VG01` envelope wrapping the `VGPM2` tag-`4` `CertificateBody`.
+    /// `VK01` envelope wrapping the `VKPM2` tag-`4` `CertificateBody`.
     pub cert_cipher: Vec<u8>,
     /// Seal identifier for `cert_cipher`.
     pub seal_id: Id,
@@ -2800,7 +2800,7 @@ pub struct VaultKey {
     pub public_blob: Option<Vec<u8>>,
     /// Optional non-secret comment.
     pub comment: Option<String>,
-    /// `VG01` envelope wrapping the `VGPM2` tag-`5` `KeyBody` (required when `visibility = 'private'`).
+    /// `VK01` envelope wrapping the `VKPM2` tag-`5` `KeyBody` (required when `visibility = 'private'`).
     pub private_cipher: Option<Vec<u8>>,
     /// Seal identifier for `private_cipher`.
     pub seal_id: Option<Id>,
@@ -3182,7 +3182,7 @@ impl VaultAudit {
         prev_hash: &[u8; 32],
     ) -> Result<[u8; 32], StoreError> {
         let mut hasher = Sha256::new();
-        hasher.update(b"vaelguard-audit-v1\0");
+        hasher.update(b"vaelkeep-audit-v1\0");
         hasher.update(prev_hash);
         hasher.update(chain_scope.as_bytes());
         hasher.update(chain_seq.to_le_bytes());
@@ -3331,7 +3331,7 @@ pub struct VaultAgentPolicy {
     pub tag_value: Option<String>,
     /// Allowed field names (`<= 64` entries; `"*"` excludes `"private_key"`).
     pub allowed_fields: Vec<String>,
-    /// Permits `vg x` secret injection without revealing plaintext to caller.
+    /// Permits `vk x` secret injection without revealing plaintext to caller.
     pub can_use: bool,
     /// Permits reading non-secret item/group metadata.
     pub can_read_meta: bool,
@@ -3358,7 +3358,7 @@ pub struct VaultAgentPolicy {
 /// Persisted agent bearer token metadata (`vault_agent_token`).
 ///
 /// `token_hash` is stored in a zeroizing [`KeyBytes`] wrapper and redacted in [`fmt::Debug`];
-/// plaintext `vgc_*` tokens are never persisted.
+/// plaintext `vkc_*` tokens are never persisted.
 #[derive(PartialEq, Eq)]
 pub struct VaultAgentToken {
     /// Owning `vault_scope.id`.
@@ -3369,9 +3369,9 @@ pub struct VaultAgentToken {
     pub id: Id,
     /// Human-readable token label (`1..=128` bytes).
     pub label: String,
-    /// Public 16-character token lookup prefix (`"vgc_"` + 12 base64url chars).
+    /// Public 16-character token lookup prefix (`"vkc_"` + 12 base64url chars).
     pub token_prefix: String,
-    /// SHA-256 digest of the full `vgc_*` token.
+    /// SHA-256 digest of the full `vkc_*` token.
     pub token_hash: KeyBytes,
     /// Bound `vault_agent_policy.id` list (`1..=32` policies).
     pub policy_ids: Vec<Id>,
@@ -3412,13 +3412,13 @@ impl fmt::Debug for VaultAgentToken {
     }
 }
 
-/// Validate a `vgc_<12_base64url>` agent token prefix (16 ASCII bytes).
+/// Validate a `vkc_<12_base64url>` agent token prefix (16 ASCII bytes).
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] if length, prefix, or base64url characters are invalid.
 pub fn validate_token_prefix(prefix: &str) -> Result<(), StoreError> {
     let bytes = prefix.as_bytes();
-    if bytes.len() != 16 || !bytes.starts_with(b"vgc_") {
+    if bytes.len() != 16 || !bytes.starts_with(b"vkc_") {
         return Err(StoreError::Invalid);
     }
     if !bytes[4..]
@@ -3551,7 +3551,7 @@ impl SecretAddressWrite {
 ///
 /// Rejects control chars, non-object JSON, oversized values (`> 1024` bytes), and
 /// leading `'-'` in string values (flag-injection guard). Retained for
-/// `vaelguard-seal` `VGDB1` local-factor compatibility.
+/// `vaelkeep-seal` `VKDB1` local-factor compatibility.
 ///
 /// # Errors
 /// Returns [`StoreError::Invalid`] if validation fails.

@@ -8,8 +8,8 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use vaelguard::{error::CliError, fs_safe::write_new_file_0600};
-use vaelguard_core::api::WireSecretText;
+use vaelkeep::{error::CliError, fs_safe::write_new_file_0600};
+use vaelkeep_core::api::WireSecretText;
 
 #[derive(Serialize, Deserialize)]
 struct Issued {
@@ -90,7 +90,7 @@ pub async fn handle(
             let mut common_name = required(args,"cn")?.to_owned();
             let mut sans = many(args,"san");
             if let Some(csr) = &csr {
-                let identity = vaelguard::pki_input::csr_identity(csr.as_bytes())?;
+                let identity = vaelkeep::pki_input::csr_identity(csr.as_bytes())?;
                 if common_name.is_empty() { common_name = identity.common_name; }
                 if sans.is_empty() { sans = identity.sans; }
             }

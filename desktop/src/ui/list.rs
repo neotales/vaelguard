@@ -3,7 +3,7 @@
 
 use rune::{El, ScrollSpec, col, row, text};
 use rune_kit::{ButtonVariant, Kit, Menu, MenuItem, Placement, Select, SelectAppearance, glyphs};
-use vaelguard_core::api::{CertSummaryDto, KeySummaryDto};
+use vaelkeep_core::api::{CertSummaryDto, KeySummaryDto};
 
 use super::controls::{Button, TextInput, inset_well, selection_row};
 use super::{key_usage_label, kind_icon_slug, kind_label, render_entry_icon};

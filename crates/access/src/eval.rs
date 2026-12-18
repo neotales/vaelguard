@@ -9,9 +9,9 @@
 //! `RevealField`.
 
 use serde::{Deserialize, Serialize};
-use vaelguard_core::{
+use vaelkeep_core::{
     AgentPolicyMatcher, CanonicalSelector, FieldKey, Id, SecretKey, SecretTemplateManifest,
-    TemplateError, VaultSecretTag, VgSelector, VgUri, parse_tag_pair, resolve_selector,
+    TemplateError, VaultSecretTag, VkSelector, VkUri, parse_tag_pair, resolve_selector,
 };
 
 use crate::{AccessCapability, AccessKind, Effect, PolicyDocument};
@@ -205,7 +205,7 @@ fn target_matches(policy_target: &str, request_target: &str) -> bool {
     if policy_target == "*" || policy_target == request_target {
         return true;
     }
-    if let (Ok(left), Ok(right)) = (VgUri::parse(policy_target), VgUri::parse(request_target)) {
+    if let (Ok(left), Ok(right)) = (VkUri::parse(policy_target), VkUri::parse(request_target)) {
         return left.authority() == right.authority() && left.key() == right.key();
     }
     false
@@ -274,7 +274,7 @@ fn rule_matches(
             }))
 }
 
-/// Resolve a `vg://` selector to its canonical target via the pinned template.
+/// Resolve a `vk://` selector to its canonical target via the pinned template.
 ///
 /// This is the canonicalization step that must run **before** policy evaluation:
 /// aliases such as `#password` on `login` or `#csv` on `credit_card` resolve to
@@ -286,7 +286,7 @@ fn rule_matches(
 /// manifest or an unresolvable selector.
 pub fn canonicalize_selector(
     template: &SecretTemplateManifest,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
     custom_field_keys: &[FieldKey],
 ) -> Result<CanonicalSelector, TemplateError> {
     resolve_selector(template, selector, custom_field_keys)
@@ -307,7 +307,7 @@ pub fn evaluate_with_selector(
     principal: &Principal,
     mut request: AccessRequest,
     template: &SecretTemplateManifest,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
     custom_field_keys: &[FieldKey],
     field_id: Option<Id>,
     empty: EmptyPolicy,
@@ -337,7 +337,7 @@ pub fn evaluate_with_template(
     principal: &Principal,
     request: AccessRequest,
     template: &SecretTemplateManifest,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
     custom_field_keys: &[FieldKey],
     field_id: Option<Id>,
     empty: EmptyPolicy,
@@ -496,7 +496,7 @@ pub fn evaluate(
 mod tests {
     use super::*;
     use crate::PolicyRule;
-    use vaelguard_core::builtin_templates;
+    use vaelkeep_core::builtin_templates;
 
     fn scope_id() -> Id {
         Id::from_u128(1)
@@ -562,7 +562,7 @@ mod tests {
 
     fn secret_request(capability: AccessCapability) -> AccessRequest {
         AccessRequest {
-            targets: vec!["vg://prod/prod/login".into()],
+            targets: vec!["vk://prod/prod/login".into()],
             kind: AccessKind::Secret,
             capability,
             scope_id: Some(scope_id()),
@@ -580,8 +580,8 @@ mod tests {
             .expect("built-in template")
     }
 
-    fn selector(raw: &str) -> VgSelector {
-        VgSelector::parse(raw).expect("selector")
+    fn selector(raw: &str) -> VkSelector {
+        VkSelector::parse(raw).expect("selector")
     }
 
     fn eval_with(
@@ -593,7 +593,7 @@ mod tests {
         custom: &[FieldKey],
         field_id: Option<Id>,
     ) -> AccessDecision {
-        let parsed = raw_selector.map(|raw| VgSelector::parse(raw).expect("selector"));
+        let parsed = raw_selector.map(|raw| VkSelector::parse(raw).expect("selector"));
         evaluate_with_selector(
             policies,
             bindings,

@@ -4,13 +4,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_daemon::ssh_agent::{
+use vaelkeep_daemon::ssh_agent::{
     MAX_SSH_AGENT_FRAME_BYTES, MAX_SSH_AGENT_IDENTITIES, MAX_SSH_AGENT_KEY_BLOB_BYTES,
     SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_SIGN_RESPONSE,
     SSH_AGENTC_SIGN_REQUEST, SshAgentIdentityEntry, SshAgentRequest, SshAgentResponse,
     decode_ssh_agent_request,
 };
-use vaelguard_seal::MAX_SSH_SIGN_DATA_BYTES;
+use vaelkeep_seal::MAX_SSH_SIGN_DATA_BYTES;
 
 fn push_ssh_string(out: &mut Vec<u8>, bytes: &[u8]) {
     if let Ok(len) = u32::try_from(bytes.len()) {

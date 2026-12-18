@@ -7,7 +7,7 @@
 #![allow(missing_docs, clippy::missing_errors_doc)]
 
 use neotales_dbapi::Row;
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AttachmentKey, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp,
     EncryptionMode, FieldKey, FieldStorage, FieldTypeHint, FieldValueRule, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, GroupPrefix, InstanceFlavor, KeyBytes, KeyEpochLayer,

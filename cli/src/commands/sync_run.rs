@@ -1,4 +1,4 @@
-//! `vaelguard sync` and `vaelguard exec` (`x` / `run`) command handlers.
+//! `vaelkeep sync` and `vaelkeep exec` (`x` / `run`) command handlers.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -9,12 +9,12 @@ use std::process::{Command, ExitStatus};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard_client::{ClientError, DotenvValue, read_dotenv_file, sync_vault};
-use vaelguard_core::{Id, SecretBytes, VgUri};
-use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
-use vaelguard_daemon::protocol::AgentEnvBinding;
-use vaelguard_daemon::{DaemonClient, DaemonError, DaemonRequest, DaemonResponse};
+use vaelkeep::error::CliError;
+use vaelkeep_client::{ClientError, DotenvValue, read_dotenv_file, sync_vault};
+use vaelkeep_core::{Id, SecretBytes, VkUri};
+use vaelkeep_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
+use vaelkeep_daemon::protocol::AgentEnvBinding;
+use vaelkeep_daemon::{DaemonClient, DaemonError, DaemonRequest, DaemonResponse};
 
 use crate::commands::{
     SlotOverride, TargetClient, TargetMode, connect_remote, local_vault_slug, open_local,
@@ -26,8 +26,8 @@ use crate::output::emit;
 #[derive(Serialize)]
 struct ExecOut {
     exit_code: i32,
-    stdout: vaelguard_core::api::WireSecretBytes,
-    stderr: vaelguard_core::api::WireSecretBytes,
+    stdout: vaelkeep_core::api::WireSecretBytes,
+    stderr: vaelkeep_core::api::WireSecretBytes,
 }
 
 fn emit_exec_json(
@@ -39,8 +39,8 @@ fn emit_exec_json(
         true,
         &ExecOut {
             exit_code: code,
-            stdout: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stdout)),
-            stderr: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stderr)),
+            stdout: vaelkeep_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stdout)),
+            stderr: vaelkeep_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stderr)),
         },
         |_| {},
     )
@@ -64,7 +64,7 @@ struct SyncOut {
 }
 
 enum PendingValue {
-    VgUri { uri: VgUri, raw: String },
+    VkUri { uri: VkUri, raw: String },
     Literal(SecretBytes),
 }
 
@@ -75,7 +75,7 @@ struct ParsedExecTokens {
     args: Vec<String>,
 }
 
-/// Handle `vaelguard sync`.
+/// Handle `vaelkeep sync`.
 pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let local_vault_arg = sub
         .get_one::<String>("local-vault")
@@ -140,7 +140,7 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     })
 }
 
-/// Handle `vaelguard exec|x|run`.
+/// Handle `vaelkeep exec|x|run`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliError> {
     let explicit_terminator = sub.get_flag("explicit-terminator");
@@ -167,7 +167,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     for spec in collect_ordered_explicit_env_specs(sub) {
         let (name, raw_val) = spec.split_once('=').ok_or_else(|| {
             CliError::InvalidArgs(
-                "-e/--env/-B/--bind must be in NAME=VALUE or NAME=vg://vault/key[#selector] format"
+                "-e/--env/-B/--bind must be in NAME=VALUE or NAME=vk://vault/key[#selector] format"
                     .to_owned(),
             )
         })?;
@@ -190,13 +190,13 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
 
         for (env_var, val) in merged {
             match val {
-                PendingValue::VgUri { uri, raw } => {
+                PendingValue::VkUri { uri, raw } => {
                     if first_vault_slug.is_none() {
                         first_vault_slug = Some(uri.authority().slug().to_owned());
                     }
                     bindings.push(AgentEnvBinding {
                         env_var,
-                        vg_uri: raw,
+                        vk_uri: raw,
                     });
                 }
                 PendingValue::Literal(sec) => {
@@ -213,13 +213,13 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
 
         let Some(default_vault_slug) = first_vault_slug else {
             return Err(CliError::Daemon(DaemonError::InvalidInput(
-                "AgentExec requires 1..=32 vg:// secret bindings",
+                "AgentExec requires 1..=32 vk:// secret bindings",
             )));
         };
 
         let (db_path, _, _) = resolve_local_db_context(root)?;
         let vault_slug = if root.value_source("vault") == Some(ValueSource::CommandLine)
-            || std::env::var_os("VAELGUARD_VAULT").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VAELKEEP_VAULT").is_some_and(|v| !v.is_empty())
         {
             root.get_one::<String>("vault")
                 .cloned()
@@ -282,13 +282,13 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         };
     }
 
-    // Direct mode: resolve vg:// bindings locally or remotely.
-    let has_vg_uris = merged
+    // Direct mode: resolve vk:// bindings locally or remotely.
+    let has_vk_uris = merged
         .values()
-        .any(|v| matches!(v, PendingValue::VgUri { .. }));
+        .any(|v| matches!(v, PendingValue::VkUri { .. }));
     let mut resolved: Vec<(String, SecretBytes)> = Vec::with_capacity(merged.len());
 
-    if has_vg_uris {
+    if has_vk_uris {
         match resolve_target_mode(root)? {
             TargetMode::Local => {
                 let mut local = open_local(
@@ -304,13 +304,13 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                             check_no_nul(&name, &sec)?;
                             resolved.push((name, sec));
                         }
-                        PendingValue::VgUri { uri, .. } => {
+                        PendingValue::VkUri { uri, .. } => {
                             if uri.authority().is_mount() {
                                 return Err(CliError::Client(ClientError::Unsupported(
-                                    "remote mount vg:// URIs require --server",
+                                    "remote mount vk:// URIs require --server",
                                 )));
                             }
-                            let secret = local.resolve_vg_uri(&uri).await?;
+                            let secret = local.resolve_vk_uri(&uri).await?;
                             check_no_nul(&name, &secret)?;
                             resolved.push((name, secret));
                         }
@@ -329,8 +329,8 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                             check_no_nul(&name, &sec)?;
                             resolved.push((name, sec));
                         }
-                        PendingValue::VgUri { uri, .. } => {
-                            let secret = remote.resolve_vg_uri(&uri).await?;
+                        PendingValue::VkUri { uri, .. } => {
+                            let secret = remote.resolve_vk_uri(&uri).await?;
                             check_no_nul(&name, &secret)?;
                             resolved.push((name, secret));
                         }
@@ -361,16 +361,16 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         }
     }
 
-    match std::env::var("__VAELGUARD_EXPORTED") {
+    match std::env::var("__VAELKEEP_EXPORTED") {
         Ok(raw) => {
-            for tracked in vaelguard_client::parse_exported_env_names(&raw)? {
+            for tracked in vaelkeep_client::parse_exported_env_names(&raw)? {
                 child.env_remove(&tracked);
             }
         }
         Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(CliError::InvalidArgs(
-                "__VAELGUARD_EXPORTED is not valid UTF-8".to_owned(),
+                "__VAELKEEP_EXPORTED is not valid UTF-8".to_owned(),
             ));
         }
     }
@@ -532,9 +532,9 @@ fn ingest_dotenv_file(
     for entry in entries {
         validate_binding_dest(&entry.key, factor_env_vars)?;
         match entry.value {
-            DotenvValue::VgUri(uri) => {
+            DotenvValue::VkUri(uri) => {
                 let raw = uri.to_string();
-                merged.insert(entry.key, PendingValue::VgUri { uri, raw });
+                merged.insert(entry.key, PendingValue::VkUri { uri, raw });
             }
             DotenvValue::Literal(text) => {
                 if agent_mode {
@@ -567,11 +567,11 @@ fn ingest_raw_binding(
             "env var '{name}' value contains NUL byte"
         )));
     }
-    if raw_val.starts_with("vg://") {
-        let uri = VgUri::parse(raw_val)?;
+    if raw_val.starts_with("vk://") {
+        let uri = VkUri::parse(raw_val)?;
         merged.insert(
             name.to_owned(),
-            PendingValue::VgUri {
+            PendingValue::VkUri {
                 uri,
                 raw: raw_val.to_owned(),
             },
@@ -667,11 +667,11 @@ const SCRUBBED_INHERITED_PREFIXES: &[&str] = &[
     "PHP_",
     "LUA_",
     "GIT_",
-    "VAELGUARD_",
-    "__VAELGUARD_",
+    "VAELKEEP_",
+    "__VAELKEEP_",
     "BASH_FUNC_",
-    "VG_",
-    "VGC_",
+    "VK_",
+    "VKC_",
     "NPM_CONFIG_",
 ];
 
@@ -758,7 +758,7 @@ mod tests {
                 ".env.local".to_owned(),
                 "prod.env".to_owned(),
                 "FOO=bar".to_owned(),
-                "API=vg://default/secrets/app#key".to_owned(),
+                "API=vk://default/secrets/app#key".to_owned(),
                 "mycmd".to_owned(),
                 "K=V".to_owned(),
                 ".env".to_owned(),
@@ -778,7 +778,7 @@ mod tests {
             implicit.implicit_bindings,
             vec![
                 ("FOO".to_owned(), "bar".to_owned()),
-                ("API".to_owned(), "vg://default/secrets/app#key".to_owned()),
+                ("API".to_owned(), "vk://default/secrets/app#key".to_owned()),
             ]
         );
         assert_eq!(implicit.program, "mycmd");
@@ -801,7 +801,7 @@ mod tests {
         let factors = vec!["Custom_Pass"];
         assert!(is_scrubbed_env_dest("custom_pass", &factors));
         assert!(is_scrubbed_env_dest("CUSTOM_PASS", &factors));
-        assert!(is_scrubbed_env_dest("__VAELGUARD_EXPORTED", &factors));
+        assert!(is_scrubbed_env_dest("__VAELKEEP_EXPORTED", &factors));
         assert!(is_scrubbed_env_dest("BASH_FUNC_foo", &factors));
         assert!(is_scrubbed_env_dest("DOTNET_STARTUP_HOOKS", &factors));
         assert!(is_scrubbed_inherited_env("PSModulePath"));

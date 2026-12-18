@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use vaelguard_core::{Id, ROOT_UUID};
+use vaelkeep_core::{Id, ROOT_UUID};
 
 /// Intended custody kind for a new, rekeyed, or changed key slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,7 +23,7 @@ pub enum SlotIntent {
     UserPassphrase,
     /// User principal X25519 slot.
     UserPrincipal,
-    /// Composite local unlock slot (`vault_local_unlock_slot` / `VGDB1` slot).
+    /// Composite local unlock slot (`vault_local_unlock_slot` / `VKDB1` slot).
     LocalUnlock,
     /// Opt-in 2-of-3 organization quorum escrow slot (Enterprise only; absent from Core).
     OrgEscrowQuorum,

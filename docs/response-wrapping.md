@@ -1,7 +1,7 @@
 # Single-use wrapped responses
 
-Vault-style response wrapping delivers one JSON value once through a `vgw_` bearer token.
-The server stores only a SHA-256 digest of the token and an opaque `VG01` ciphertext sealed
+Vault-style response wrapping delivers one JSON value once through a `vkw_` bearer token.
+The server stores only a SHA-256 digest of the token and an opaque `VK01` ciphertext sealed
 under the active server KEK. A token is consumed by one conditional database write, so a
 second use, an expiry, or a token from another tenant is indistinguishable from unknown.
 
@@ -13,7 +13,7 @@ caller; a tenant is never accepted from the request body.
 
 | Method | Path | Scope | Result |
 | --- | --- | --- | --- |
-| `POST` | `/api/v1/wrap` | `vault:write` | `201` with a new `vgw_` token |
+| `POST` | `/api/v1/wrap` | `vault:write` | `201` with a new `vkw_` token |
 | `POST` | `/api/v1/unwrap` | `vault:read` | `200` with the payload exactly once |
 | `POST` | `/api/v1/wrap/lookup` | `vault:read` | `200` with non-secret metadata |
 
@@ -31,12 +31,12 @@ Content-Type: application/json
 
 - The request body is bounded to 64 KiB and the canonical payload to 64 KiB.
 - `ttl_secs` defaults to `300` and must be within `10..=86400`.
-- The token is 32 CSPRNG bytes encoded as `vgw_` plus unpadded base64url (47 characters).
+- The token is 32 CSPRNG bytes encoded as `vkw_` plus unpadded base64url (47 characters).
 - The response is `201 Created`:
 
 ```json
 {
-  "token": "vgw_...",
+  "token": "vkw_...",
   "wrap_id": "0190...",
   "expires_at": "2026-01-01T00:03:00.000000000Z",
   "ttl_secs": 300
@@ -52,7 +52,7 @@ payload; the server cannot recover it.
 POST /api/v1/unwrap
 Content-Type: application/json
 
-{ "token": "vgw_..." }
+{ "token": "vkw_..." }
 ```
 
 The server hashes the raw token with SHA-256 and consumes the matching row with one conditional
@@ -88,7 +88,7 @@ record. The response intentionally does not distinguish the cases.
 POST /api/v1/wrap/lookup
 Content-Type: application/json
 
-{ "token": "vgw_..." }
+{ "token": "vkw_..." }
 ```
 
 Lookup returns metadata without consuming or decrypting:
@@ -112,9 +112,9 @@ to `8`. `min_reader_version` stays `3`. The table is additive, carries no SQL fo
 
 - `id` — 16-byte UUID primary key
 - `tenant_id` — 16-byte UUID
-- `token_digest` — 32-byte SHA-256 of the raw `vgw_` token, `UNIQUE`
+- `token_digest` — 32-byte SHA-256 of the raw `vkw_` token, `UNIQUE`
 - `kek_id` — envelope KEK label, 1..=128 bytes
-- `payload_cipher` — `VG01` ciphertext, bounded to 128 KiB
+- `payload_cipher` — `VK01` ciphertext, bounded to 128 KiB
 - `created_by_kind` — `user`, `service_account`, or `system`
 - `created_by_id` — optional 16-byte UUID
 - `created_at`, `expires_at`, `consumed_at` — RFC 3339 microsecond UTC text
@@ -124,7 +124,7 @@ to `8`. `min_reader_version` stays `3`. The table is additive, carries no SQL fo
 
 `payload_cipher` is sealed with `XChaCha20-Poly1305` under the server KEK and the
 domain-separated AAD `ContextAad::wrapped_response(tenant_id, wrap_id, row_version)` with fixed
-domain `"vaelguard-wrap-v1"`. The AAD binds the tenant, row, and revision, so a ciphertext
+domain `"vaelkeep-wrap-v1"`. The AAD binds the tenant, row, and revision, so a ciphertext
 cannot be moved between rows or replayed across tenants.
 
 - Creation seals at revision `0`.
@@ -159,16 +159,16 @@ Tokens are accepted only from a named environment variable. Payloads come from a
 non-symlink file or stdin, never from `argv`.
 
 ```sh
-printf '{"environment":"production"}' | vaelguard wrap --ttl 300
+printf '{"environment":"production"}' | vaelkeep wrap --ttl 300
 # FIELD      VALUE
 # wrap_id    0190...
 # expires_at 2026-01-01T00:03:00.000000000Z
 # ttl_secs   300
-# token      vgw_...
+# token      vkw_...
 
-export WRAP_TOKEN='vgw_...'
-vaelguard wrap lookup --token-env WRAP_TOKEN
-vaelguard unwrap --token-env WRAP_TOKEN --json
+export WRAP_TOKEN='vkw_...'
+vaelkeep wrap lookup --token-env WRAP_TOKEN
+vaelkeep unwrap --token-env WRAP_TOKEN --json
 ```
 
 `--json` emits the full response object. Text `unwrap` writes the pretty-printed payload so it
@@ -177,6 +177,6 @@ can be captured or piped.
 ## Fuzzing
 
 `fuzz/fuzz_targets/wrap_http_json.rs` calls the shared body validator
-(`vaelguard_store::ext::wrap::validate_wrap_http_json`) for the three closed request schemas,
-the 64 KiB body bound, `ttl_secs` range, and strict `vgw_` token format. It is target `36` in
+(`vaelkeep_store::ext::wrap::validate_wrap_http_json`) for the three closed request schemas,
+the 64 KiB body bound, `ttl_secs` range, and strict `vkw_` token format. It is target `36` in
 `fuzz/README.md`.

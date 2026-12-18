@@ -1,6 +1,6 @@
 //! End-to-end tests for the dedicated Mark 2 OpenSSH `ssh-agent` socket.
 //!
-//! Covers leased local `.vgdb` sources (Ed25519 + ECDSA P-256 `ssh` secrets,
+//! Covers leased local `.vkdb` sources (Ed25519 + ECDSA P-256 `ssh` secrets,
 //! excluding `login` secrets and top-level `vault_key`) and remote server
 //! sources over a mock `/api/v1` HTTP server (never whole-secret `reveal`).
 
@@ -15,22 +15,22 @@ use base64::engine::general_purpose::STANDARD as B64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::Mutex as TokioMutex;
-use vaelguard_client::{InMemoryClipboard, LocalVaultClient};
-use vaelguard_core::api::{
+use vaelkeep_client::{InMemoryClipboard, LocalVaultClient};
+use vaelkeep_core::api::{
     Base64Bytes, CreateSecretDto, ListSecretsResponseDto, SecretDetailDto, SecretFieldDto,
     SecretSummaryDto, SshSignResponseDto, VaultDto, WireSecretBytes,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     EncryptionMode, FieldTypeHint, Id, KeyKind, KeyUsage, SecretBytes, SecretText, VaultKind,
 };
-use vaelguard_daemon::protocol::SecretWriteInput;
-use vaelguard_daemon::{
+use vaelkeep_daemon::protocol::SecretWriteInput;
+use vaelkeep_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonRequest, DaemonResponse, DaemonServer,
     SSH_AGENT_FAILURE, SSH_AGENT_IDENTITIES_ANSWER, SSH_AGENT_SIGN_RESPONSE,
     SSH_AGENTC_REQUEST_IDENTITIES, SSH_AGENTC_SIGN_REQUEST, WireFactorInput, read_ssh_agent_frame,
     ssh_agent_socket_path, write_ssh_agent_frame,
 };
-use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelkeep_seal::{LocalFactorInput, LocalPasswordParams};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -45,15 +45,15 @@ fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
 
 /// Generate an OpenSSH private PEM + public line for `kind` via the seal crate.
 fn ssh_pair(kind: KeyKind) -> (String, String) {
-    let body = vaelguard_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelguard", false)
+    let body = vaelkeep_seal::generate_key(kind, KeyUsage::Ssh, "test@vaelkeep", false)
         .expect("generate ssh key");
-    let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
         panic!("expected unified ssh key");
     };
-    let pem = vaelguard_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
+    let pem = vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&material, None, 4, false)
         .expect("openssh pem")
         .to_string();
-    let line = vaelguard_seal::derive_openssh_public_key_line(pem.as_bytes(), None, None, false)
+    let line = vaelkeep_seal::derive_openssh_public_key_line(pem.as_bytes(), None, None, false)
         .expect("derive public line");
     (pem, line)
 }
@@ -186,10 +186,10 @@ fn ssh_secret_create(key: &str, pem: &str) -> CreateSecretDto {
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn local_vgdb_ssh_agent_e2e() {
+async fn local_vkdb_ssh_agent_e2e() {
     let dir = canonical_tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("run");
-    let db_path = dir.path().join("agent.vgdb");
+    let db_path = dir.path().join("agent.vkdb");
     let pw = SecretBytes::from_slice(b"ssh-agent-e2e-password-1");
 
     let (ed_pem, ed_line) = ssh_pair(KeyKind::Ed25519);
@@ -197,10 +197,10 @@ async fn local_vgdb_ssh_agent_e2e() {
     let ed_wire = wire_blob_from_line(&ed_line);
     let p256_wire = wire_blob_from_line(&p256_line);
 
-    // Build a local .vgdb: Ed25519 ssh, P-256 ssh, a login secret, and a
+    // Build a local .vkdb: Ed25519 ssh, P-256 ssh, a login secret, and a
     // top-level vault_key (KeyUsage::Ssh) that must NEVER be served.
     {
-        let client = LocalVaultClient::init_vgdb(
+        let client = LocalVaultClient::init_vkdb(
             &db_path,
             "slot1",
             &[LocalFactorInput::Password(&pw)],
@@ -234,7 +234,7 @@ async fn local_vgdb_ssh_agent_e2e() {
                 "top-ssh-key",
                 KeyKind::Ed25519,
                 KeyUsage::Ssh,
-                "top@vaelguard",
+                "top@vaelkeep",
             )
             .await
             .expect("create top-level vault_key");
@@ -339,7 +339,7 @@ async fn local_vgdb_ssh_agent_e2e() {
     }
 
     // Direct ssh-agent connection.
-    let mut agent_stream = vaelguard_daemon::connect_ssh_agent(&runtime_dir)
+    let mut agent_stream = vaelkeep_daemon::connect_ssh_agent(&runtime_dir)
         .await
         .expect("connect ssh-agent.sock");
 
@@ -361,7 +361,7 @@ async fn local_vgdb_ssh_agent_e2e() {
     assert_eq!(alg, "ssh-ed25519");
     assert_eq!(raw.len(), 64);
     let direct_ed =
-        vaelguard_seal::sign_ssh_message(ed_pem.as_bytes(), None, &ed_line, ed_data, false)
+        vaelkeep_seal::sign_ssh_message(ed_pem.as_bytes(), None, &ed_line, ed_data, false)
             .expect("direct ed sign");
     assert_eq!(direct_ed.signature.len(), 4 + alg.len() + 4 + 64);
     {
@@ -688,13 +688,8 @@ async fn handle_mock_connection(mut stream: tokio::net::TcpStream, state: Arc<Mo
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         let data = B64.decode(data_b64).unwrap_or_default();
-        match vaelguard_seal::sign_ssh_message(
-            state.pem.as_bytes(),
-            None,
-            &state.line,
-            &data,
-            false,
-        ) {
+        match vaelkeep_seal::sign_ssh_message(state.pem.as_bytes(), None, &state.line, &data, false)
+        {
             Ok(output) => {
                 let dto = SshSignResponseDto {
                     signature: Base64Bytes(output.signature),
@@ -853,7 +848,7 @@ async fn remote_ssh_agent_e2e_via_mock_api() {
     assert_eq!(status.remote_sessions[0].vault_id, state.vault_id);
     assert_eq!(status.remote_sessions[0].base_url, base_url);
 
-    let mut agent_stream = vaelguard_daemon::connect_ssh_agent(&runtime_dir)
+    let mut agent_stream = vaelkeep_daemon::connect_ssh_agent(&runtime_dir)
         .await
         .expect("connect ssh-agent.sock");
     let identities = request_identities(&mut agent_stream).await;
@@ -870,7 +865,7 @@ async fn remote_ssh_agent_e2e_via_mock_api() {
     let (alg, raw) = parse_sign_response(&payload);
     assert_eq!(alg, "ssh-ed25519");
     assert_eq!(raw.len(), 64);
-    let direct = vaelguard_seal::sign_ssh_message(pem.as_bytes(), None, &line, sign_data, false)
+    let direct = vaelkeep_seal::sign_ssh_message(pem.as_bytes(), None, &line, sign_data, false)
         .expect("direct sign");
     {
         let mut pos = 1usize;

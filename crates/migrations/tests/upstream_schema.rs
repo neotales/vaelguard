@@ -6,7 +6,7 @@
 use neotales_dbapi::query::Expr;
 use neotales_dbapi::schema::{IndexColumn, PartialIndexFallback, ReferentialAction, SchemaBuilder};
 use neotales_dbapi::{Dialect, ErrorKind};
-use vaelguard_migrations::schema::PORTABLE_DIALECTS;
+use vaelkeep_migrations::schema::PORTABLE_DIALECTS;
 
 #[test]
 fn upstream_partial_indexes_default_to_error_but_allow_explicit_mysql_fallback() {
@@ -122,8 +122,8 @@ fn upstream_supports_composite_keys_table_checks_and_qualified_references() {
 
 mod mark2_render {
     use neotales_dbapi::Dialect;
-    use vaelguard_migrations::schema::PORTABLE_DIALECTS;
-    use vaelguard_migrations::{
+    use vaelkeep_migrations::schema::PORTABLE_DIALECTS;
+    use vaelkeep_migrations::{
         StoreFormat, render_vault_drop, render_vault_meta_seed, render_vault_schema,
         vault_blueprints, vault_table_names,
     };
@@ -158,7 +158,7 @@ mod mark2_render {
         }
         // Local layout omits every multi-user/server-only table; remote
         // includes them. Agent policy/token tables are shared by both
-        // formats (local `.vgdb` needs them for the daemon's `AgentExec`).
+        // formats (local `.vkdb` needs them for the daemon's `AgentExec`).
         let local = render_vault_schema(Dialect::Sqlite, StoreFormat::LocalSqlite)
             .expect("portable dialect renders");
         for server_table in [
@@ -255,7 +255,7 @@ mod mark2_render {
             let seed = render_vault_meta_seed(Dialect::Postgres, format)
                 .expect("portable dialect renders");
             assert!(seed.contains("INSERT INTO public.vault_meta"), "{seed}");
-            assert!(seed.contains("'vgmk2'"), "{seed}");
+            assert!(seed.contains("'vkmk2'"), "{seed}");
             assert!(seed.contains(format.as_str()), "{seed}");
             let drop_ddl =
                 render_vault_drop(Dialect::Postgres, format).expect("portable dialect renders");
@@ -289,8 +289,8 @@ mod mark2_render {
 mod live_sqlite_mark2 {
     use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
     use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
-    use vaelguard_migrations::StoreFormat;
-    use vaelguard_migrations::drivers::sqlite::migrate_with_pool;
+    use vaelkeep_migrations::StoreFormat;
+    use vaelkeep_migrations::drivers::sqlite::migrate_with_pool;
 
     const ROOT: &str = "X'00000000000000000000000000000000'";
     const SCOPE: &str = "X'11111111111111111111111111111111'";

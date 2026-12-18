@@ -1,4 +1,4 @@
-# vaelguard-jit
+# vaelkeep-jit
 
 Standalone Rust JIT drivers. No server, vault-store, migration, background task,
 OpenSSL, shell, or cloud SDK dependency.

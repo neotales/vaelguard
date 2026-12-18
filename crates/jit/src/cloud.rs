@@ -364,7 +364,7 @@ impl<E: CloudTokenExchanger, C: CloudClock> CloudDriver<E, C> {
             ("RoleArn", c.role_arn.as_str()),
             (
                 "RoleSessionName",
-                c.session_name.as_deref().unwrap_or("vaelguard-jit"),
+                c.session_name.as_deref().unwrap_or("vaelkeep-jit"),
             ),
             ("DurationSeconds", duration.as_str()),
         ];

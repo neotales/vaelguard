@@ -17,7 +17,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsConnector;
 use tower::ServiceExt;
-use vaelguard_server::{
+use vaelkeep_server::{
     LoggingSettings, Settings, app_with_handles, flush_audit_bounded, init_logging,
     load_rustls_server_config, router, run_graceful_shutdown, serve_tls_with_shutdown,
 };
@@ -143,7 +143,7 @@ async fn trusted_proxy_ip_otel_trace_and_graceful_shutdown_zeroize_kek() {
             "traceparent",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         )
-        .header("tracestate", "vendor=vaelguard")
+        .header("tracestate", "vendor=vaelkeep")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({

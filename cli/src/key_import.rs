@@ -11,9 +11,9 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
-use vaelguard_client::KeyOrCertExportFormat;
-use vaelguard_core::api::{Base64Bytes, CreateCertDto, CreateKeyDto, WireSecretBytes};
-use vaelguard_core::{
+use vaelkeep_client::KeyOrCertExportFormat;
+use vaelkeep_core::api::{Base64Bytes, CreateCertDto, CreateKeyDto, WireSecretBytes};
+use vaelkeep_core::{
     CertEncoding, KeyBytes, KeyKind, KeyUsage, KeyVisibility, SecretBytes, SshKeyAlg,
     SshPrivateKey, format_rfc3339_micros,
 };
@@ -284,7 +284,7 @@ pub fn load_certificate(
         CertEncoding::OpensshCert => (decode_openssh_cert_bytes(&raw)?, Vec::new()),
     };
 
-    let meta = vaelguard_seal::parse_cert_metadata(&raw, Some(encoding))?;
+    let meta = vaelkeep_seal::parse_cert_metadata(&raw, Some(encoding))?;
     Ok(ParsedCertificate {
         encoding,
         leaf,
@@ -613,7 +613,7 @@ fn decode_openssh_pem_armor(pem_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliE
 
 /// Canonical `KeyBody.algorithm` for a private SSH import.
 ///
-/// Mark 2 stores private SSH keys as Unified bodies, whose VGPM2 validation
+/// Mark 2 stores private SSH keys as Unified bodies, whose VKPM2 validation
 /// requires `algorithm == key_kind.as_str()` (`ed25519`, `ec-p256`, ...),
 /// not the OpenSSH wire name (`ssh-ed25519`, `ecdsa-sha2-nistp256`).
 /// RSA sizes cannot be derived from the wire name alone; keep `ssh-rsa`
@@ -981,7 +981,7 @@ fn strip_leading_zero_bytes(mut bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{decode_openssh_cert_bytes, detect_cert_encoding};
-    use vaelguard_core::CertEncoding;
+    use vaelkeep_core::CertEncoding;
 
     #[test]
     fn truncated_openssh_text_cert_is_rejected() {

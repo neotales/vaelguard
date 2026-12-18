@@ -203,7 +203,7 @@ impl<E: DbExecutor> DbDriver<E> {
 fn ephemeral(username: &str) -> Result<&str, JitError> {
     SqlIdentifier::parse(username)?;
     if username.len() != 31
-        || !username.strip_prefix("vg_jit_").is_some_and(|v| {
+        || !username.strip_prefix("vk_jit_").is_some_and(|v| {
             v.len() == 24
                 && v.bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -237,11 +237,11 @@ pub fn issue_statements(
             // PostgreSQL utility DDL cannot bind PASSWORD directly. A session-local
             // invoker function uses format(%I/%L) with bound arguments instead.
             batch.push(statement(
-                "CREATE TEMP TABLE IF NOT EXISTS vg_jit_session (unused boolean)".into(),
+                "CREATE TEMP TABLE IF NOT EXISTS vk_jit_session (unused boolean)".into(),
             ));
-            batch.push(statement("CREATE OR REPLACE FUNCTION pg_temp.vg_jit_create(n text, p text, e text) RETURNS void LANGUAGE plpgsql SECURITY INVOKER AS $vg$ BEGIN EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L VALID UNTIL %L', n, p, e); END $vg$".into()));
+            batch.push(statement("CREATE OR REPLACE FUNCTION pg_temp.vk_jit_create(n text, p text, e text) RETURNS void LANGUAGE plpgsql SECURITY INVOKER AS $vk$ BEGIN EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L VALID UNTIL %L', n, p, e); END $vk$".into()));
             batch.push(DbStatement {
-                sql: "SELECT pg_temp.vg_jit_create($1, $2, $3)".into(),
+                sql: "SELECT pg_temp.vk_jit_create($1, $2, $3)".into(),
                 parameters: vec![
                     SecretText::new(Zeroizing::new(u.into())),
                     bound_password(),
@@ -252,7 +252,7 @@ pub fn issue_statements(
                 batch.push(statement(format!("GRANT \"{}\" TO \"{u}\"", role.as_str())));
             }
             batch.push(statement(
-                "DROP FUNCTION pg_temp.vg_jit_create(text, text, text)".into(),
+                "DROP FUNCTION pg_temp.vk_jit_create(text, text, text)".into(),
             ));
         }
         TargetProvider::Mysql(c) | TargetProvider::Mariadb(c) => {
@@ -305,11 +305,11 @@ pub fn revoke_statements(
     let batch = match target.provider() {
         TargetProvider::Postgres(_) => {
             let mut sql = format!(
-                "DO $vg$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{u}') THEN "
+                "DO $vk$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{u}') THEN "
             );
             let _ = write!(
                 sql,
-                "DROP OWNED BY \"{u}\"; DROP ROLE IF EXISTS \"{u}\"; END IF; END $vg$"
+                "DROP OWNED BY \"{u}\"; DROP ROLE IF EXISTS \"{u}\"; END IF; END $vk$"
             );
             vec![statement(sql)]
         }

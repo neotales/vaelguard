@@ -76,8 +76,8 @@ only to `127.0.0.1`, passing `--log-bin-trust-function-creators=ON` to MySQL.
 Once it is ready:
 
 ```sh
-VAELGUARD_TEST_MYSQL_URL='mysql://vaelguard:vaelguard@127.0.0.1:33306/vaelguard_test?sslmode=plaintext_loopback' \
-  cargo test -p vaelguard-server --test providers mysql_live_full_vault_lifecycle -- --nocapture
+VAELKEEP_TEST_MYSQL_URL='mysql://vaelkeep:vaelkeep@127.0.0.1:33306/vaelkeep_test?sslmode=plaintext_loopback' \
+  cargo test -p vaelkeep-server --test providers mysql_live_full_vault_lifecycle -- --nocapture
 ```
 
 The test also exercises repeat boot, schema constraint metadata, sign-in,

@@ -14,12 +14,12 @@ the policy table, never identity tables. The portable extension module uses
 frozen. Persistence is in `crates/store/src/ext/access.rs`, exposed to server
 extensions through the vault pool in `ServerExt` (including split databases).
 
-`crates/migrations` (`vaelguard-migrations`) owns all Rust migrations, schema
+`crates/migrations` (`vaelkeep-migrations`) owns all Rust migrations, schema
 definitions, and dialect triggers. Stores and server modules only re-export or
 delegate to it. This consolidation preserves SQL bytes and migration identity,
 including versions, ledgers, fingerprints, and checksums.
 
-`crates/migrations/src/bootstrap.rs` defines `vg_system_bootstrap` with upstream
+`crates/migrations/src/bootstrap.rs` defines `vk_system_bootstrap` with upstream
 `neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan}`. Its plan
 compiles through `neotales_migration::Migration::from_schema_plan`, including
 an automatically generated rollback. Tests compile all seven dialects and
@@ -27,7 +27,7 @@ exercise the generated schema's constraints against SQLite. Live PostgreSQL 17
 and MySQL 8.4 tests exercise the module through the server migration registry.
 
 **This unpublished pre-alpha project does not preserve historical bootstrap SQL.**
-`vaelguard_bootstrap_module` compiles and executes a single v1 migration directly
+`vaelkeep_bootstrap_module` compiles and executes a single v1 migration directly
 with `Migration::from_schema_plan` for all seven `PORTABLE_DIALECTS`.
 There is no legacy SQL renderer or MySQL v2 foreign-key repair: upstream emits
 the enforced table-level FK in v1. The upstream compiler emits lowercase SQL,
@@ -176,7 +176,7 @@ DBAPI 0.1.2 ships `ConflictAction::DoUpdate { predicate, .. }` and
 upserts; `BinOp::IsNotDistinctFrom` / `Expr::is_not_distinct_from`; `CastType` /
 `Expr::cast`; and MSSQL `UPDATE ... OUTPUT INSERTED` plus targeted conflict
 rendering where supported. These capabilities do not mean all corresponding
-vaelguard call sites have migrated: existing raw SQL queries remain for
+vaelkeep call sites have migrated: existing raw SQL queries remain for
 historical alpha.4 stability and zero behavior drift. Advisory-lock statement
 builders remain unavailable, as do MySQL/MariaDB `UPDATE RETURNING` and
 targeted-conflict rendering.

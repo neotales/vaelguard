@@ -5,8 +5,8 @@ use super::api::{Api, read_json, required, show, text};
 use clap::ArgMatches;
 use reqwest::Method;
 use serde_json::{Value, json};
-use vaelguard::error::CliError;
-use vaelguard_access::{
+use vaelkeep::error::CliError;
+use vaelkeep_access::{
     CreatePolicyBindingRequestDto, CreatePolicyRequestDto, EvaluatePolicyRequestDto, PolicyDto,
     UpdatePolicyRequestDto,
 };

@@ -1,8 +1,8 @@
 //! Non-secret layered server configuration powered by `neotales-config`.
 //!
-//! Loads defaults -> optional TOML file (`VAELGUARD_CONFIG`) -> non-secret environment overlays,
+//! Loads defaults -> optional TOML file (`VAELKEEP_CONFIG`) -> non-secret environment overlays,
 //! validates the merged configuration fail-closed before binding, and NEVER stores secrets
-//! (`VAELGUARD_AUTH_KEY`, `VAELGUARD_VAULT_KEK`, `VAELGUARD_ADMIN_PASSWORD`, database URLs with
+//! (`VAELKEEP_AUTH_KEY`, `VAELKEEP_VAULT_KEK`, `VAELKEEP_ADMIN_PASSWORD`, database URLs with
 //! credentials, or webhook signing secrets) inside `neotales-config` snapshots.
 
 use std::net::SocketAddr;
@@ -11,15 +11,15 @@ use std::path::PathBuf;
 use neotales_config::{Builder as ConfigBuilder, TomlFile};
 use serde::{Deserialize, Serialize};
 
-use vaelguard_core::InstanceFlavor;
+use vaelkeep_core::InstanceFlavor;
 
 use crate::proxy::TrustedProxySet;
 
 /// Environment variable pointing to an optional non-secret TOML server configuration file.
-pub const CONFIG_FILE_VARIABLE: &str = "VAELGUARD_CONFIG";
+pub const CONFIG_FILE_VARIABLE: &str = "VAELKEEP_CONFIG";
 
 /// Environment variable optionally overriding the bind address (defaults to `127.0.0.1:8787`).
-pub const LISTEN_ADDR_VARIABLE: &str = "VAELGUARD_LISTEN";
+pub const LISTEN_ADDR_VARIABLE: &str = "VAELKEEP_LISTEN";
 
 /// Identity providers accepted by the server.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,9 +133,9 @@ impl AuthSettings {
         let mut value = serde_json::to_value(&*self).map_err(|_| "invalid auth settings")?;
         for (field, slot) in value.as_object_mut().ok_or("invalid auth settings")? {
             let name = if field == "mode" {
-                "VAELGUARD_AUTH_MODE".to_owned()
+                "VAELKEEP_AUTH_MODE".to_owned()
             } else {
-                format!("VAELGUARD_{}", field.to_ascii_uppercase())
+                format!("VAELKEEP_{}", field.to_ascii_uppercase())
             };
             let raw = match std::env::var(&name) {
                 Ok(raw) => raw,
@@ -261,7 +261,7 @@ pub struct TlsSettings {
 pub struct LoggingSettings {
     /// Log format: `"pretty"` or `"json"`.
     pub format: String,
-    /// Filter level directive (e.g. `"info"`, `"vaelguard_server=debug,warn"`).
+    /// Filter level directive (e.g. `"info"`, `"vaelkeep_server=debug,warn"`).
     pub level: String,
 }
 
@@ -274,7 +274,7 @@ impl Default for LoggingSettings {
     }
 }
 
-/// Explicitly configured external secret backend behind `vg://` proxy/sync.
+/// Explicitly configured external secret backend behind `vk://` proxy/sync.
 ///
 /// Only configured backends are reachable; requests can NEVER specify arbitrary network URLs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,7 +396,7 @@ pub struct ServerConfig {
     pub tls: TlsSettings,
     /// Structured logging settings.
     pub logging: LoggingSettings,
-    /// Explicitly allowlisted external secret backends behind `vg://`.
+    /// Explicitly allowlisted external secret backends behind `vk://`.
     pub backends: Vec<ExternalBackendSettings>,
     /// Outbound agent credential-injection HTTP proxy configuration.
     pub agent_proxy: AgentProxySettings,
@@ -453,7 +453,7 @@ impl ServerConfig {
         }
     }
 
-    /// Load non-secret configuration from optional TOML (`VAELGUARD_CONFIG` or `path`) via
+    /// Load non-secret configuration from optional TOML (`VAELKEEP_CONFIG` or `path`) via
     /// `neotales-config`, applying safe non-secret environment overlays and validating fail-closed.
     ///
     /// # Errors
@@ -472,25 +472,25 @@ impl ServerConfig {
             });
 
         let mut cfg = if let Some(path) = file_path {
-            builder = builder.toml_file("vaelguard-toml", TomlFile::new(path));
+            builder = builder.toml_file("vaelkeep-toml", TomlFile::new(path));
             let snapshot = builder
                 .build()
-                .map_err(|e| format!("failed to load VAELGUARD_CONFIG: {e}"))?;
+                .map_err(|e| format!("failed to load VAELKEEP_CONFIG: {e}"))?;
             // Typed explicit-flavor detection mirroring the load below:
-            // nested `[vaelguard]` table wins when present, else top level.
-            let flavor_explicit_toml = match snapshot.get::<InstanceFlavorProbe>("vaelguard") {
+            // nested `[vaelkeep]` table wins when present, else top level.
+            let flavor_explicit_toml = match snapshot.get::<InstanceFlavorProbe>("vaelkeep") {
                 Ok(probe) => probe.instance_flavor.is_some(),
                 Err(_) => snapshot
                     .load::<InstanceFlavorProbe>()
                     .is_ok_and(|probe| probe.instance_flavor.is_some()),
             };
-            // Support either top-level keys or nested `[vaelguard]` table.
-            let mut loaded = if let Ok(nested) = snapshot.get::<Self>("vaelguard") {
+            // Support either top-level keys or nested `[vaelkeep]` table.
+            let mut loaded = if let Ok(nested) = snapshot.get::<Self>("vaelkeep") {
                 nested
             } else {
                 snapshot
                     .load::<Self>()
-                    .map_err(|e| format!("invalid VAELGUARD_CONFIG schema: {e}"))?
+                    .map_err(|e| format!("invalid VAELKEEP_CONFIG schema: {e}"))?
             };
             if flavor_explicit_toml {
                 loaded.instance_flavor_explicit = true;
@@ -507,24 +507,24 @@ impl ServerConfig {
                 trimmed.clone_into(&mut cfg.listen_addr);
             }
         }
-        if let Ok(val) = std::env::var("VAELGUARD_AUTO_LOCK_SECS")
+        if let Ok(val) = std::env::var("VAELKEEP_AUTO_LOCK_SECS")
             && !val.trim().is_empty()
         {
             cfg.auto_lock_secs = val
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| "VAELGUARD_AUTO_LOCK_SECS must be an unsigned integer".to_owned())?;
+                .map_err(|_| "VAELKEEP_AUTO_LOCK_SECS must be an unsigned integer".to_owned())?;
         }
 
-        if let Ok(val) = std::env::var("VAELGUARD_INSTANCE_FLAVOR")
+        if let Ok(val) = std::env::var("VAELKEEP_INSTANCE_FLAVOR")
             && !val.trim().is_empty()
         {
             cfg.instance_flavor = InstanceFlavor::parse(val.trim()).map_err(|_| {
-                "VAELGUARD_INSTANCE_FLAVOR must be 'user', 'family', or 'business'".to_owned()
+                "VAELKEEP_INSTANCE_FLAVOR must be 'user', 'family', or 'business'".to_owned()
             })?;
             cfg.instance_flavor_explicit = true;
         }
-        if let Ok(val) = std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED")
+        if let Ok(val) = std::env::var("VAELKEEP_CERT_KEY_UI_ENABLED")
             && !val.trim().is_empty()
         {
             cfg.cert_key_ui_enabled = Some(parse_bool_env(&val)?);
@@ -599,7 +599,7 @@ impl ServerConfig {
         }
 
         for backend in &self.backends {
-            if vaelguard_core::VaultSlug::parse(&backend.name).is_err() {
+            if vaelkeep_core::VaultSlug::parse(&backend.name).is_err() {
                 return Err("external backend name must be a valid lowercase slug".to_owned());
             }
             if !matches!(
@@ -622,7 +622,7 @@ impl ServerConfig {
                 .flatten()
             {
                 validate_outbound_url(url, "backend endpoint")?;
-                vaelguard_remote::object_store::validate_url(url, backend.allow_http_loopback)
+                vaelkeep_remote::object_store::validate_url(url, backend.allow_http_loopback)
                     .map_err(|_| "invalid backend endpoint")?;
             }
             for name in [
@@ -651,7 +651,7 @@ fn parse_bool_env(val: &str) -> Result<bool, String> {
     match val.trim().to_ascii_lowercase().as_str() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
-        _ => Err("VAELGUARD_CERT_KEY_UI_ENABLED must be 'true' or 'false'".to_owned()),
+        _ => Err("VAELKEEP_CERT_KEY_UI_ENABLED must be 'true' or 'false'".to_owned()),
     }
 }
 
@@ -724,7 +724,7 @@ mod tests {
     #[test]
     fn loads_toml_config_and_rejects_bad_urls_or_missing_tls() {
         let dir = canonical_tempdir().expect("tempdir");
-        let path = dir.path().join("vaelguard.toml");
+        let path = dir.path().join("vaelkeep.toml");
         std::fs::write(
             &path,
             r#"

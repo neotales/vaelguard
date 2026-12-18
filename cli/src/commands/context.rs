@@ -1,20 +1,20 @@
-//! Zero-typing `.vgdb` initialization, context switching (`use`), and multi-DB profile management (`db`).
+//! Zero-typing `.vkdb` initialization, context switching (`use`), and multi-DB profile management (`db`).
 
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::ensure_existing_local_db_file;
-use vaelguard_client::{
-    ClientError, DbProfile, DetectedContainer, InitVgdbOptions, LocalVaultClient,
-    OsKeyringProvider as _, SystemKeyringProvider, VgdbContainerMode, default_vgdb_path,
-    read_vgdb1_header_unverified, save_config, sniff_container_format,
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::ensure_existing_local_db_file;
+use vaelkeep_client::{
+    ClientError, DbProfile, DetectedContainer, InitVkdbOptions, LocalVaultClient,
+    OsKeyringProvider as _, SystemKeyringProvider, VkdbContainerMode, default_vkdb_path,
+    read_vkdb1_header_unverified, save_config, sniff_container_format,
     store_unlock_password_in_keyring, validate_config_path,
 };
-use vaelguard_core::{Id, SecretBytes, VaultSlug};
-use vaelguard_seal::{LocalPasswordParams, Vgdb1CipherSuite};
+use vaelkeep_core::{Id, SecretBytes, VaultSlug};
+use vaelkeep_seal::{LocalPasswordParams, Vkdb1CipherSuite};
 
 use crate::commands::{
     SlotOverride, archive_merge, ensure_local_only, load_config_strict, open_local,
@@ -33,7 +33,7 @@ struct InitOut {
     slot_id: Option<Id>,
     slot_label: String,
     keyring_cached: bool,
-    is_vgdb1: bool,
+    is_vkdb1: bool,
     fips_mode: bool,
 }
 
@@ -53,7 +53,7 @@ struct DbProfileOut {
     active: bool,
     default_vault: Option<String>,
     litestream: bool,
-    is_vgdb1: bool,
+    is_vkdb1: bool,
     fips_mode: bool,
 }
 
@@ -66,11 +66,11 @@ struct DbBackupOut {
 #[derive(Serialize)]
 struct DbSealOut {
     db_path: String,
-    is_vgdb1: bool,
+    is_vkdb1: bool,
     fips_mode: bool,
 }
 
-/// Handle `vaelguard init [FILE.vgdb]`.
+/// Handle `vaelkeep init [FILE.vkdb]`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "init")?;
@@ -81,7 +81,7 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     {
         p.clone()
     } else {
-        default_vgdb_path()?
+        default_vkdb_path()?
     };
     validate_config_path(&db_path)?;
 
@@ -110,7 +110,7 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     let fips = root.get_flag("fips");
     let plain_sqlite = args.get_flag("plain-sqlite");
     let litestream = root.get_flag("litestream");
-    let suite_opt = parse_vgdb1_suite(args.get_one::<u8>("suite").copied())?;
+    let suite_opt = parse_vkdb1_suite(args.get_one::<u8>("suite").copied())?;
 
     if fips && plain_sqlite {
         return Err(CliError::Client(ClientError::FipsDisallowed(
@@ -124,13 +124,13 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
     if litestream && !plain_sqlite {
         return Err(CliError::InvalidArgs(
-            "--litestream requires --plain-sqlite (incompatible with VGDB1 encrypted containers)"
+            "--litestream requires --plain-sqlite (incompatible with VKDB1 encrypted containers)"
                 .to_owned(),
         ));
     }
     if plain_sqlite && suite_opt.is_some() {
         return Err(CliError::InvalidArgs(
-            "--suite applies to VGDB1 containers only, not --plain-sqlite".to_owned(),
+            "--suite applies to VKDB1 containers only, not --plain-sqlite".to_owned(),
         ));
     }
 
@@ -155,9 +155,9 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
                 .to_owned(),
         ));
     }
-    if fips && suite_opt == Some(Vgdb1CipherSuite::XChaCha20Poly1305) {
+    if fips && suite_opt == Some(Vkdb1CipherSuite::XChaCha20Poly1305) {
         return Err(CliError::Client(ClientError::FipsDisallowed(
-            "VGDB1 Suite 1 (XChaCha20-Poly1305) is disallowed in FIPS mode",
+            "VKDB1 Suite 1 (XChaCha20-Poly1305) is disallowed in FIPS mode",
         )));
     }
 
@@ -203,25 +203,25 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
 
     let container = if fips {
-        VgdbContainerMode::Vgdb1Fips
+        VkdbContainerMode::Vkdb1Fips
     } else if plain_sqlite {
-        VgdbContainerMode::PlainSqlite
+        VkdbContainerMode::PlainSqlite
     } else {
-        VgdbContainerMode::Vgdb1Default
+        VkdbContainerMode::Vkdb1Default
     };
 
     let existed_before = db_path.exists();
     let inputs: Vec<_> = owned.iter().map(OwnedFactor::as_input).collect();
-    let client = LocalVaultClient::init_vgdb_with_options(
+    let client = LocalVaultClient::init_vkdb_with_options(
         &db_path,
         trimmed_label,
         &inputs,
         LocalPasswordParams::default(),
-        InitVgdbOptions {
+        InitVkdbOptions {
             container,
             cipher_suite: suite_opt,
             litestream_managed: litestream,
-            ..InitVgdbOptions::default()
+            ..InitVkdbOptions::default()
         },
     )
     .await?;
@@ -267,7 +267,7 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         slot_id: client.active_slot_id(),
         slot_label: trimmed_label.to_owned(),
         keyring_cached,
-        is_vgdb1: client.is_vgdb1_container(),
+        is_vkdb1: client.is_vkdb1_container(),
         fips_mode: client.is_fips_mode(),
     };
     emit(json, &out, |v| {
@@ -278,17 +278,17 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             v.active_vault,
             v.slot_id
                 .map_or_else(|| "n/a".to_owned(), |id| id.to_string()),
-            if v.is_vgdb1 { "vgdb1" } else { "sqlite" },
+            if v.is_vkdb1 { "vkdb1" } else { "sqlite" },
             if v.fips_mode { ", fips=true" } else { "" }
         );
     })
 }
 
-/// Handle `vaelguard use <alias-or-vgdb-path> [vault]`.
+/// Handle `vaelkeep use <alias-or-vkdb-path> [vault]`.
 pub fn handle_use(args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = args
         .get_one::<String>("target")
-        .ok_or_else(|| CliError::InvalidArgs("target alias or .vgdb path required".to_owned()))?;
+        .ok_or_else(|| CliError::InvalidArgs("target alias or .vkdb path required".to_owned()))?;
     let vault_opt = args.get_one::<String>("target-vault");
     if let Some(v) = vault_opt {
         VaultSlug::parse(v)?;
@@ -357,7 +357,7 @@ pub fn handle_use(args: &ArgMatches, json: bool) -> Result<(), CliError> {
     })
 }
 
-/// Handle `vaelguard db <subcommand>`.
+/// Handle `vaelkeep db <subcommand>`.
 pub async fn handle_db(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("ls", _)) => handle_db_ls(json),
@@ -373,8 +373,8 @@ pub async fn handle_db(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Resul
 
 fn inspect_db_format(path: &Path) -> (bool, bool) {
     match sniff_container_format(path) {
-        Ok(DetectedContainer::Vgdb1) => {
-            let fips = read_vgdb1_header_unverified(path).is_ok_and(|h| h.fips_mode());
+        Ok(DetectedContainer::Vkdb1) => {
+            let fips = read_vkdb1_header_unverified(path).is_ok_and(|h| h.fips_mode());
             (true, fips)
         }
         _ => (false, false),
@@ -387,14 +387,14 @@ fn handle_db_ls(json: bool) -> Result<(), CliError> {
         .databases
         .iter()
         .map(|(alias, prof)| {
-            let (is_vgdb1, fips_mode) = inspect_db_format(&prof.path);
+            let (is_vkdb1, fips_mode) = inspect_db_format(&prof.path);
             DbProfileOut {
                 alias: alias.clone(),
                 path: prof.path.display().to_string(),
                 active: cfg.active_db.as_deref() == Some(alias.as_str()),
                 default_vault: prof.default_vault.clone(),
                 litestream: prof.litestream,
-                is_vgdb1,
+                is_vkdb1,
                 fips_mode,
             }
         })
@@ -402,7 +402,7 @@ fn handle_db_ls(json: bool) -> Result<(), CliError> {
     emit(json, &out, |list| {
         for d in list {
             let marker = if d.active { "*" } else { " " };
-            let fmt = if d.is_vgdb1 { "vgdb1" } else { "sqlite" };
+            let fmt = if d.is_vkdb1 { "vkdb1" } else { "sqlite" };
             let fips_tag = if d.fips_mode { " [FIPS]" } else { "" };
             println!(
                 "{marker} {}\t{}\tvault={}\tformat={fmt}{fips_tag}",
@@ -432,7 +432,7 @@ fn handle_db_add(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(),
 
     let (cfg_path, mut cfg) = load_config_strict()?;
     let litestream = root.get_flag("litestream");
-    let (is_vgdb1, fips_mode) = inspect_db_format(path);
+    let (is_vkdb1, fips_mode) = inspect_db_format(path);
     cfg.databases.insert(
         alias.clone(),
         DbProfile {
@@ -449,7 +449,7 @@ fn handle_db_add(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(),
         active: cfg.active_db.as_deref() == Some(alias.as_str()),
         default_vault,
         litestream,
-        is_vgdb1,
+        is_vkdb1,
         fips_mode,
     };
     emit(json, &out, |d| {
@@ -553,10 +553,10 @@ async fn handle_db_seal(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     validate_config_path(&db_path)?;
 
     let fips = root.get_flag("fips");
-    let suite_opt = parse_vgdb1_suite(args.get_one::<u8>("suite").copied())?;
-    if fips && suite_opt == Some(Vgdb1CipherSuite::XChaCha20Poly1305) {
+    let suite_opt = parse_vkdb1_suite(args.get_one::<u8>("suite").copied())?;
+    if fips && suite_opt == Some(Vkdb1CipherSuite::XChaCha20Poly1305) {
         return Err(CliError::Client(ClientError::FipsDisallowed(
-            "VGDB1 Suite 1 (XChaCha20-Poly1305) is disallowed in FIPS mode",
+            "VKDB1 Suite 1 (XChaCha20-Poly1305) is disallowed in FIPS mode",
         )));
     }
     if cfg_litestream {
@@ -573,7 +573,7 @@ async fn handle_db_seal(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let slot_id = parse_first_slot_id(root)?;
     let owned = collect_unlock_factors(root, true, false, &UnlockPasswordOverride::UseGlobalFlags)?;
     let inputs: Vec<_> = owned.iter().map(OwnedFactor::as_input).collect();
-    let mut client = LocalVaultClient::seal_plaintext_vgdb_with_options(
+    let mut client = LocalVaultClient::seal_plaintext_vkdb_with_options(
         &db_path,
         slot_id,
         &inputs,
@@ -584,21 +584,21 @@ async fn handle_db_seal(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     .await?;
     let out = DbSealOut {
         db_path: db_path.display().to_string(),
-        is_vgdb1: client.is_vgdb1_container(),
+        is_vkdb1: client.is_vkdb1_container(),
         fips_mode: client.is_fips_mode(),
     };
     client.lock();
     emit(json, &out, |v| {
-        println!("Sealed {} as VGDB1 (fips_mode={})", v.db_path, v.fips_mode);
+        println!("Sealed {} as VKDB1 (fips_mode={})", v.db_path, v.fips_mode);
     })
 }
 
-fn parse_vgdb1_suite(raw: Option<u8>) -> Result<Option<Vgdb1CipherSuite>, CliError> {
+fn parse_vkdb1_suite(raw: Option<u8>) -> Result<Option<Vkdb1CipherSuite>, CliError> {
     match raw {
         None => Ok(None),
-        Some(1) => Ok(Some(Vgdb1CipherSuite::XChaCha20Poly1305)),
-        Some(2) => Ok(Some(Vgdb1CipherSuite::Aes256CtrHmacSha256)),
-        Some(3) => Ok(Some(Vgdb1CipherSuite::Aes256Gcm)),
+        Some(1) => Ok(Some(Vkdb1CipherSuite::XChaCha20Poly1305)),
+        Some(2) => Ok(Some(Vkdb1CipherSuite::Aes256CtrHmacSha256)),
+        Some(3) => Ok(Some(Vkdb1CipherSuite::Aes256Gcm)),
         Some(other) => Err(CliError::InvalidArgs(format!(
             "invalid --suite '{other}'; expected 1, 2, or 3"
         ))),

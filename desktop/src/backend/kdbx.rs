@@ -1,18 +1,18 @@
-//! Bounded KeePass transfer through the shared `vaelguard-import-kdbx`
+//! Bounded KeePass transfer through the shared `vaelkeep-import-kdbx`
 //! adapter mapped to Mark 2 templates + strict `key=value` tags.
 //! Credentials never enter view caches and are dropped after use.
 
 use std::path::Path;
 
-use vaelguard_client::ClientError;
-use vaelguard_core::api::{
+use vaelkeep_client::ClientError;
+use vaelkeep_core::api::{
     CreateSecretDto, SecretFieldDto, SecretTagDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldKey, FieldStorage, FieldTypeHint, SecretBytes, SecretKey, SecretText, Timestamp,
     format_rfc3339_micros,
 };
-use vaelguard_import_kdbx::{
+use vaelkeep_import_kdbx::{
     KdbxAttachment as KdbxAttachmentData, KdbxBundle, KdbxCredentialsInput, KdbxCustomField,
     KdbxEntry, KdbxFieldValue, KdbxGroup, KdbxOtpKind, MAX_KDBX_INPUT_BYTES,
     SecretBytes as KdbxSecretBytes, SecretText as KdbxSecretText, export_bytes, import_bytes,
@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 
 use super::{BackendMode, DesktopBackend, read_bounded_zeroizing};
 
-fn adapter_error(_: vaelguard_import_kdbx::KdbxImportError) -> ClientError {
+fn adapter_error(_: vaelkeep_import_kdbx::KdbxImportError) -> ClientError {
     ClientError::InvalidInput(
         "KeePass operation failed: check credentials, file format, and size limits",
     )
@@ -174,7 +174,7 @@ impl DesktopBackend {
                 .as_ref()
                 .map(|n| KdbxSecretText::new(n.as_str()));
             for field in &revealed.fields {
-                if field.field_key == "vaelguard.secret" {
+                if field.field_key == "vaelkeep.secret" {
                     return Err(ClientError::InvalidInput(
                         "KeePass custom field name conflicts with the secret extension",
                     ));
@@ -235,7 +235,7 @@ impl DesktopBackend {
 
 async fn plan_group(
     backend: &DesktopBackend,
-    local: &vaelguard_client::LocalVaultClient,
+    local: &vaelkeep_client::LocalVaultClient,
     group: &KdbxGroup,
     ancestors: &mut Vec<String>,
     out: &mut Vec<PlannedImport>,
@@ -245,7 +245,7 @@ async fn plan_group(
             "KeePass group notes and tags are not supported; use native backup",
         ));
     }
-    if ancestors.len() > vaelguard_core::MAX_GROUP_DEPTH {
+    if ancestors.len() > vaelkeep_core::MAX_GROUP_DEPTH {
         return Err(ClientError::InvalidInput(
             "KeePass group hierarchy exceeds eight levels",
         ));
@@ -297,7 +297,7 @@ async fn plan_group(
 
         let mut fields: Vec<SecretFieldDto> = Vec::new();
         for f in &entry.custom_fields {
-            if f.key == "vaelguard.secret" {
+            if f.key == "vaelkeep.secret" {
                 continue;
             }
             let Some(key) = normalize_field_key(&f.key) else {
@@ -331,7 +331,7 @@ async fn plan_group(
                     });
                 }
                 None => {
-                    vaelguard_core::validate_field_value(FieldTypeHint::Text, text, false)
+                    vaelkeep_core::validate_field_value(FieldTypeHint::Text, text, false)
                         .map_err(|_| ClientError::InvalidInput("KeePass field value is invalid"))?;
                     fields.push(SecretFieldDto {
                         field_id: None,
@@ -389,7 +389,7 @@ async fn plan_group(
 
         let mut attachments: Vec<(String, SecretBytes)> = Vec::new();
         for a in &entry.attachments {
-            vaelguard_core::AttachmentKey::parse(&a.name)
+            vaelkeep_core::AttachmentKey::parse(&a.name)
                 .map_err(|_| ClientError::InvalidInput("KeePass attachment name is invalid"))?;
             attachments.push((a.name.clone(), SecretBytes::from_slice(a.bytes.expose())));
         }
@@ -454,7 +454,7 @@ fn write_new_export(destination: &Path, bytes: &[u8]) -> Result<(), ClientError>
             ));
         }
     }
-    let staging = parent.join(format!(".vaelguard-kdbx-{}", uuid::Uuid::now_v7()));
+    let staging = parent.join(format!(".vaelkeep-kdbx-{}", uuid::Uuid::now_v7()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

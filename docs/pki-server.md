@@ -59,7 +59,7 @@ Migration 4 owns seven new tables on `vault_schema_history`; schema version is
 6 and minimum reader remains 3. Migrations 1–3 are unchanged. All relationships
 are tenant-composite and none references identity tables.
 
-Private CA keys are VG01 envelopes bound to tenant, CA UUID, and purpose
+Private CA keys are VK01 envelopes bound to tenant, CA UUID, and purpose
 (`pki` or `ssh-ca`). Unlock/startup authenticate existing CA envelopes, even
 without any legacy vault key slots. `FIPS_MODE` restricts creation and signing
 to P-256; only explicit `0` or `false` disables a present switch.

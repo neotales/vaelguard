@@ -6,8 +6,8 @@ use clap::ArgMatches;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vaelguard::error::CliError;
-use vaelguard_core::api::WireSecretText;
+use vaelkeep::error::CliError;
+use vaelkeep_core::api::WireSecretText;
 
 #[derive(Serialize, Deserialize)]
 struct Issued {

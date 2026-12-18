@@ -127,13 +127,13 @@ export function parseFlags(argv: readonly string[] = process.argv.slice(2)): Par
 	return { flags, values, positionals };
 }
 
-/** Return true when `--offline` is passed or `VAELGUARD_OFFLINE` is `1`/`true`. */
+/** Return true when `--offline` is passed or `VAELKEEP_OFFLINE` is `1`/`true`. */
 export function hasOfflineFlag(parsed?: ParsedFlags): boolean {
 	if (parsed?.flags.has('--offline')) {
 		return true;
 	}
-	const raw = typeof process.env.VAELGUARD_OFFLINE === 'string'
-		? process.env.VAELGUARD_OFFLINE.trim().toLowerCase()
+	const raw = typeof process.env.VAELKEEP_OFFLINE === 'string'
+		? process.env.VAELKEEP_OFFLINE.trim().toLowerCase()
 		: '';
 	return raw === '1' || raw === 'true';
 }

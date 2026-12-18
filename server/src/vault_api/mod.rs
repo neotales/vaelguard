@@ -2,7 +2,7 @@
 //!
 //! Phase 3A mounts the Wave-1 modules; Phase 3B-1 adds the Mark 2 secret,
 //! field/attachment/version, cert/key, and template modules; Phase 3B-2 adds
-//! member shares/grants, `vg://` resolve/search/agent/backend routes, and the
+//! member shares/grants, `vk://` resolve/search/agent/backend routes, and the
 //! Mark 2 KDBX transfer endpoints.
 
 #![allow(unused_imports, clippy::result_large_err)]
@@ -111,7 +111,7 @@ async fn require_system_admin_middleware(
     let is_admin = caller.is_admin
         || matches!(
             caller.member_role,
-            Some(vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin)
+            Some(vaelkeep_core::MemberRole::Owner | vaelkeep_core::MemberRole::Admin)
         );
     if !is_admin {
         let path = request.uri().path();
@@ -250,7 +250,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/audit/verify", get(verify_audit_chain))
         .merge(system_admin_router)
         .merge(vaults_router)
-        // `POST /vg/resolve` sits outside `require_unlocked_middleware` so
+        // `POST /vk/resolve` sits outside `require_unlocked_middleware` so
         // non-KDBX remote mounts resolve while locked; native/DB-KDBX paths
         // check `require_unlocked_kek` in-handler.
         .merge(resolve_search::resolve_router())

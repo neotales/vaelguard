@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Write as _};
 
-use vaelguard_core::SecretText;
+use vaelkeep_core::SecretText;
 use zeroize::Zeroizing;
 
 use crate::error::SealError;

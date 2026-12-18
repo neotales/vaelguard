@@ -11,8 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use vaelguard_core::api::{ListTemplatesResponseDto, TemplateDto};
-use vaelguard_core::{
+use vaelkeep_core::api::{ListTemplatesResponseDto, TemplateDto};
+use vaelkeep_core::{
     AuditOutcome, BUILTIN_SECRET_TYPES, MemberRole, StoreError, TemplateState, VaultStore,
     validate_template_manifest,
 };
@@ -112,7 +112,7 @@ pub(super) async fn list_templates_handler(
         .await
     {
         Ok(t) => t,
-        Err(StoreError::Unsupported) => vaelguard_core::builtin_templates()
+        Err(StoreError::Unsupported) => vaelkeep_core::builtin_templates()
             .into_iter()
             .filter(|t| include_retired || t.state == TemplateState::Published)
             .collect(),
@@ -151,7 +151,7 @@ pub(super) async fn get_template_handler(
     let manifest = match state.vault_store.get_template(&secret_type, revision).await {
         Ok(m) => m,
         Err(StoreError::NotFound) => {
-            match vaelguard_core::builtin_templates()
+            match vaelkeep_core::builtin_templates()
                 .into_iter()
                 .find(|t| t.secret_type == secret_type && t.revision == revision)
             {
@@ -260,7 +260,7 @@ pub(super) async fn retire_template_handler(
     {
         Ok(m) => m,
         Err(StoreError::NotFound) => {
-            match vaelguard_core::builtin_templates()
+            match vaelkeep_core::builtin_templates()
                 .into_iter()
                 .find(|t| t.secret_type == secret_type && t.revision == req.revision)
             {

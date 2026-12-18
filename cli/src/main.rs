@@ -1,4 +1,4 @@
-//! `vaelguard` CLI binary entry point.
+//! `vaelkeep` CLI binary entry point.
 
 #![forbid(unsafe_code)]
 
@@ -8,8 +8,8 @@ mod output;
 
 use std::process::ExitCode;
 
-use vaelguard::cli::parse_cli_from;
-use vaelguard::error::CliError;
+use vaelkeep::cli::parse_cli_from;
+use vaelkeep::error::CliError;
 
 #[tokio::main]
 #[allow(clippy::large_futures)]

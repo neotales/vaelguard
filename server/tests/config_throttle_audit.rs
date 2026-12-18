@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use vaelguard_server::{RateLimitSettings, ServerConfig, Settings, app_with};
+use vaelkeep_server::{RateLimitSettings, ServerConfig, Settings, app_with};
 
 async fn body_json(resp: axum::response::Response) -> Value {
     let bytes = resp
@@ -25,7 +25,7 @@ async fn body_json(resp: axum::response::Response) -> Value {
 #[test]
 fn server_config_loads_toml_and_validates_fail_closed() {
     let tmp = canonical_tempdir().expect("tempdir");
-    let cfg_path = tmp.path().join("vaelguard.toml");
+    let cfg_path = tmp.path().join("vaelkeep.toml");
     std::fs::write(
         &cfg_path,
         r#"
@@ -47,7 +47,7 @@ min_log_severity = "warn"
 
 [[alerts.webhooks]]
 name = "siem"
-url = "https://alerts.example.com/vaelguard"
+url = "https://alerts.example.com/vaelkeep"
 min_severity = "critical"
 timeout_secs = 5
 "#,

@@ -1,9 +1,9 @@
 //! Laravel Rust [`DbModel`] projections over `neotales-dbapi` (`FromRow` / `Table`) for
-//! `vaelguard-server` identity, bootstrap, and vault metadata tables.
+//! `vaelkeep-server` identity, bootstrap, and vault metadata tables.
 
 use neotales_dbapi::{DbError, ErrorKind, FromRow, Pool, Row, Value};
 use serde::{Deserialize, Serialize};
-use vaelguard_core::Id;
+use vaelkeep_core::Id;
 use vaelx_laravel_auth::models::id_query_value;
 use vaelx_laravel_dbapi::{DbModel, Table};
 
@@ -84,9 +84,9 @@ impl VaelPermissionModel {
     }
 }
 
-/// Laravel [`DbModel`] projection for the singleton `vg_system_bootstrap` row.
+/// Laravel [`DbModel`] projection for the singleton `vk_system_bootstrap` row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Table)]
-#[db(table = "vg_system_bootstrap")]
+#[db(table = "vk_system_bootstrap")]
 pub struct VaultBootstrapModel {
     /// Singleton key (`1`).
     #[db(primary_key)]
@@ -109,7 +109,7 @@ impl FromRow for VaultBootstrapModel {
 
 impl DbModel for VaultBootstrapModel {
     type Key = i64;
-    const TABLE: &'static str = "vg_system_bootstrap";
+    const TABLE: &'static str = "vk_system_bootstrap";
     const PRIMARY_KEY: &'static str = "singleton";
 
     fn primary_key(&self) -> &Self::Key {

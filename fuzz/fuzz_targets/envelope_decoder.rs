@@ -1,12 +1,12 @@
-//! Fuzz `VG01` envelope header parsing, pre-KDF DoS bounds, X25519/double-layer envelopes, and AEAD open/tamper rejection.
+//! Fuzz `VK01` envelope header parsing, pre-KDF DoS bounds, X25519/double-layer envelopes, and AEAD open/tamper rejection.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{Id, KeyBytes, SecretBytes};
-use vaelguard_seal::{
+use vaelkeep_core::{Id, KeyBytes, SecretBytes};
+use vaelkeep_seal::{
     AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, MAX_DECODED_INNER_BYTES,
-    OpenLimits, SealConfig, VgEnvelope, WriteKdfConfig, parse_header,
+    OpenLimits, SealConfig, VkEnvelope, WriteKdfConfig, parse_header,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -82,7 +82,7 @@ fuzz_target!(|data: &[u8]| {
     ];
     let _ = ContextAad::from_raw(data.to_vec());
     for context_aad in &aads {
-        let _ = VgEnvelope::open(
+        let _ = VkEnvelope::open(
             KeyMaterial::Symmetric(&key),
             KeyKind::SymmetricKey,
             &limits,
@@ -92,42 +92,42 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Arbitrary byte inputs must never panic or succeed with forged authentication.
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::Symmetric(&key),
         KeyKind::SymmetricKey,
         &limits,
         &aad,
         data,
     );
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::Symmetric(&key),
         KeyKind::SymmetricKey,
         &att_limits,
         &aad,
         data,
     );
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::Symmetric(&key),
         KeyKind::SymmetricKey,
         &outer_att_limits,
         &aad,
         data,
     );
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::Passphrase(&pw),
         KeyKind::Passphrase,
         &limits,
         &aad,
         data,
     );
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::Passphrase(&pw),
         KeyKind::Passphrase,
         &backup_limits,
         &aad,
         data,
     );
-    let _ = VgEnvelope::open(
+    let _ = VkEnvelope::open(
         KeyMaterial::X25519RecipientSk(&x_sk),
         KeyKind::X25519,
         &limits,
@@ -143,14 +143,14 @@ fuzz_target!(|data: &[u8]| {
         } else {
             CipherId::Aes256Gcm
         };
-        if let Ok(mut sealed) = VgEnvelope::seal(
+        if let Ok(mut sealed) = VkEnvelope::seal(
             &cfg,
             KeyMaterial::Symmetric(&key),
             &HeaderExt::default(),
             &aad,
             data,
         ) {
-            let opened = VgEnvelope::open(
+            let opened = VkEnvelope::open(
                 KeyMaterial::Symmetric(&key),
                 KeyKind::SymmetricKey,
                 &limits,
@@ -176,7 +176,7 @@ fuzz_target!(|data: &[u8]| {
             let swapped_outer_aad =
                 ContextAad::outer_secret_value(tid, vid, iid, ver_id, dek_id, 2, outer_dek_id, 1)
                     .expect("swapped outer Mark 2 AAD");
-            let outer = VgEnvelope::seal_outer_envelope(
+            let outer = VkEnvelope::seal_outer_envelope(
                 &SealConfig::outer_default(),
                 &outer_key,
                 &HeaderExt::default(),
@@ -184,7 +184,7 @@ fuzz_target!(|data: &[u8]| {
                 &sealed,
             )
             .expect("outer seals valid inner");
-            let (_, unwrapped_inner) = VgEnvelope::open(
+            let (_, unwrapped_inner) = VkEnvelope::open(
                 KeyMaterial::Symmetric(&outer_key),
                 KeyKind::SymmetricKey,
                 &OpenLimits::for_outer(),
@@ -194,7 +194,7 @@ fuzz_target!(|data: &[u8]| {
             .expect("outer opens cleanly");
             assert_eq!(unwrapped_inner.expose(), sealed.as_slice());
 
-            let outer_att = VgEnvelope::seal_outer_envelope(
+            let outer_att = VkEnvelope::seal_outer_envelope(
                 &SealConfig::outer_attachment_default(),
                 &outer_key,
                 &HeaderExt::default(),
@@ -202,7 +202,7 @@ fuzz_target!(|data: &[u8]| {
                 &sealed,
             )
             .expect("outer_attachment seals valid inner");
-            let (_, unwrapped_att) = VgEnvelope::open(
+            let (_, unwrapped_att) = VkEnvelope::open(
                 KeyMaterial::Symmetric(&outer_key),
                 KeyKind::SymmetricKey,
                 &outer_att_limits,
@@ -212,7 +212,7 @@ fuzz_target!(|data: &[u8]| {
             .expect("outer_attachment opens cleanly");
             assert_eq!(unwrapped_att.expose(), sealed.as_slice());
             assert!(
-                VgEnvelope::open(
+                VkEnvelope::open(
                     KeyMaterial::Symmetric(&outer_key),
                     KeyKind::SymmetricKey,
                     &OpenLimits::for_outer(),
@@ -226,7 +226,7 @@ fuzz_target!(|data: &[u8]| {
             let idx = usize::from(data[0]) % sealed.len();
             sealed[idx] ^= 1 << (data[0] & 7);
             assert!(
-                VgEnvelope::open(
+                VkEnvelope::open(
                     KeyMaterial::Symmetric(&key),
                     KeyKind::SymmetricKey,
                     &limits,
@@ -238,14 +238,14 @@ fuzz_target!(|data: &[u8]| {
         }
 
         // X25519 seal/open round-trip.
-        if let Ok(x_sealed) = VgEnvelope::seal(
+        if let Ok(x_sealed) = VkEnvelope::seal(
             &SealConfig::x25519_default(),
             KeyMaterial::X25519RecipientPub(&x_pub),
             &HeaderExt::default(),
             &aad,
             data,
         ) {
-            let opened = VgEnvelope::open(
+            let opened = VkEnvelope::open(
                 KeyMaterial::X25519RecipientSk(&x_sk),
                 KeyKind::X25519,
                 &limits,
@@ -267,14 +267,14 @@ fuzz_target!(|data: &[u8]| {
                 salt_len: 16,
             };
             fast_cfg.max_plaintext_len = MAX_DECODED_INNER_BYTES;
-            if let Ok(pw_sealed) = VgEnvelope::seal(
+            if let Ok(pw_sealed) = VkEnvelope::seal(
                 &fast_cfg,
                 KeyMaterial::Passphrase(&pw),
                 &HeaderExt::default(),
                 &aad,
                 data,
             ) {
-                let opened = VgEnvelope::open(
+                let opened = VkEnvelope::open(
                     KeyMaterial::Passphrase(&pw),
                     KeyKind::Passphrase,
                     &limits,

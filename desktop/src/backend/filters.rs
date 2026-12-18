@@ -5,8 +5,8 @@
 //! `ssh`, ...); certs and keys live in disjoint top-level domains and are
 //! filtered by [`DomainView`](crate::state::DomainView), not by these chips.
 
-use vaelguard_core::Id;
-use vaelguard_core::api::SecretSummaryDto;
+use vaelkeep_core::Id;
+use vaelkeep_core::api::SecretSummaryDto;
 
 /// Horizontal filter chips shown above the entry list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

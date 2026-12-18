@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use neotales_dbapi::QueryOptions;
 use neotales_dbapi::query::prelude::{Delete, Select, Update, col};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, GroupPrefix, Id, MAX_GROUP_DEPTH, MAX_SUBGROUPS_PER_MOVE,
     PathSegment, ROOT_UUID, StoreError, Timestamp, VaultAuditInput, VaultGroup, slot_for_optional,
 };

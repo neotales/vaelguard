@@ -1,5 +1,5 @@
 .git
-.vaelguard
+.vaelkeep
 .demo
 target
 **/target
@@ -11,6 +11,6 @@ web/build
 **/.env
 **/.env.*
 .env
-*.vgdb
+*.vkdb
 *.pem
 *.key

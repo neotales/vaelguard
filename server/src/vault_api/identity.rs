@@ -12,17 +12,17 @@ use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
 use serde::Deserialize;
 use serde_json::json;
 use time::Duration;
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     ApiKeyMetaDto, CapabilitiesDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
     ListApiKeysResponseDto, ListRolesResponseDto, MeDto, MemberDto, MemberGroupDto, RoleDto,
     WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, EncryptionMode, Id, InstanceFlavor, MemberRole, MemberState,
     SecretText, StoreError, StoreFormat, Timestamp, VaultMember, VaultMemberGroup, VaultStore,
     format_rfc3339_micros, parse_rfc3339_micros,
 };
-use vaelguard_store::SqlDialect;
+use vaelkeep_store::SqlDialect;
 use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
 use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
@@ -627,7 +627,7 @@ pub(super) async fn remove_member_role_tx(
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
     let mysql_lock_name = if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
-        let name = format!("vaelguard:role:{tenant_id}");
+        let name = format!("vaelkeep:role:{tenant_id}");
         let Ok(Some(row)) = conn
             .fetch_first_async(
                 "SELECT GET_LOCK(?1, 10) AS ok",
@@ -674,7 +674,7 @@ pub(super) async fn remove_member_role_tx(
             SqlDialect::Mssql => {
                 // DBAPI accepts variables in single statements, but rejects batches.
                 // Bind this fixed batch natively.
-                let res = format!("vaelguard:role:{tenant_id}");
+                let res = format!("vaelkeep:role:{tenant_id}");
                 let Ok(Some(row)) = tx
                     .fetch_first_async(
                         "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",

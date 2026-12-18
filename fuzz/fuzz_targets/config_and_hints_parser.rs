@@ -1,18 +1,18 @@
 //! Fuzz XDG `config.json` parser (`parse_config_json`), local unlock slot factor hints,
-//! provider output/address parsers, hint hex decoder, and `vgc_*` agent token format parsing.
+//! provider output/address parsers, hint hex decoder, and `vkc_*` agent token format parsing.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_client::parse_and_hash_agent_token;
-use vaelguard_client::providers::{
+use vaelkeep_client::parse_and_hash_agent_token;
+use vaelkeep_client::providers::{
     decode_hex_bytes, is_safe_dbus_unix_address, parse_hex_20_response,
 };
-use vaelguard_client::{
+use vaelkeep_client::{
     MAX_CLIPBOARD_TTL_SECS, MAX_CONFIG_BYTES, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
     MIN_IDLE_LOCK_SECS, parse_config_json, validate_config,
 };
-use vaelguard_core::{LocalFactorKind, SecretText, validate_local_factor_hint_json};
+use vaelkeep_core::{LocalFactorKind, SecretText, validate_local_factor_hint_json};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(cfg) = parse_config_json(data) {

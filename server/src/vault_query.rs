@@ -1,6 +1,6 @@
 //! Pure query-string parsers with strict bounds for `/api/v1/**` endpoints.
 
-use vaelguard_core::{Id, parse_tag_pair, validate_plaintext_url, validate_tag_key};
+use vaelkeep_core::{Id, parse_tag_pair, validate_plaintext_url, validate_tag_key};
 
 /// Maximum UTF-8 byte length for item substring search (`?q=...`).
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;

@@ -4,9 +4,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use vaelguard_remote::{
+use vaelkeep_remote::{
     CanonicalSelector, Id, NeotalesVaultsRemote, RemoteError, RemoteKind, RemoteStore, SecretKey,
-    VgSelector,
+    VkSelector,
 };
 
 struct MetadataDriver(Arc<AtomicUsize>);
@@ -114,7 +114,7 @@ async fn external_adapter_fails_closed_on_unsupported_selectors() {
     // Field/attachment selectors are unsupported for flat external
     // adapters and must not reach the provider at all.
     for field in ["username", "url", "notes", "token", "attachment:note.txt"] {
-        let selector = VgSelector::parse(field).expect("selector");
+        let selector = VkSelector::parse(field).expect("selector");
         assert_eq!(
             remote.canonicalize_selector(Some(&selector)),
             Err(RemoteError::Unsupported),
@@ -135,7 +135,7 @@ async fn external_adapter_fails_closed_on_unsupported_selectors() {
         remote.canonicalize_selector(None).expect("none"),
         CanonicalSelector::Value
     );
-    let password = VgSelector::parse("password").expect("selector");
+    let password = VkSelector::parse("password").expect("selector");
     assert_eq!(
         remote
             .canonicalize_selector(Some(&password))

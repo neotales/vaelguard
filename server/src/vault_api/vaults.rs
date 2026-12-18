@@ -5,17 +5,17 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use vaelguard_access::{AccessKind, AccessRequest, EmptyPolicy};
-use vaelguard_core::api::{CreateVaultDto, ListVaultsResponseDto, UpdateVaultDto, VaultDto};
-use vaelguard_core::{
+use vaelkeep_access::{AccessKind, AccessRequest, EmptyPolicy};
+use vaelkeep_core::api::{CreateVaultDto, ListVaultsResponseDto, UpdateVaultDto, VaultDto};
+use vaelkeep_core::{
     ActorKind, AuditOutcome, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
     InstanceFlavor, KeyBytes, KeyEpochLayer, KeyStatus, PrincipalKind, SlotLayer, Timestamp, Vault,
     VaultCapability, VaultGrant, VaultKeyEpoch, VaultKeySlot, VaultKind, VaultSlug, VaultStore,
     WrappedDekBody, validate_uuid_v7,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     ContextAad, CustodyPolicy, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, SlotIntent,
-    VgEnvelope,
+    VkEnvelope,
 };
 use zeroize::Zeroizing;
 
@@ -90,7 +90,7 @@ pub(super) fn make_server_kek_slot(
         None,
     )
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let wrapped = VgEnvelope::seal(
+    let wrapped = VkEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(server_kek),
         &ext,
@@ -152,7 +152,7 @@ pub(super) async fn unwrap_vault_server_key_with_id(
         slot.recipient_key_id,
     )
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-    let (_hdr, pt) = VgEnvelope::open(
+    let (_hdr, pt) = VkEnvelope::open(
         KeyMaterial::Symmetric(server_kek),
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),
@@ -188,7 +188,7 @@ pub(super) fn random_32() -> Result<KeyBytes, Response> {
 
 fn validate_custody(scope_id: Id, vault_id: Id) -> Result<(), Response> {
     // Core permits no OrgEscrowQuorum slots (Locked Decision 4).
-    let policy = vaelguard_seal::CoreCustodyPolicy;
+    let policy = vaelkeep_seal::CoreCustodyPolicy;
     policy
         .validate_slot_intent(scope_id, vault_id, SlotIntent::ServerKek)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key_slot"))?;
@@ -200,7 +200,7 @@ fn validate_custody(scope_id: Id, vault_id: Id) -> Result<(), Response> {
 
 async fn secret_key_string(
     state: &VaultServerState,
-    secret: &vaelguard_core::VaultSecret,
+    secret: &vaelkeep_core::VaultSecret,
 ) -> String {
     match super::authz::secret_key_for(state, secret).await {
         Some(k) => k.as_str().to_owned(),
@@ -298,7 +298,7 @@ async fn load_live_vault(
 ) -> Result<Vault, Response> {
     match state.vault_store.get_vault(caller.scope_id, vault_id).await {
         Ok(v) if v.deleted_at.is_none() => Ok(v),
-        Ok(_) | Err(vaelguard_core::StoreError::NotFound) => Err(not_found()),
+        Ok(_) | Err(vaelkeep_core::StoreError::NotFound) => Err(not_found()),
         Err(err) => Err(map_store_error(err)),
     }
 }
@@ -501,7 +501,7 @@ pub(super) async fn create_vault(
         entry_id: None,
         path: None,
         kind: AccessKind::Secret,
-        capability: vaelguard_access::AccessCapability::Write,
+        capability: vaelkeep_access::AccessCapability::Write,
         ..AccessRequest::default()
     };
     let decision = match super::authz::require_access(
@@ -585,7 +585,7 @@ pub(super) async fn create_vault(
             created_at: now,
             retired_at: None,
         });
-        let policy = vaelguard_seal::CoreCustodyPolicy;
+        let policy = vaelkeep_seal::CoreCustodyPolicy;
         for client_slot in req.initial_slots {
             let slot_id = client_slot.id.unwrap_or_else(Id::now_v7);
             if !validate_uuid_v7(slot_id) || client_slot.wrapped_key.0.len() < 62 {
@@ -611,7 +611,7 @@ pub(super) async fn create_vault(
             {
                 return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
             }
-            // Pre-validate the untrusted VG01 header (bounds/magic/KDF sanity)
+            // Pre-validate the untrusted VK01 header (bounds/magic/KDF sanity)
             // before persisting an opaque client slot. The server never opens
             // client slots, and the wrapping kind is recipient-dependent
             // (X25519 recipient, passphrase, or symmetric), so accept a header
@@ -619,7 +619,7 @@ pub(super) async fn create_vault(
             let header_ok = [KeyKind::SymmetricKey, KeyKind::Passphrase, KeyKind::X25519]
                 .iter()
                 .any(|kind| {
-                    vaelguard_seal::parse_header(
+                    vaelkeep_seal::parse_header(
                         &client_slot.wrapped_key.0,
                         *kind,
                         &OpenLimits::standard(),

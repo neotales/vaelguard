@@ -304,15 +304,15 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
 /// # Errors
 /// Invalid static module definitions.
 #[cfg(feature = "server")]
-pub fn vaelguard_vault_ext_pki() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
+pub fn vaelkeep_vault_ext_pki() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
     use neotales_migration::Migrations;
     let mut module = vaelx_laravel_dbapi::MigrationModule::new(
-        "vaelguard_vault_ext_pki",
-        "vaelguard-vault-ext/pki/v1",
+        "vaelkeep_vault_ext_pki",
+        "vaelkeep-vault-ext/pki/v1",
     )
     .map_err(|_| "invalid pki module")?
     .managed_objects(TABLES)
-    .depends_on("vaelguard_vault_ext_remote");
+    .depends_on("vaelkeep_vault_ext_remote");
     for dialect in crate::PORTABLE_DIALECTS {
         module = module.dialect(
             dialect,

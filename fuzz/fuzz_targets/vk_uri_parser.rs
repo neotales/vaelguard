@@ -1,11 +1,11 @@
-//! Fuzz Mark 2 `vg://` addresses, key/selector parsers, URL validation, and tag pairs.
+//! Fuzz Mark 2 `vk://` addresses, key/selector parsers, URL validation, and tag pairs.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{
-    AttachmentKey, FieldKey, GroupPrefix, MAX_VG_URI_WIRE_BYTES, MountSlug, PathSegment, SecretKey,
-    VaultSecretTag, VaultSlug, VgSelector, VgUri, validate_plaintext_url,
+use vaelkeep_core::{
+    AttachmentKey, FieldKey, GroupPrefix, MAX_VK_URI_WIRE_BYTES, MountSlug, PathSegment, SecretKey,
+    VaultSecretTag, VaultSlug, VkSelector, VkUri, validate_plaintext_url,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -13,12 +13,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    if let Err(error) = VgUri::parse(raw) {
+    if let Err(error) = VkUri::parse(raw) {
         assert!(!error.to_string().contains(raw));
-    } else if let Ok(uri) = VgUri::parse(raw) {
+    } else if let Ok(uri) = VkUri::parse(raw) {
         let canonical = uri.to_string();
-        assert!(canonical.len() <= MAX_VG_URI_WIRE_BYTES);
-        assert_eq!(VgUri::parse(&canonical), Ok(uri));
+        assert!(canonical.len() <= MAX_VK_URI_WIRE_BYTES);
+        assert_eq!(VkUri::parse(&canonical), Ok(uri));
     }
 
     for error in [
@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
         SecretKey::parse(raw).err(),
         FieldKey::parse(raw).err(),
         AttachmentKey::parse(raw).err(),
-        VgSelector::parse(raw).err(),
+        VkSelector::parse(raw).err(),
     ]
     .into_iter()
     .flatten()

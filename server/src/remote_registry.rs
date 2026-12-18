@@ -1,11 +1,11 @@
 //! Operator-controlled remote mount registry.
 use crate::{backends::BackendSummaryDto, config::ExternalBackendSettings};
 use std::{collections::BTreeMap, sync::Arc};
-use vaelguard_remote::kdbx_store::{DiskKdbxStorage, ObjectKdbxStorage};
-use vaelguard_remote::object_store::{
+use vaelkeep_remote::kdbx_store::{DiskKdbxStorage, ObjectKdbxStorage};
+use vaelkeep_remote::object_store::{
     HttpBearerObjectStore, MemoryObjectStore, ObjectStore, S3SigV4ObjectStore,
 };
-use vaelguard_remote::{
+use vaelkeep_remote::{
     KdbxRemoteStore, MemoryRemoteStore, NeotalesVaultsRemote, ProviderSettings, RemoteStore,
 };
 
@@ -31,11 +31,11 @@ impl RemoteRegistry {
     #[allow(clippy::too_many_lines)]
     pub fn from_settings(
         settings: &[ExternalBackendSettings],
-        scope_id: Option<vaelguard_core::Id>,
+        scope_id: Option<vaelkeep_core::Id>,
     ) -> Result<Self, &'static str> {
         let mut registry = Self::default();
         for cfg in settings {
-            if vaelguard_core::VaultSlug::parse(&cfg.name).is_err()
+            if vaelkeep_core::VaultSlug::parse(&cfg.name).is_err()
                 || registry.mounts.contains_key(&cfg.name)
             {
                 return Err("invalid remote mount");
@@ -47,7 +47,7 @@ impl RemoteRegistry {
                     .ok_or("missing remote setting")
             };
             for raw in [&cfg.endpoint_url, &cfg.object_url].into_iter().flatten() {
-                vaelguard_remote::object_store::validate_url(raw, cfg.allow_http_loopback)
+                vaelkeep_remote::object_store::validate_url(raw, cfg.allow_http_loopback)
                     .map_err(|_| "invalid remote endpoint")?;
             }
             let store: Option<Arc<dyn RemoteStore>> = match cfg.kind.as_str() {

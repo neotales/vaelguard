@@ -6,20 +6,20 @@
 
 use std::path::Path;
 
-use vaelguard_client::{
+use vaelkeep_client::{
     ClientError, ImportBundleOutcome, KeyOrCertExportFormat, validate_config_path,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     Base64Bytes, CertDetailDto, CreateCertDto, CreateKeyDto, KeyDetailDto, KeySummaryDto,
     MemberShareCreateDto, MemberShareRedeemDto, MemberShareRedeemResponseDto, SecretFieldDto,
     SecretSummaryDto, UpdateCertDto, UpdateKeyDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     CertEncoding, EncryptionMode, FieldTypeHint, Id, KeyBody, KeyBodyFormat, KeyBytes,
     KeyKind as CoreKeyKind, KeyUsage, KeyVisibility, SecretBytes, SecretText, SshKeyAlg, Timestamp,
-    UnifiedKeyMaterial, Vgpm2Codec, Vgpm2Payload, format_rfc3339_micros,
+    UnifiedKeyMaterial, Vkpm2Codec, Vkpm2Payload, format_rfc3339_micros,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     MAX_CRYPTO_FILE_BYTES, ParsedCertMetadata, detect_cert_encoding, encode_cert_pem_bundle,
     encrypt_openssh_private_key, extract_pem_cert_chain, format_openssh_public_key,
     is_openssh_private_key_encrypted, is_pfx_der, parse_cert_metadata,
@@ -71,7 +71,7 @@ fn key_body_to_create_dto(name: &str, body: &KeyBody) -> Result<CreateKeyDto, Cl
             Some(pub_blob.clone()),
             match private {
                 Some(_) => {
-                    let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(KeyBody {
+                    let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(KeyBody {
                         key_usage: body.key_usage,
                         visibility: body.visibility,
                         algorithm: body.algorithm.clone(),
@@ -86,21 +86,21 @@ fn key_body_to_create_dto(name: &str, body: &KeyBody) -> Result<CreateKeyDto, Cl
                                 pub_blob: pb.clone(),
                                 comment: comment.clone(),
                                 private: match pr {
-                                    Some(vaelguard_core::SshPrivateKey::Ed25519 { seed }) => {
-                                        Some(vaelguard_core::SshPrivateKey::Ed25519 {
+                                    Some(vaelkeep_core::SshPrivateKey::Ed25519 { seed }) => {
+                                        Some(vaelkeep_core::SshPrivateKey::Ed25519 {
                                             seed: KeyBytes::new(*seed.expose()),
                                         })
                                     }
-                                    Some(vaelguard_core::SshPrivateKey::EcdsaNistP256 {
+                                    Some(vaelkeep_core::SshPrivateKey::EcdsaNistP256 {
                                         scalar,
-                                    }) => Some(vaelguard_core::SshPrivateKey::EcdsaNistP256 {
+                                    }) => Some(vaelkeep_core::SshPrivateKey::EcdsaNistP256 {
                                         scalar: KeyBytes::new(*scalar.expose()),
                                     }),
-                                    Some(vaelguard_core::SshPrivateKey::Rsa {
+                                    Some(vaelkeep_core::SshPrivateKey::Rsa {
                                         e_be,
                                         p_be,
                                         q_be,
-                                    }) => Some(vaelguard_core::SshPrivateKey::Rsa {
+                                    }) => Some(vaelkeep_core::SshPrivateKey::Rsa {
                                         e_be: SecretBytes::from_slice(e_be.expose()),
                                         p_be: SecretBytes::from_slice(p_be.expose()),
                                         q_be: SecretBytes::from_slice(q_be.expose()),
@@ -146,7 +146,7 @@ fn key_body_private_bytes(body: &KeyBody) -> Option<SecretBytes> {
             .as_ref()
             .map(|p| SecretBytes::from_slice(p.expose())),
         KeyBodyFormat::GenericRaw(bytes) => Some(SecretBytes::from_slice(bytes.expose())),
-        KeyBodyFormat::SshParsed { .. } => Vgpm2Codec::encode(&Vgpm2Payload::Key(KeyBody {
+        KeyBodyFormat::SshParsed { .. } => Vkpm2Codec::encode(&Vkpm2Payload::Key(KeyBody {
             key_usage: body.key_usage,
             visibility: body.visibility,
             algorithm: body.algorithm.clone(),
@@ -161,18 +161,18 @@ fn key_body_private_bytes(body: &KeyBody) -> Option<SecretBytes> {
                     pub_blob: pub_blob.clone(),
                     comment: comment.clone(),
                     private: match private {
-                        Some(vaelguard_core::SshPrivateKey::Ed25519 { seed }) => {
-                            Some(vaelguard_core::SshPrivateKey::Ed25519 {
-                                seed: vaelguard_core::KeyBytes::new(*seed.expose()),
+                        Some(vaelkeep_core::SshPrivateKey::Ed25519 { seed }) => {
+                            Some(vaelkeep_core::SshPrivateKey::Ed25519 {
+                                seed: vaelkeep_core::KeyBytes::new(*seed.expose()),
                             })
                         }
-                        Some(vaelguard_core::SshPrivateKey::EcdsaNistP256 { scalar }) => {
-                            Some(vaelguard_core::SshPrivateKey::EcdsaNistP256 {
-                                scalar: vaelguard_core::KeyBytes::new(*scalar.expose()),
+                        Some(vaelkeep_core::SshPrivateKey::EcdsaNistP256 { scalar }) => {
+                            Some(vaelkeep_core::SshPrivateKey::EcdsaNistP256 {
+                                scalar: vaelkeep_core::KeyBytes::new(*scalar.expose()),
                             })
                         }
-                        Some(vaelguard_core::SshPrivateKey::Rsa { e_be, p_be, q_be }) => {
-                            Some(vaelguard_core::SshPrivateKey::Rsa {
+                        Some(vaelkeep_core::SshPrivateKey::Rsa { e_be, p_be, q_be }) => {
+                            Some(vaelkeep_core::SshPrivateKey::Rsa {
                                 e_be: SecretBytes::from_slice(e_be.expose()),
                                 p_be: SecretBytes::from_slice(p_be.expose()),
                                 q_be: SecretBytes::from_slice(q_be.expose()),
@@ -592,7 +592,7 @@ impl DesktopBackend {
                 let fips = self.has_active_fips_session();
                 let comment_owned = comment.to_owned();
                 let body = tokio::task::spawn_blocking(move || {
-                    vaelguard_seal::generate_key(key_kind, key_usage, &comment_owned, fips)
+                    vaelkeep_seal::generate_key(key_kind, key_usage, &comment_owned, fips)
                 })
                 .await
                 .map_err(|_| ClientError::Io("key generation task failed"))??;
@@ -785,7 +785,7 @@ impl DesktopBackend {
         };
         let comment_owned = comment.trim().to_owned();
         let body = tokio::task::spawn_blocking(move || {
-            vaelguard_seal::generate_key(key_kind, KeyUsage::Ssh, &comment_owned, fips)
+            vaelkeep_seal::generate_key(key_kind, KeyUsage::Ssh, &comment_owned, fips)
         })
         .await
         .map_err(|_| ClientError::Io("key generation task failed"))??;
@@ -1166,7 +1166,7 @@ impl DesktopBackend {
     /// Returns [`ClientError::Unsupported`] in Local mode, or [`ClientError`] on failure.
     pub async fn list_member_shares(
         &mut self,
-    ) -> Result<Vec<vaelguard_client::MemberShareSummaryDto>, ClientError> {
+    ) -> Result<Vec<vaelkeep_client::MemberShareSummaryDto>, ClientError> {
         match self.mode {
             BackendMode::Local => Ok(Vec::new()),
             BackendMode::Remote => {

@@ -1,6 +1,6 @@
 # Mark 2 named access policies
 
-`vaelguard-access` owns Mark 2 policy document validation, canonical
+`vaelkeep-access` owns Mark 2 policy document validation, canonical
 serialization, narrowly-scoped pure evaluation, persistence records, and wire
 DTOs. It has no database or server dependency.
 
@@ -17,8 +17,8 @@ patterns, resource kinds, capabilities, and the Mark 2 constraints:
   `notes`, a canonical custom `field_key`, or `attachment:<name>`.
 - `field_ids` — immutable custom field UUIDs.
 
-Template aliases never reach evaluation raw. Callers resolve a `VgSelector`
-through `vaelguard_core::resolve_selector` against the pinned
+Template aliases never reach evaluation raw. Callers resolve a `VkSelector`
+through `vaelkeep_core::resolve_selector` against the pinned
 `SecretTemplateManifest` (plus any user custom field keys) — exposed here as
 `canonicalize_selector` / `evaluate_with_selector` — and evaluate the canonical
 target. Denying `value` therefore blocks `#password` on `login` and
@@ -46,7 +46,7 @@ remote/backend integrations rely on remain first-class: kinds `pki`, `ssh_ca`,
 `jit_request`, `jit_approve`, `jit_revoke`, `use`, `delete`, and `admin`.
 Operational `sign` (CA signing) is distinct from native `ssh_sign`.
 
-Native requests supply equivalent vault UUID, slug, and canonical `vg://`
+Native requests supply equivalent vault UUID, slug, and canonical `vk://`
 targets plus the verified Mark 2 snapshot (`scope_id`, `vault_id`, `secret_id`,
 `SecretKey`, `secret_type`, tags, canonical selector, `field_id`). A named
 allow can grant entry access without a legacy allow, but never overrides an

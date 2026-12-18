@@ -5,8 +5,8 @@
 use super::controls::{Button, selection_row};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, glyphs};
-use vaelguard_core::api::GroupDto;
-use vaelguard_core::{Id, MAX_FOLDER_DEPTH};
+use vaelkeep_core::api::GroupDto;
+use vaelkeep_core::{Id, MAX_FOLDER_DEPTH};
 
 use crate::backend::GroupScope;
 use crate::state::{ActiveModal, DesktopApp, GroupModalState, OpenDropdown};

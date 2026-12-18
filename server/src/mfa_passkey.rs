@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::Duration;
-use vaelguard_core::api::WireSecretText;
-use vaelguard_core::{AuditOutcome, Id, VaultAuditInput, floor_micros};
+use vaelkeep_core::api::WireSecretText;
+use vaelkeep_core::{AuditOutcome, Id, VaultAuditInput, floor_micros};
 use vaelx_auth::Policy;
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore as _, MembershipStatus, PasskeyRecord, Session, Timestamp,
@@ -90,13 +90,13 @@ pub trait ProofDelivery: Send + Sync {
 #[must_use]
 pub fn derive_mfa_key(digest_key: &DigestKey) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-mfa-kek-v1\0");
+    hasher.update(b"vaelkeep-mfa-kek-v1\0");
     hasher.update(digest_key.as_bytes());
     Zeroizing::new(hasher.finalize().into())
 }
 
 /// Compute the canonical signing payload for pure-Rust Ed25519 passkey ceremonies:
-/// `SHA-256("vaelguard-passkey-v1\0" || rp_id || "\0" || kind || "\0" || sign_count_be || challenge_bytes)`.
+/// `SHA-256("vaelkeep-passkey-v1\0" || rp_id || "\0" || kind || "\0" || sign_count_be || challenge_bytes)`.
 #[must_use]
 pub fn passkey_signing_digest(
     rp_id: &str,
@@ -105,7 +105,7 @@ pub fn passkey_signing_digest(
     sign_count: i64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"vaelguard-passkey-v1\0");
+    hasher.update(b"vaelkeep-passkey-v1\0");
     hasher.update(rp_id.as_bytes());
     hasher.update([0u8]);
     hasher.update(kind.as_bytes());
@@ -235,7 +235,7 @@ pub(crate) async fn post_mfa_enroll(
     };
     let secret_b32 = base32_encode(&raw);
     let otpauth_uri = Zeroizing::new(format!(
-        "otpauth://totp/Vaelguard:{}?secret={}&issuer=Vaelguard&algorithm=SHA1&digits=6&period=30",
+        "otpauth://totp/Vaelkeep:{}?secret={}&issuer=Vaelkeep&algorithm=SHA1&digits=6&period=30",
         caller.user_id,
         secret_b32.as_str()
     ));
@@ -668,8 +668,8 @@ pub(crate) async fn delete_passkey(
     Path(encoded): Path<String>,
 ) -> Response {
     if caller.auth_source != crate::vault_auth::AuthSource::Standalone
-        || caller.channel != vaelguard_core::api::AuthChannelKind::Session
-        || caller.principal_kind != vaelguard_core::ActorKind::User
+        || caller.channel != vaelkeep_core::api::AuthChannelKind::Session
+        || caller.principal_kind != vaelkeep_core::ActorKind::User
     {
         return fail_json(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -694,8 +694,8 @@ pub(crate) async fn delete_passkey(
             "DELETE FROM auth_passkey WHERE user_id = ?1 AND credential_id = ?2",
             neotales_dbapi::QueryOptions::new()
                 .indexed([])
-                .bind(vaelguard_store::params::id(caller.user_id))
-                .bind(vaelguard_store::params::bytes(&credential_id)),
+                .bind(vaelkeep_store::params::id(caller.user_id))
+                .bind(vaelkeep_store::params::bytes(&credential_id)),
         )
         .await;
     match result {
@@ -706,9 +706,9 @@ pub(crate) async fn delete_passkey(
         Ok(1) => {
             let now = Timestamp::now_utc();
             let created = match state.auth_dialect {
-                vaelguard_store::SqlDialect::Sqlite
-                | vaelguard_store::SqlDialect::LibSql
-                | vaelguard_store::SqlDialect::D1 => {
+                vaelkeep_store::SqlDialect::Sqlite
+                | vaelkeep_store::SqlDialect::LibSql
+                | vaelkeep_store::SqlDialect::D1 => {
                     let format = time::macros::format_description!(
                         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
                     );
@@ -716,26 +716,26 @@ pub(crate) async fn delete_passkey(
                         let _ = tx.rollback_async().await;
                         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                     };
-                    vaelguard_store::params::text(&value)
+                    vaelkeep_store::params::text(&value)
                 }
                 _ => {
                     let Ok(value) = i64::try_from(now.unix_timestamp_nanos() / 1_000) else {
                         let _ = tx.rollback_async().await;
                         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                     };
-                    vaelguard_store::params::i64_p(value)
+                    vaelkeep_store::params::i64_p(value)
                 }
             };
             let audit = tx.execute_async(
                 "INSERT INTO auth_audit(id,tenant_id,actor_id,action,outcome,ip,user_agent,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 neotales_dbapi::QueryOptions::new().indexed([])
-                    .bind(vaelguard_store::params::id(Id::now_v7()))
-                    .bind(vaelguard_store::params::id(caller.tenant_id))
-                    .bind(vaelguard_store::params::id(caller.user_id))
-                    .bind(vaelguard_store::params::text("auth.passkey.deleted"))
-                    .bind(vaelguard_store::params::text("ok"))
-                    .bind(vaelguard_store::params::opt_text(caller.ip.as_deref()))
-                    .bind(vaelguard_store::params::opt_text(caller.user_agent.as_deref()))
+                    .bind(vaelkeep_store::params::id(Id::now_v7()))
+                    .bind(vaelkeep_store::params::id(caller.tenant_id))
+                    .bind(vaelkeep_store::params::id(caller.user_id))
+                    .bind(vaelkeep_store::params::text("auth.passkey.deleted"))
+                    .bind(vaelkeep_store::params::text("ok"))
+                    .bind(vaelkeep_store::params::opt_text(caller.ip.as_deref()))
+                    .bind(vaelkeep_store::params::opt_text(caller.user_agent.as_deref()))
                     .bind(created),
             ).await;
             if !matches!(audit, Ok(1)) {

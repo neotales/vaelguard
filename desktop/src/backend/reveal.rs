@@ -8,12 +8,12 @@
 use std::fmt::{self, Write as _};
 
 use serde_json::{Value as JsonValue, json};
-use vaelguard_client::RevealedLocalField;
-use vaelguard_core::api::{RevealedSecretDto, SecretFieldDto};
-use vaelguard_core::{
+use vaelkeep_client::RevealedLocalField;
+use vaelkeep_core::api::{RevealedSecretDto, SecretFieldDto};
+use vaelkeep_core::{
     FieldTypeHint, Id, KeyBytes, KeyKind as CoreKeyKind, KeyUsage, SecretBytes, SecretText,
 };
-use vaelguard_seal::{encode_spki_public_pem, format_openssh_public_key};
+use vaelkeep_seal::{encode_spki_public_pem, format_openssh_public_key};
 use zeroize::Zeroizing;
 
 /// WebAuthn passkey signing algorithm (Mark 2 `passkey` field, `login` template).
@@ -513,7 +513,7 @@ pub fn format_public_key_bytes(
         return Some(text.to_owned());
     }
     if let Some(kk) = key_kind {
-        let unified = vaelguard_core::UnifiedKeyMaterial {
+        let unified = vaelkeep_core::UnifiedKeyMaterial {
             key_kind: kk,
             public_key: Some(pub_bytes.to_vec()),
             private_key: None,

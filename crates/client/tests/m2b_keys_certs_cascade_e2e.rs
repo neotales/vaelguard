@@ -1,4 +1,4 @@
-//! End-to-end tests for Mark 2 in `vaelguard-client`:
+//! End-to-end tests for Mark 2 in `vaelkeep-client`:
 //! - Top-level key generation, PKCS#8 PEM / OpenSSH / X.509 / PFX import &
 //!   export with decrypt-before-mutate rollback and revoked-key blocks.
 //! - FIPS-mode guards on non-FIPS keygen, OpenSSH encrypted export, and import.
@@ -11,17 +11,17 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
-use vaelguard_client::{
-    ClientError, InitVgdbOptions, KeyOrCertExportFormat, LocalSecretMetadataPatch,
-    LocalVaultClient, VgdbContainerMode,
+use vaelkeep_client::{
+    ClientError, InitVkdbOptions, KeyOrCertExportFormat, LocalSecretMetadataPatch,
+    LocalVaultClient, VkdbContainerMode,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     Base64Bytes, CertEncoding, CreateCertDto, CreateGroupDto, CreateSecretDto, FieldTypeHint,
     KeyBody, KeyBodyFormat, KeyKind, KeyUsage, PathSegment, SecretAddressWrite, SecretBytes,
     SecretFieldDto, SecretFieldUpdateDto, SecretKey, SecretText, UnifiedKeyMaterial,
     UpdateGroupDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     LocalFactorInput, LocalPasswordParams, decode_plain_private_key_pem,
     decrypt_openssh_private_key, decrypt_pkcs8_encrypted_pem, encode_pkcs8_plain_pem, generate_key,
     open_pfx,
@@ -53,7 +53,7 @@ async fn init_client(path: &std::path::Path) -> LocalVaultClient {
     .expect("init client")
 }
 
-async fn group_prefix(client: &LocalVaultClient, group_id: vaelguard_core::Id) -> String {
+async fn group_prefix(client: &LocalVaultClient, group_id: vaelkeep_core::Id) -> String {
     client
         .list_groups()
         .await
@@ -66,7 +66,7 @@ async fn group_prefix(client: &LocalVaultClient, group_id: vaelguard_core::Id) -
         .to_owned()
 }
 
-async fn rename_group_slug(client: &LocalVaultClient, group_id: vaelguard_core::Id, slug: &str) {
+async fn rename_group_slug(client: &LocalVaultClient, group_id: vaelkeep_core::Id, slug: &str) {
     let cur = client
         .get_group(group_id)
         .await
@@ -84,7 +84,7 @@ async fn rename_group_slug(client: &LocalVaultClient, group_id: vaelguard_core::
         .expect("rename slug");
 }
 
-async fn secret_key_string(client: &LocalVaultClient, secret_id: vaelguard_core::Id) -> String {
+async fn secret_key_string(client: &LocalVaultClient, secret_id: vaelkeep_core::Id) -> String {
     let secret = client.get_secret(secret_id).await.expect("get secret");
     match secret.group_id {
         Some(gid) => format!(
@@ -166,7 +166,7 @@ fn build_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8
 )]
 async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("m2b-keys.vgdb");
+    let db_path = dir.path().join("m2b-keys.vkdb");
     let client = init_client(&db_path).await;
     let vault = client.vault().await.expect("default vault");
     assert_eq!(vault.id, client.vault_id());
@@ -421,7 +421,7 @@ async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
     let reopened = open_pfx(&pfx_bytes, b"pfx-secret-passphrase", false).expect("open pfx");
     assert_eq!(reopened.leaf_cert_der.as_deref(), Some(cert_der.as_slice()));
 
-    let fresh_path = dir.path().join("fresh.vgdb");
+    let fresh_path = dir.path().join("fresh.vkdb");
     let fresh = init_client(&fresh_path).await;
     let fresh_outcome = fresh
         .import_key_or_cert_bundle(
@@ -482,20 +482,20 @@ async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
 )]
 async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("fips.vgdb");
+    let db_path = dir.path().join("fips.vkdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
-    let client = LocalVaultClient::init_vgdb_with_options(
+    let client = LocalVaultClient::init_vkdb_with_options(
         &db_path,
         "fips-primary",
         &[LocalFactorInput::Password(&pass)],
         TEST_PASS_PARAMS,
-        InitVgdbOptions {
-            container: VgdbContainerMode::Vgdb1Fips,
-            ..InitVgdbOptions::default()
+        InitVkdbOptions {
+            container: VkdbContainerMode::Vkdb1Fips,
+            ..InitVkdbOptions::default()
         },
     )
     .await
-    .expect("init FIPS vgdb");
+    .expect("init FIPS vkdb");
     assert!(client.is_fips_mode());
 
     let err = client
@@ -559,7 +559,7 @@ async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
 )]
 async fn folder_path_cascade_and_full_version_history_parity() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("cascade-versions.vgdb");
+    let db_path = dir.path().join("cascade-versions.vkdb");
     let client = init_client(&db_path).await;
 
     let group_a = client
@@ -763,7 +763,7 @@ async fn folder_path_cascade_and_full_version_history_parity() {
 )]
 async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey_restore() {
     let dir = canonical_tempdir().expect("tempdir");
-    let db_path = dir.path().join("m2b-lows.vgdb");
+    let db_path = dir.path().join("m2b-lows.vkdb");
     let client = init_client(&db_path).await;
 
     // X25519 PKCS#8 plain PEM import with an explicit Age hint.
@@ -780,7 +780,7 @@ async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey
         .to_vec();
     let x_pem = encode_pkcs8_plain_pem(&x_der, false).expect("encode x25519 pkcs8 pem");
 
-    let fresh_path = dir.path().join("x25519-fresh.vgdb");
+    let fresh_path = dir.path().join("x25519-fresh.vkdb");
     let fresh = init_client(&fresh_path).await;
     let outcome = fresh
         .import_key_or_cert_bundle(

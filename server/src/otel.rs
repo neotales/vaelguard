@@ -108,7 +108,7 @@ pub fn extract_otel_context(headers: &HeaderMap) -> Option<OtelContext> {
         parent_span_id: Some(tp.parent_span_id),
         trace_flags: Some(tp.trace_flags),
         trace_state,
-        service_name: Some("vaelguard".to_owned()),
+        service_name: Some("vaelkeep".to_owned()),
     })
 }
 

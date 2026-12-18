@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use vaelguard_core::{CodecError, StoreError, UriError};
-use vaelguard_seal::SealError;
-use vaelguard_store::sqlite::OpenError;
+use vaelkeep_core::{CodecError, StoreError, UriError};
+use vaelkeep_seal::SealError;
+use vaelkeep_store::sqlite::OpenError;
 
 /// Sanitized client SDK error; never echoes secrets, keys, or passphrases.
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub enum ClientError {
     Store(StoreError),
     /// Local SQLite open/migration error.
     Open(OpenError),
-    /// `vg://` URI or path validation error.
+    /// `vk://` URI or path validation error.
     Uri(UriError),
     /// Sanitized local filesystem or IPC I/O failure.
     Io(&'static str),

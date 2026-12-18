@@ -120,15 +120,15 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
 /// # Errors
 /// Invalid static metadata.
 #[cfg(feature = "server")]
-pub fn vaelguard_vault_ext_jit() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
+pub fn vaelkeep_vault_ext_jit() -> Result<vaelx_laravel_dbapi::MigrationModule, &'static str> {
     use neotales_migration::Migrations;
     let mut module = vaelx_laravel_dbapi::MigrationModule::new(
-        "vaelguard_vault_ext_jit",
-        "vaelguard-vault-ext/jit/v1",
+        "vaelkeep_vault_ext_jit",
+        "vaelkeep-vault-ext/jit/v1",
     )
     .map_err(|_| "invalid jit module")?
     .managed_objects(TABLES)
-    .depends_on("vaelguard_vault_ext_pki");
+    .depends_on("vaelkeep_vault_ext_pki");
     for dialect in crate::PORTABLE_DIALECTS {
         module = module.dialect(
             dialect,

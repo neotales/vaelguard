@@ -1,4 +1,4 @@
-//! `vaelguard shell` (`sh`) subcommands: directory hooks, non-interactive `500 ms` daemon
+//! `vaelkeep shell` (`sh`) subcommands: directory hooks, non-interactive `500 ms` daemon
 //! `export`, `shell_trust.json` management, and 7-shell dynamic completions from `build_cli()`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -8,19 +8,19 @@ use std::time::Duration;
 
 use clap::{ArgMatches, Command};
 use serde::Serialize;
-use vaelguard::cli::build_cli;
-use vaelguard::error::CliError;
-use vaelguard_client::{
+use vaelkeep::cli::build_cli;
+use vaelkeep::error::CliError;
+use vaelkeep_client::{
     MAX_EXPORTED_VARS_BYTES, SHELL_CONFIG_FILENAME, ShellTrustStatus, default_shell_trust_path,
     discover_shell_config, load_shell_trust_store, parse_exported_env_names,
     parse_shell_config_toml, read_bounded_shell_config_bytes, save_shell_trust_store,
     validate_shell_env_var,
 };
-use vaelguard_core::api::SecretSummaryDto;
-use vaelguard_core::{
-    SecretBytes, Timestamp, VgSelector, VgUri, floor_micros, parse_rfc3339_micros,
+use vaelkeep_core::api::SecretSummaryDto;
+use vaelkeep_core::{
+    SecretBytes, Timestamp, VkSelector, VkUri, floor_micros, parse_rfc3339_micros,
 };
-use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
+use vaelkeep_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
 use zeroize::Zeroizing;
 
 use crate::commands::{load_config_best_effort, resolve_local_db_context, resolve_runtime_dir};
@@ -28,9 +28,9 @@ use crate::output::emit;
 
 const SHELL_EXPORT_TIMEOUT: Duration = Duration::from_millis(500);
 const SHELL_STATUS_TIMEOUT: Duration = Duration::from_millis(200);
-const BINARY_NAMES: [&str; 4] = ["vaelguard", "vg", "vguard", "vgd"];
+const BINARY_NAMES: [&str; 4] = ["vaelkeep", "vk", "vkeep", "vkd"];
 
-/// Closed set of supported shells for `vaelguard shell`.
+/// Closed set of supported shells for `vaelkeep shell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellKind {
     Bash,
@@ -81,7 +81,7 @@ struct TrustBindingSummaryOut {
     name: String,
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    vg_uri: Option<String>,
+    vk_uri: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -117,7 +117,7 @@ struct ShellStatusOut {
     unlocked_dbs: Vec<String>,
 }
 
-/// Handle `vaelguard shell <subcommand>`.
+/// Handle `vaelkeep shell <subcommand>`.
 pub async fn handle_shell(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("hook", args)) => {
@@ -180,75 +180,75 @@ pub fn render_hook_script_with_fips(shell: ShellKind, fips: bool) -> String {
     let fips_flag = if fips { " --fips" } else { "" };
     match shell {
         ShellKind::Bash => [
-            "_vaelguard_hook() {",
-            "  local _vg_rc=$?",
-            "  local _vg_out",
-            &format!("  _vg_out=\"$(command vaelguard{fips_flag} shell export bash || true)\""),
-            "  if [ -n \"$_vg_out\" ]; then",
-            "    eval \"$_vg_out\" || true",
+            "_vaelkeep_hook() {",
+            "  local _vk_rc=$?",
+            "  local _vk_out",
+            &format!("  _vk_out=\"$(command vaelkeep{fips_flag} shell export bash || true)\""),
+            "  if [ -n \"$_vk_out\" ]; then",
+            "    eval \"$_vk_out\" || true",
             "  fi",
-            "  return \"$_vg_rc\"",
+            "  return \"$_vk_rc\"",
             "}",
             "case \";${PROMPT_COMMAND:-};\" in",
-            "  *\";_vaelguard_hook;\"*) ;;",
-            "  *) PROMPT_COMMAND=\"_vaelguard_hook${PROMPT_COMMAND:+;${PROMPT_COMMAND}}\" ;;",
+            "  *\";_vaelkeep_hook;\"*) ;;",
+            "  *) PROMPT_COMMAND=\"_vaelkeep_hook${PROMPT_COMMAND:+;${PROMPT_COMMAND}}\" ;;",
             "esac",
             "",
         ]
         .join("\n"),
         ShellKind::Sh => [
-            "_vaelguard_hook() {",
-            "  _vg_rc=$?",
-            &format!("  _vg_out=\"$(command vaelguard{fips_flag} shell export sh || true)\""),
-            "  if [ -n \"$_vg_out\" ]; then",
-            "    eval \"$_vg_out\" || true",
+            "_vaelkeep_hook() {",
+            "  _vk_rc=$?",
+            &format!("  _vk_out=\"$(command vaelkeep{fips_flag} shell export sh || true)\""),
+            "  if [ -n \"$_vk_out\" ]; then",
+            "    eval \"$_vk_out\" || true",
             "  fi",
-            "  return \"$_vg_rc\"",
+            "  return \"$_vk_rc\"",
             "}",
             "cd() {",
             "  command cd \"$@\" || return $?",
-            "  _vaelguard_hook",
+            "  _vaelkeep_hook",
             "}",
-            "_vaelguard_hook",
+            "_vaelkeep_hook",
             "",
         ]
         .join("\n"),
         ShellKind::Zsh => [
-            "_vaelguard_hook() {",
-            "  local _vg_rc=$?",
-            "  local _vg_out",
-            &format!("  _vg_out=\"$(command vaelguard{fips_flag} shell export zsh || true)\""),
-            "  if [[ -n \"$_vg_out\" ]]; then",
-            "    eval \"$_vg_out\" || true",
+            "_vaelkeep_hook() {",
+            "  local _vk_rc=$?",
+            "  local _vk_out",
+            &format!("  _vk_out=\"$(command vaelkeep{fips_flag} shell export zsh || true)\""),
+            "  if [[ -n \"$_vk_out\" ]]; then",
+            "    eval \"$_vk_out\" || true",
             "  fi",
-            "  return \"$_vg_rc\"",
+            "  return \"$_vk_rc\"",
             "}",
             "autoload -Uz add-zsh-hook",
-            "add-zsh-hook chpwd _vaelguard_hook",
-            "add-zsh-hook precmd _vaelguard_hook",
+            "add-zsh-hook chpwd _vaelkeep_hook",
+            "add-zsh-hook precmd _vaelkeep_hook",
             "",
         ]
         .join("\n"),
         ShellKind::Fish => [
-            "function _vaelguard_hook --on-variable PWD --on-event fish_prompt",
-            "  set -l _vg_rc $status",
+            "function _vaelkeep_hook --on-variable PWD --on-event fish_prompt",
+            "  set -l _vk_rc $status",
             &format!(
-                "  set -l _vg_out (command vaelguard{fips_flag} shell export fish | string collect)"
+                "  set -l _vk_out (command vaelkeep{fips_flag} shell export fish | string collect)"
             ),
-            "  if test -n \"$_vg_out\"",
-            "    eval $_vg_out",
+            "  if test -n \"$_vk_out\"",
+            "    eval $_vk_out",
             "  end",
-            "  return $_vg_rc",
+            "  return $_vk_rc",
             "end",
             "",
         ]
         .join("\n"),
         ShellKind::Nushell => [
-            "# Vaelguard Nushell env.hooks.pwd directory injection hook (zero eval)",
+            "# Vaelkeep Nushell env.hooks.pwd directory injection hook (zero eval)",
             "$env.config = ($env.config | upsert hooks.env_change.PWD {|config|",
             "  let existing = ($config | get -o hooks.env_change.PWD | default [])",
             "  $existing | append {|before, after|",
-            &format!("    let raw = (^vaelguard{fips_flag} shell export nushell | str trim)"),
+            &format!("    let raw = (^vaelkeep{fips_flag} shell export nushell | str trim)"),
             "    if ($raw | is-empty) { return }",
             "    let diff = ($raw | from json)",
             "    for k in ($diff.unset | default []) {",
@@ -269,11 +269,11 @@ pub fn render_hook_script_with_fips(shell: ShellKind, fips: bool) -> String {
 
 fn render_pwsh_hook(shell_arg: &str, fips_flag: &str) -> String {
     [
-        "function global:_VaelguardUpdateEnv {",
+        "function global:_VaelkeepUpdateEnv {",
         "  $prevExit = $LASTEXITCODE",
         "  $prevOk = $?",
         "  try {",
-        &format!("    $raw = (& vaelguard{fips_flag} shell export {shell_arg} | Out-String)"),
+        &format!("    $raw = (& vaelkeep{fips_flag} shell export {shell_arg} | Out-String)"),
         "    if ([string]::IsNullOrWhiteSpace($raw)) { return }",
         "    $diff = $raw | ConvertFrom-Json",
         "    if ($null -ne $diff.unset) {",
@@ -296,13 +296,13 @@ fn render_pwsh_hook(shell_arg: &str, fips_flag: &str) -> String {
         "    $global:LASTEXITCODE = $prevExit",
         "  }",
         "}",
-        "if (-not (Get-Variable -Name _VaelguardOrigPrompt -Scope Global -ErrorAction SilentlyContinue)) {",
-        "  $global:_VaelguardOrigPrompt = $function:prompt",
+        "if (-not (Get-Variable -Name _VaelkeepOrigPrompt -Scope Global -ErrorAction SilentlyContinue)) {",
+        "  $global:_VaelkeepOrigPrompt = $function:prompt",
         "}",
         "function global:prompt {",
-        "  _VaelguardUpdateEnv",
-        "  if ($null -ne $global:_VaelguardOrigPrompt) {",
-        "    & $global:_VaelguardOrigPrompt",
+        "  _VaelkeepUpdateEnv",
+        "  if ($null -ne $global:_VaelkeepOrigPrompt) {",
+        "    & $global:_VaelkeepOrigPrompt",
         "  } else {",
         "    \"PS $($executionContext.SessionState.Path.CurrentLocation)> \"",
         "  }",
@@ -314,12 +314,12 @@ fn render_pwsh_hook(shell_arg: &str, fips_flag: &str) -> String {
 
 #[allow(clippy::too_many_lines)]
 async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), CliError> {
-    let prev_exported = match std::env::var("__VAELGUARD_EXPORTED") {
+    let prev_exported = match std::env::var("__VAELKEEP_EXPORTED") {
         Ok(raw) => parse_exported_env_names(&raw)?,
         Err(std::env::VarError::NotPresent) => Vec::new(),
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(CliError::InvalidArgs(
-                "__VAELGUARD_EXPORTED is not valid UTF-8".to_owned(),
+                "__VAELKEEP_EXPORTED is not valid UTF-8".to_owned(),
             ));
         }
     };
@@ -331,7 +331,7 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
     let cfg_path_opt = match discover_shell_config(&cwd) {
         Ok(opt) => opt,
         Err(err) => {
-            eprintln!("vaelguard: refusing directory config: {err}");
+            eprintln!("vaelkeep: refusing directory config: {err}");
             return emit_unset_only(shell, &prev_exported);
         }
     };
@@ -346,7 +346,7 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
     let raw_bytes = match read_bounded_shell_config_bytes(&cfg_path) {
         Ok(b) => b,
         Err(err) => {
-            eprintln!("vaelguard: cannot read .vaelguard.toml: {err}");
+            eprintln!("vaelkeep: cannot read .vaelkeep.toml: {err}");
             return emit_unset_only(shell, &prev_exported);
         }
     };
@@ -354,7 +354,7 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
     let trust_store = match default_shell_trust_path().and_then(|p| load_shell_trust_store(&p)) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("vaelguard: cannot load shell_trust.json: {err}");
+            eprintln!("vaelkeep: cannot load shell_trust.json: {err}");
             return emit_unset_only(shell, &prev_exported);
         }
     };
@@ -363,14 +363,14 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
         ShellTrustStatus::Trusted => {}
         ShellTrustStatus::Untrusted => {
             eprintln!(
-                "vaelguard: untrusted {} (run 'vaelguard shell trust')",
+                "vaelkeep: untrusted {} (run 'vaelkeep shell trust')",
                 sanitize_for_terminal(&cfg_path.display().to_string())
             );
             return emit_unset_only(shell, &prev_exported);
         }
         ShellTrustStatus::Modified => {
             eprintln!(
-                "vaelguard: {} modified since trusted (run 'vaelguard shell trust')",
+                "vaelkeep: {} modified since trusted (run 'vaelkeep shell trust')",
                 sanitize_for_terminal(&cfg_path.display().to_string())
             );
             return emit_unset_only(shell, &prev_exported);
@@ -380,13 +380,13 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
     let dir_cfg = match parse_shell_config_toml(&raw_bytes) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("vaelguard: invalid .vaelguard.toml: {err}");
+            eprintln!("vaelkeep: invalid .vaelkeep.toml: {err}");
             return emit_unset_only(shell, &prev_exported);
         }
     };
 
     let mut set_map: BTreeMap<String, SecretBytes> = BTreeMap::new();
-    let mut vg_bindings: Vec<(String, VgUri)> = Vec::new();
+    let mut vk_bindings: Vec<(String, VkUri)> = Vec::new();
 
     for (key, val) in &dir_cfg.env {
         validate_shell_env_var(key)?;
@@ -395,20 +395,20 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
                 "shell env var '{key}' value contains NUL byte"
             )));
         }
-        if val.starts_with("vg://") {
-            vg_bindings.push((key.clone(), VgUri::parse(val)?));
+        if val.starts_with("vk://") {
+            vk_bindings.push((key.clone(), VkUri::parse(val)?));
         } else {
             set_map.insert(key.clone(), SecretBytes::from_slice(val.as_bytes()));
         }
     }
 
-    if !vg_bindings.is_empty() {
+    if !vk_bindings.is_empty() {
         let Some(db_path) = resolve_shell_db_path(root, dir_cfg.db.as_deref()) else {
-            eprintln!("vaelguard: vault db not configured/unlocked (run 'vaelguard unlock')");
+            eprintln!("vaelkeep: vault db not configured/unlocked (run 'vaelkeep unlock')");
             return emit_unset_only(shell, &prev_exported);
         };
         let Ok(canon_db) = std::fs::canonicalize(&db_path) else {
-            eprintln!("vaelguard: vault db unavailable; clearing exported secrets");
+            eprintln!("vaelkeep: vault db unavailable; clearing exported secrets");
             return emit_unset_only(shell, &prev_exported);
         };
         let Ok(runtime_dir) = resolve_runtime_dir(root) else {
@@ -418,7 +418,7 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
 
         match tokio::time::timeout(
             SHELL_EXPORT_TIMEOUT,
-            resolve_shell_vg_via_daemon(&runtime_dir, &canon_db, require_fips, &vg_bindings),
+            resolve_shell_vk_via_daemon(&runtime_dir, &canon_db, require_fips, &vk_bindings),
         )
         .await
         {
@@ -428,11 +428,11 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
                 }
             }
             Ok(Err(reason)) => {
-                eprintln!("vaelguard: {reason}");
+                eprintln!("vaelkeep: {reason}");
                 return emit_unset_only(shell, &prev_exported);
             }
             Err(_) => {
-                eprintln!("vaelguard: daemon export timed out (500ms); clearing exported secrets");
+                eprintln!("vaelkeep: daemon export timed out (500ms); clearing exported secrets");
                 return emit_unset_only(shell, &prev_exported);
             }
         }
@@ -442,11 +442,11 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
 }
 
 #[allow(clippy::too_many_lines)]
-async fn resolve_shell_vg_via_daemon(
+async fn resolve_shell_vk_via_daemon(
     runtime_dir: &Path,
     canon_db: &Path,
     require_fips: bool,
-    vg_bindings: &[(String, VgUri)],
+    vk_bindings: &[(String, VkUri)],
 ) -> Result<Vec<(String, SecretBytes)>, &'static str> {
     let mut client = DaemonClient::connect_human_with_timeout(runtime_dir, SHELL_EXPORT_TIMEOUT)
         .await
@@ -461,7 +461,7 @@ async fn resolve_shell_vg_via_daemon(
     };
 
     if !status.unlocked_dbs.iter().any(|p| p == canon_db) {
-        return Err("target vault locked in daemon; run 'vaelguard unlock'");
+        return Err("target vault locked in daemon; run 'vaelkeep unlock'");
     }
     if require_fips
         && (!status.fips_only || !status.dbs.iter().any(|d| d.path == canon_db && d.fips_mode))
@@ -485,9 +485,9 @@ async fn resolve_shell_vg_via_daemon(
 
     let now = floor_micros(Timestamp::now_utc()).map_err(|_| "clock error")?;
     let mut secrets_cache: HashMap<String, Vec<SecretSummaryDto>> = HashMap::new();
-    let mut out = Vec::with_capacity(vg_bindings.len());
+    let mut out = Vec::with_capacity(vk_bindings.len());
 
-    for (env_key, uri) in vg_bindings {
+    for (env_key, uri) in vk_bindings {
         validate_shell_env_var(env_key).map_err(|_| "blocked env var name")?;
         let vault_slug = uri.authority().slug().to_owned();
         if !vault_slugs.contains(&vault_slug) {
@@ -553,7 +553,7 @@ async fn resolve_shell_vg_via_daemon(
 
         let secret = match uri.selector() {
             None => SecretBytes::from_slice(revealed.value.expose()),
-            Some(VgSelector::Field(field_key)) => {
+            Some(VkSelector::Field(field_key)) => {
                 let name = field_key.as_str();
                 match name {
                     "value" => SecretBytes::from_slice(revealed.value.expose()),
@@ -575,7 +575,7 @@ async fn resolve_shell_vg_via_daemon(
                     },
                 }
             }
-            Some(VgSelector::Attachment(_)) => {
+            Some(VkSelector::Attachment(_)) => {
                 return Err("attachment selectors are not supported in shell export");
             }
         };
@@ -628,7 +628,7 @@ fn emit_shell_diff(
     let exported_csv: String = set_map.keys().cloned().collect::<Vec<_>>().join(",");
     if exported_csv.len() > MAX_EXPORTED_VARS_BYTES {
         return Err(CliError::InvalidArgs(
-            "exported variable list exceeds 16 KiB __VAELGUARD_EXPORTED limit".to_owned(),
+            "exported variable list exceeds 16 KiB __VAELKEEP_EXPORTED limit".to_owned(),
         ));
     }
     let had_prev_exported = !prev_exported.is_empty();
@@ -777,7 +777,7 @@ fn encode_shell_diff_json(
         if !first_set {
             buf.push(b',');
         }
-        buf.extend_from_slice(br#""__VAELGUARD_EXPORTED":"#);
+        buf.extend_from_slice(br#""__VAELKEEP_EXPORTED":"#);
         serde_json::to_writer(&mut *buf, exported_csv)
             .map_err(|e| CliError::Json(format!("JSON encode failed: {e}")))?;
     }
@@ -795,7 +795,7 @@ fn encode_shell_diff_json(
         if !first_unset {
             buf.push(b',');
         }
-        buf.extend_from_slice(br#""__VAELGUARD_EXPORTED""#);
+        buf.extend_from_slice(br#""__VAELKEEP_EXPORTED""#);
     }
     buf.extend_from_slice(b"]}\n");
     Ok(())
@@ -823,11 +823,11 @@ fn encode_shell_diff_fish(
         buf.extend_from_slice(b"';\n");
     }
     if has_new_exported {
-        let _ = write!(buf, "set -gx __VAELGUARD_EXPORTED '");
+        let _ = write!(buf, "set -gx __VAELKEEP_EXPORTED '");
         write_fish_single_quoted(buf, exported_csv.as_bytes());
         buf.extend_from_slice(b"';\n");
     } else if had_prev_exported {
-        buf.extend_from_slice(b"set -e __VAELGUARD_EXPORTED;\n");
+        buf.extend_from_slice(b"set -e __VAELKEEP_EXPORTED;\n");
     }
     Ok(())
 }
@@ -854,11 +854,11 @@ fn encode_shell_diff_posix(
         buf.extend_from_slice(b"';\n");
     }
     if has_new_exported {
-        let _ = write!(buf, "export __VAELGUARD_EXPORTED='");
+        let _ = write!(buf, "export __VAELKEEP_EXPORTED='");
         write_posix_single_quoted(buf, exported_csv.as_bytes());
         buf.extend_from_slice(b"';\n");
     } else if had_prev_exported {
-        buf.extend_from_slice(b"unset __VAELGUARD_EXPORTED;\n");
+        buf.extend_from_slice(b"unset __VAELKEEP_EXPORTED;\n");
     }
     Ok(())
 }
@@ -897,17 +897,17 @@ fn handle_shell_trust(args: &ArgMatches, json: bool) -> Result<(), CliError> {
         .env
         .iter()
         .map(|(k, v)| {
-            if v.starts_with("vg://") {
+            if v.starts_with("vk://") {
                 TrustBindingSummaryOut {
                     name: sanitize_for_terminal(k),
-                    kind: "vg_uri",
-                    vg_uri: Some(sanitize_for_terminal(v)),
+                    kind: "vk_uri",
+                    vk_uri: Some(sanitize_for_terminal(v)),
                 }
             } else {
                 TrustBindingSummaryOut {
                     name: sanitize_for_terminal(k),
                     kind: "literal",
-                    vg_uri: None,
+                    vk_uri: None,
                 }
             }
         })
@@ -931,7 +931,7 @@ fn handle_shell_trust(args: &ArgMatches, json: bool) -> Result<(), CliError> {
             println!("  vault: {vault}");
         }
         for b in &v.bindings {
-            if let Some(ref uri) = b.vg_uri {
+            if let Some(ref uri) = b.vk_uri {
                 println!("  env {}: {uri}", b.name);
             } else {
                 println!("  env {}: [literal redacted]", b.name);
@@ -1013,7 +1013,7 @@ async fn handle_shell_status(
         None => (None, "none"),
     };
 
-    let (exported_vars, exported_vars_valid) = match std::env::var("__VAELGUARD_EXPORTED") {
+    let (exported_vars, exported_vars_valid) = match std::env::var("__VAELKEEP_EXPORTED") {
         Ok(raw) => match parse_exported_env_names(&raw) {
             Ok(names) => (names, true),
             Err(_) => (Vec::new(), false),
@@ -1060,7 +1060,7 @@ async fn handle_shell_status(
                 println!("exported_vars: {}", s.exported_vars.join(", "));
             }
         } else {
-            println!("exported_vars: [invalid __VAELGUARD_EXPORTED]");
+            println!("exported_vars: [invalid __VAELKEEP_EXPORTED]");
         }
     })
 }
@@ -1182,7 +1182,7 @@ fn render_sh_completion(nodes: &[CmdNode]) -> String {
     use std::fmt::Write as _;
     let mut script = [
         "# POSIX sh does not support programmable tab completion.",
-        "# Supported aliases: vaelguard, vg, vguard, vgd",
+        "# Supported aliases: vaelkeep, vk, vkeep, vkd",
         ":",
         "",
     ]
@@ -1198,7 +1198,7 @@ fn render_sh_completion(nodes: &[CmdNode]) -> String {
 fn render_bash_completion(nodes: &[CmdNode]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "_vaelguard_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local path=\"\"\n  local i=1\n  while [ \"$i\" -lt \"$COMP_CWORD\" ]; do\n    case \"${COMP_WORDS[$i]}\" in\n      -*) ;;\n      *) path=\"${path:+${path}_}${COMP_WORDS[$i]}\" ;;\n    esac\n    i=$((i + 1))\n  done\n  local words=\"\"\n  case \"$path\" in\n",
+        "_vaelkeep_completions() {\n  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n  local path=\"\"\n  local i=1\n  while [ \"$i\" -lt \"$COMP_CWORD\" ]; do\n    case \"${COMP_WORDS[$i]}\" in\n      -*) ;;\n      *) path=\"${path:+${path}_}${COMP_WORDS[$i]}\" ;;\n    esac\n    i=$((i + 1))\n  done\n  local words=\"\"\n  case \"$path\" in\n",
     );
     for node in nodes {
         let key = node.path.join("_");
@@ -1210,7 +1210,7 @@ fn render_bash_completion(nodes: &[CmdNode]) -> String {
         let _ = writeln!(out, "    \"{key}\") words=\"{}\" ;;", words.join(" "));
     }
     out.push_str(
-        "  esac\n  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n}\ncomplete -o default -F _vaelguard_completions vaelguard vg vguard vgd\n",
+        "  esac\n  COMPREPLY=( $(compgen -W \"$words\" -- \"$cur\") )\n}\ncomplete -o default -F _vaelkeep_completions vaelkeep vk vkeep vkd\n",
     );
     out
 }
@@ -1264,9 +1264,9 @@ fn emit_zsh_fn(cmd: &Command, fn_name: &str, out: &mut String) {
 }
 
 fn render_zsh_completion(cli: &Command) -> String {
-    let mut out = String::from("#compdef vaelguard vg vguard vgd\n\n");
-    emit_zsh_fn(cli, "_vaelguard", &mut out);
-    out.push_str("compdef _vaelguard vaelguard vg vguard vgd\n");
+    let mut out = String::from("#compdef vaelkeep vk vkeep vkd\n\n");
+    emit_zsh_fn(cli, "_vaelkeep", &mut out);
+    out.push_str("compdef _vaelkeep vaelkeep vk vkeep vkd\n");
     out
 }
 
@@ -1361,7 +1361,7 @@ fn render_nushell_completion(cli: &Command) -> String {
 fn render_pwsh_completion(nodes: &[CmdNode]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from(
-        "Register-ArgumentCompleter -Native -CommandName @('vaelguard', 'vg', 'vguard', 'vgd') -ScriptBlock {\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $tokens = @()\n  for ($i = 1; $i -lt $commandAst.CommandElements.Count; $i++) {\n    $txt = $commandAst.CommandElements[$i].ToString()\n    if ($txt -notlike '-*' -and $txt -ne $wordToComplete) { $tokens += $txt }\n  }\n  $key = ($tokens -join ' ')\n  $map = @{\n",
+        "Register-ArgumentCompleter -Native -CommandName @('vaelkeep', 'vk', 'vkeep', 'vkd') -ScriptBlock {\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $tokens = @()\n  for ($i = 1; $i -lt $commandAst.CommandElements.Count; $i++) {\n    $txt = $commandAst.CommandElements[$i].ToString()\n    if ($txt -notlike '-*' -and $txt -ne $wordToComplete) { $tokens += $txt }\n  }\n  $key = ($tokens -join ' ')\n  $map = @{\n",
     );
     for node in nodes {
         let key = node.path.join(" ");
@@ -1449,7 +1449,7 @@ mod tests {
             let fips_hook = render_hook_script_with_fips(shell, true);
             assert!(
                 fips_hook.contains(&format!(
-                    "vaelguard --fips shell export {}",
+                    "vaelkeep --fips shell export {}",
                     shell.cli_name()
                 )),
                 "missing --fips in hook for {shell:?}: {fips_hook}"

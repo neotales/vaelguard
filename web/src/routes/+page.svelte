@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * Vaelguard web app shell (Mark 2): session bootstrap, single-instance
+	 * Vaelkeep web app shell (Mark 2): session bootstrap, single-instance
 	 * capabilities and flavor, Certs/Keys visibility preference, workspace
 	 * navigation, lock/sign-out handling, and one-time member-link redemption
 	 * from the URL fragment.
@@ -75,7 +75,7 @@
 		| 'security'
 		| 'audit';
 
-	const CERT_KEY_UI_PREF = 'vaelguard.ui.cert_key_ui_enabled';
+	const CERT_KEY_UI_PREF = 'vaelkeep.ui.cert_key_ui_enabled';
 
 	let health = $state<Health>({ kind: 'down' });
 	let phase = $state<'checking' | Session>('checking');
@@ -523,7 +523,7 @@
 </script>
 
 <svelte:head>
-	<title>vaelguard</title>
+	<title>vaelkeep</title>
 </svelte:head>
 
 <div class="min-h-screen bg-background text-foreground lg:flex lg:h-dvh lg:flex-col">

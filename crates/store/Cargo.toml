@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-store"
+name = "vaelkeep-store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,22 +12,22 @@ description = "Shared VaultStore engine with feature-gated SQLite and PostgreSQL
 
 [features]
 default = []
-sqlite = ["vaelguard-migrations/sqlite", "dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite", "dep:rusqlite", "dep:tokio"]
-postgres = ["vaelguard-migrations/postgres", "dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:url"]
+sqlite = ["vaelkeep-migrations/sqlite", "dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite", "dep:rusqlite", "dep:tokio"]
+postgres = ["vaelkeep-migrations/postgres", "dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:url"]
 
 [dependencies]
-vaelguard-jit.workspace = true
+vaelkeep-jit.workspace = true
 serde.workspace = true
-vaelguard-access.workspace = true
+vaelkeep-access.workspace = true
 async-trait = "0.1.92"
 neotales-dbapi.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 uuid = { version = "1.29.3", features = ["v7"] }
-vaelguard-core = { path = "../core" }
-vaelguard-migrations = { path = "../migrations" }
-vaelguard-seal = { path = "../seal" }
+vaelkeep-core = { path = "../core" }
+vaelkeep-migrations = { path = "../migrations" }
+vaelkeep-seal = { path = "../seal" }
 zeroize.workspace = true
 neotales-dbapi-sqlite = { workspace = true, optional = true }
 neotales-migration-sqlite = { workspace = true, optional = true }

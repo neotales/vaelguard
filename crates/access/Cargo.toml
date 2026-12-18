@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-access"
+name = "vaelkeep-access"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,12 +8,12 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Mark 2 named access policy validation, canonical-selector evaluation, and single-instance scope resolution for Vaelguard"
+description = "Mark 2 named access policy validation, canonical-selector evaluation, and single-instance scope resolution for Vaelkeep"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-vaelguard-core = { path = "../core" }
+vaelkeep-core = { path = "../core" }
 
 [lints]
 workspace = true

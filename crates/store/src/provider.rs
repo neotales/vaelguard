@@ -8,7 +8,7 @@ use neotales_dbapi::query::Query;
 use neotales_dbapi::{
     DbError, Pool, QueryOptions, Row, RowLimit, Session, Transaction, TxOptions, Value,
 };
-use vaelguard_core::{StoreError, StoreFormat};
+use vaelkeep_core::{StoreError, StoreFormat};
 
 use crate::dialect::SqlDialect;
 use crate::params::map_db_error;

@@ -13,18 +13,18 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelguard_access::AccessCapability;
-use vaelguard_core::api::{
+use vaelkeep_access::AccessCapability;
+use vaelkeep_core::api::{
     AttachmentMetaDto, Base64Bytes, ListSecretVersionsResponseDto, SecretDetailDto, SecretFieldDto,
     SecretVersionSummaryDto, SyncSeqResponseDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     AttachmentKey, AuditOutcome, CanonicalSelector, EncryptionMode, FieldKey, FieldStorage,
     FieldTypeHint, Id, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_SECRET, SecretBytes,
     StatefulFieldAdvanceRequest, StoreError, TemplateFieldTarget, Timestamp, VaultAttachment,
-    VaultCapability, VaultSecretField, VaultStore, VgSelector, resolve_selector, validate_uuid_v7,
+    VaultCapability, VaultSecretField, VaultStore, VkSelector, resolve_selector, validate_uuid_v7,
 };
-use vaelguard_seal::{ContextAad, MAX_ATTACHMENT_ENVELOPE_BYTES, OtpAuthUri, OtpKind};
+use vaelkeep_seal::{ContextAad, MAX_ATTACHMENT_ENVELOPE_BYTES, OtpAuthUri, OtpKind};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::pki_ssh_signer::fips_mode;
@@ -93,7 +93,7 @@ async fn load_secret_for_field(
     caller: &CallerContext,
     vault_id: Id,
     secret_id: Id,
-) -> Result<(vaelguard_core::Vault, vaelguard_core::VaultSecret), Response> {
+) -> Result<(vaelkeep_core::Vault, vaelkeep_core::VaultSecret), Response> {
     let vault = load_vault_live(state, caller, vault_id).await?;
     let secret = load_secret_row(state, caller, vault_id, secret_id).await?;
     Ok((vault, secret))
@@ -188,7 +188,7 @@ pub(super) async fn put_field_handler(
         .iter()
         .map(|f| f.field_key.clone())
         .collect();
-    let selector = VgSelector::Field(parsed.clone());
+    let selector = VkSelector::Field(parsed.clone());
     let canonical = match resolve_selector(&template, Some(&selector), &custom_keys) {
         Ok(c) => c,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_field_key"),
@@ -344,7 +344,7 @@ pub(super) async fn delete_field_handler(
         .iter()
         .map(|f| f.field_key.clone())
         .collect();
-    let selector = VgSelector::Field(parsed);
+    let selector = VkSelector::Field(parsed);
     let canonical = match resolve_selector(&template, Some(&selector), &custom_keys) {
         Ok(c) => c,
         Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_field_key"),
@@ -584,7 +584,7 @@ pub(super) async fn reveal_field_handler(
         .iter()
         .map(|f| f.field_key.clone())
         .collect();
-    let selector = VgSelector::Field(parsed);
+    let selector = VkSelector::Field(parsed);
     let canonical = match resolve_selector(&template, Some(&selector), &custom_keys) {
         Ok(c) => c,
         Err(_) => return not_found(),
@@ -733,9 +733,9 @@ pub(super) async fn reveal_field_handler(
                         Ok(b) => SecretBytes::from_slice(&b),
                         Err(resp) => return resp,
                     };
-                    (vaelguard_seal::OtpAlgorithm::Sha1, raw_secret, 6, 30)
+                    (vaelkeep_seal::OtpAlgorithm::Sha1, raw_secret, 6, 30)
                 };
-                let code = match vaelguard_seal::compute_totp_fips(
+                let code = match vaelkeep_seal::compute_totp_fips(
                     alg,
                     &secret_bytes,
                     unix_secs,
@@ -767,7 +767,7 @@ pub(super) async fn reveal_field_handler(
                     Some(c) => c,
                     None => return fail(StatusCode::BAD_REQUEST, "invalid_otp_uri"),
                 };
-                let code_text = match vaelguard_seal::compute_hotp_fips(
+                let code_text = match vaelkeep_seal::compute_hotp_fips(
                     uri.alg,
                     &uri.secret,
                     counter,
@@ -792,8 +792,8 @@ pub(super) async fn reveal_field_handler(
                         Err(resp) => return resp,
                     };
                 let seal_id = Id::now_v7();
-                let encoded = match vaelguard_core::Vgpm2Codec::encode(
-                    &vaelguard_core::Vgpm2Payload::Field(vaelguard_core::SecretText::new(&new_uri)),
+                let encoded = match vaelkeep_core::Vkpm2Codec::encode(
+                    &vaelkeep_core::Vkpm2Payload::Field(vaelkeep_core::SecretText::new(&new_uri)),
                 ) {
                     Ok(e) => e,
                     Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_field_value"),
@@ -901,13 +901,12 @@ pub(super) async fn reveal_field_handler(
                         Err(resp) => return resp,
                     };
                 let seal_id = Id::now_v7();
-                let encoded =
-                    match vaelguard_core::Vgpm2Codec::encode(&vaelguard_core::Vgpm2Payload::Field(
-                        vaelguard_core::SecretText::new(&new_text),
-                    )) {
-                        Ok(e) => e,
-                        Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_field_value"),
-                    };
+                let encoded = match vaelkeep_core::Vkpm2Codec::encode(
+                    &vaelkeep_core::Vkpm2Payload::Field(vaelkeep_core::SecretText::new(&new_text)),
+                ) {
+                    Ok(e) => e,
+                    Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_field_value"),
+                };
                 let aad = match ContextAad::secret_field(
                     caller.scope_id,
                     vault_id,
@@ -1513,7 +1512,7 @@ pub(super) async fn create_attachment_handler(
     };
     let byte_len = plaintext.len() as u64;
     let attachment = VaultAttachment {
-        meta: vaelguard_core::VaultAttachmentMeta {
+        meta: vaelkeep_core::VaultAttachmentMeta {
             vault_id,
             secret_id,
             attachment_id,
@@ -1524,7 +1523,7 @@ pub(super) async fn create_attachment_handler(
             byte_len,
             seal_id,
         },
-        blob: vaelguard_core::VaultAttachmentBlob {
+        blob: vaelkeep_core::VaultAttachmentBlob {
             vault_id,
             secret_id,
             attachment_id,
@@ -1734,7 +1733,7 @@ pub(super) async fn download_attachment_handler(
                 &vault,
                 &kek,
                 &mut cache,
-                vaelguard_core::SlotLayer::VaultDek,
+                vaelkeep_core::SlotLayer::VaultDek,
                 kid,
             )
             .await
@@ -1773,7 +1772,7 @@ pub(super) async fn download_attachment_handler(
                 &vault,
                 &kek,
                 &mut cache,
-                vaelguard_core::SlotLayer::OuterServerDek,
+                vaelkeep_core::SlotLayer::OuterServerDek,
                 outer_id,
             )
             .await
@@ -1837,7 +1836,7 @@ pub(super) async fn download_attachment_handler(
 // ---------------------------------------------------------------------------
 
 fn version_summary_from_meta(
-    meta: &vaelguard_core::VaultSecretVersionMeta,
+    meta: &vaelkeep_core::VaultSecretVersionMeta,
 ) -> Result<SecretVersionSummaryDto, Response> {
     Ok(SecretVersionSummaryDto {
         secret_id: meta.id,

@@ -13,7 +13,7 @@ pub mod vm;
 pub use lease::*;
 pub use types::*;
 /// Access checks required by the integrating application before driver calls.
-pub use vaelguard_access::{AccessCapability, AccessKind, EmptyPolicy};
+pub use vaelkeep_access::{AccessCapability, AccessKind, EmptyPolicy};
 
 /// Category-only failures; no upstream errors or response bodies are retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

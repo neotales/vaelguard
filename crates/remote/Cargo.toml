@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-remote"
+name = "vaelkeep-remote"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ homepage.workspace = true
 [dependencies]
 async-trait = "0.1.92"
 neotales-vaults.workspace = true
-vaelguard-core = { path = "../core" }
-vaelguard-import-kdbx.workspace = true
+vaelkeep-core = { path = "../core" }
+vaelkeep-import-kdbx.workspace = true
 zeroize.workspace = true
 tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
 serde.workspace = true

@@ -1,4 +1,4 @@
-//! Centralized, zeroizing UI state for `vaelguard-desktop` (Mark 2).
+//! Centralized, zeroizing UI state for `vaelkeep-desktop` (Mark 2).
 //!
 //! Enforces `INV-UI-01`:
 //! - Data-driven [`EntryEditorState`] for Create vs Edit/NewVersion rendered
@@ -17,17 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Pixels, SecretCopy, TextEdit, Tx, Waker};
-use vaelguard_client::{ClientError, LocalVaultClient, MergeStrategy};
-use vaelguard_core::api::{
+use vaelkeep_client::{ClientError, LocalVaultClient, MergeStrategy};
+use vaelkeep_core::api::{
     CapabilitiesDto, CertSummaryDto, CreateSecretDto, KeySummaryDto, SecretDetailDto,
     SecretFieldDto, SecretFieldUpdateDto, SecretTagDto, TemplateDto, UpdateSecretDto,
     WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldStorage, FieldTypeHint, Id, KeyBody, KeyKind as CoreKeyKind, KeyUsage, PatchField,
     SecretBytes, SecretText, ShareDomain, TemplateFieldTarget, VaultIconKind, parse_rfc3339_micros,
 };
-use vaelguard_daemon::SshAgentStatus;
+use vaelkeep_daemon::SshAgentStatus;
 use zeroize::Zeroizing;
 
 use crate::backend::{
@@ -75,7 +75,7 @@ pub enum RightPaneView {
     /// Selected entry metadata + masked secret viewer + custom fields + attachments + OTP + version history.
     #[default]
     Detail,
-    /// Multi-`.vgdb` switcher, shared daemon connect, and multi-factor unlock/init.
+    /// Multi-`.vkdb` switcher, shared daemon connect, and multi-factor unlock/init.
     LocalUnlock,
     /// Create a new vault (Remote only; Local is single-vault).
     NewVault,
@@ -87,9 +87,9 @@ pub enum RightPaneView {
     GroupsAndIcons,
     /// Standalone CSPRNG Password & Diceware Passphrase Generator + Offline Breach Check.
     Generator,
-    /// `age` VGA2 Export / Import and `.vgdb` Merge panel.
+    /// `age` VKA2 Export / Import and `.vkdb` Merge panel.
     ImportExportMerge,
-    /// Scoped Agent Policies & show-once `vgc_*` tokens panel.
+    /// Scoped Agent Policies & show-once `vkc_*` tokens panel.
     AgentPolicies,
     /// Local database backup, Litestream YAML, and Cloud Sync panel.
     BackupAndSync,
@@ -294,7 +294,7 @@ pub enum PendingEditorNav {
         /// Secret UUID.
         secret_id: Id,
     },
-    /// Switch active `.vgdb` profile in the sidebar.
+    /// Switch active `.vkdb` profile in the sidebar.
     SwitchDbProfile(String),
 }
 
@@ -319,7 +319,7 @@ pub(crate) enum BgTaskOutcome {
     },
     /// Local client init/unlock finished off-thread.
     LocalClient {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         path: PathBuf,
         /// Optional profile alias to attach.
         alias: Option<String>,
@@ -593,7 +593,7 @@ fn template_field_drafts(template: Option<&TemplateDto>) -> Vec<CustomFieldDraft
     let Some(t) = template else {
         return Vec::new();
     };
-    let mut defs: Vec<&vaelguard_core::api::TemplateFieldDto> = t
+    let mut defs: Vec<&vaelkeep_core::api::TemplateFieldDto> = t
         .fields
         .iter()
         .filter(|f| f.target == TemplateFieldTarget::Custom)
@@ -888,7 +888,7 @@ impl EntryEditorState {
                 // sending empty values would fail hint validation on create.
                 continue;
             }
-            if vaelguard_core::FieldKey::parse(name).is_err() {
+            if vaelkeep_core::FieldKey::parse(name).is_err() {
                 return Err(format!("Invalid field key '{name}'."));
             }
             out.push(SecretFieldDto {
@@ -1030,7 +1030,7 @@ impl EntryEditorState {
             if name.is_empty() {
                 continue;
             }
-            if vaelguard_core::FieldKey::parse(&name).is_err() {
+            if vaelkeep_core::FieldKey::parse(&name).is_err() {
                 return Err(format!("Invalid field key '{name}'."));
             }
             let initial_val = self
@@ -1351,7 +1351,7 @@ impl ImportModalState {
 /// Key / Certificate / PFX Export modal form state.
 pub struct ExportModalState {
     /// Target export format.
-    pub format: vaelguard_client::KeyOrCertExportFormat,
+    pub format: vaelkeep_client::KeyOrCertExportFormat,
     /// Destination path for atomic `0600` file write.
     pub dest_path_edit: TextEdit,
     /// Optional explicit passphrase override (`.secure()`).
@@ -1363,7 +1363,7 @@ pub struct ExportModalState {
 impl Default for ExportModalState {
     fn default() -> Self {
         Self {
-            format: vaelguard_client::KeyOrCertExportFormat::Pkcs8EncryptedPem,
+            format: vaelkeep_client::KeyOrCertExportFormat::Pkcs8EncryptedPem,
             dest_path_edit: TextEdit::new(""),
             passphrase_override_edit: TextEdit::new("").secure(),
             error: None,
@@ -1512,11 +1512,11 @@ impl Default for DetailMoveState {
     }
 }
 
-/// Complete Rune application state for `vaelguard-desktop`.
+/// Complete Rune application state for `vaelkeep-desktop`.
 pub struct DesktopApp {
     /// Dedicated Tokio runtime for executing async `DesktopBackend` operations.
     pub(crate) tokio_rt: Arc<tokio::runtime::Runtime>,
-    /// Unified backend controller (Local `.vgdb` + Shared Daemon + Remote HTTP + Sync).
+    /// Unified backend controller (Local `.vkdb` + Shared Daemon + Remote HTTP + Sync).
     pub backend: DesktopBackend,
     /// Selected top-level vault collection.
     pub domain_view: DomainView,
@@ -1596,7 +1596,7 @@ pub struct DesktopApp {
     // Search input
     pub search_edit: TextEdit,
 
-    // Multi-.vgdb profile & daemon inputs
+    // Multi-.vkdb profile & daemon inputs
     pub db_alias_edit: TextEdit,
     pub daemon_runtime_dir_edit: TextEdit,
 
@@ -1659,7 +1659,7 @@ pub struct DesktopApp {
     pub gen_phrase_include_number: bool,
     pub breach_hashlist_path_edit: TextEdit,
 
-    // age VGA2 Export / Import & .vgdb Merge + KDBX
+    // age VKA2 Export / Import & .vkdb Merge + KDBX
     pub kdbx_path_edit: TextEdit,
     pub kdbx_keyfile_edit: TextEdit,
     pub kdbx_passphrase_edit: TextEdit,
@@ -1672,11 +1672,11 @@ pub struct DesktopApp {
     pub age_import_mode_idx: usize,
     pub age_import_secret_edit: TextEdit,
     pub age_import_ssh_path_edit: TextEdit,
-    pub merge_vgdb_path_edit: TextEdit,
-    pub merge_vgdb_passphrase_edit: TextEdit,
+    pub merge_vkdb_path_edit: TextEdit,
+    pub merge_vkdb_passphrase_edit: TextEdit,
     pub merge_strategy: MergeStrategy,
 
-    // Agent Policies & vgc_* Tokens
+    // Agent Policies & vkc_* Tokens
     pub policy_name_edit: TextEdit,
     pub policy_effect_is_deny: bool,
     pub policy_path_pattern_edit: TextEdit,
@@ -1732,7 +1732,7 @@ impl fmt::Debug for DesktopApp {
             .field("custom_field_value_edit", &"[redacted]")
             .field("age_export_passphrase_edit", &"[redacted]")
             .field("age_import_secret_edit", &"[redacted]")
-            .field("merge_vgdb_passphrase_edit", &"[redacted]")
+            .field("merge_vkdb_passphrase_edit", &"[redacted]")
             .field("remote_auth_secret_edit", &"[redacted]")
             .field("remote_unlock_secret_edit", &"[redacted]")
             .finish_non_exhaustive()
@@ -1777,7 +1777,7 @@ impl DesktopApp {
             RightPaneView::LocalUnlock
         };
         let initial_db_path = backend.local_db_path().map_or_else(
-            || "vaelguard-local.vgdb".to_owned(),
+            || "vaelkeep-local.vkdb".to_owned(),
             |p| p.display().to_string(),
         );
         let mut app = Self {
@@ -1874,17 +1874,17 @@ impl DesktopApp {
             kdbx_path_edit: TextEdit::new(""),
             kdbx_keyfile_edit: TextEdit::new(""),
             kdbx_passphrase_edit: TextEdit::new("").secure(),
-            age_export_path_edit: TextEdit::new("vault-export.vga2.age"),
+            age_export_path_edit: TextEdit::new("vault-export.vka2.age"),
             age_export_mode_idx: 2,
             age_export_recipient_edit: TextEdit::new(""),
             age_export_passphrase_edit: TextEdit::new("").secure(),
             age_export_armored: true,
-            age_import_path_edit: TextEdit::new("vault-export.vga2.age"),
+            age_import_path_edit: TextEdit::new("vault-export.vka2.age"),
             age_import_mode_idx: 2,
             age_import_secret_edit: TextEdit::new("").secure(),
             age_import_ssh_path_edit: TextEdit::new(""),
-            merge_vgdb_path_edit: TextEdit::new(""),
-            merge_vgdb_passphrase_edit: TextEdit::new("").secure(),
+            merge_vkdb_path_edit: TextEdit::new(""),
+            merge_vkdb_passphrase_edit: TextEdit::new("").secure(),
             merge_strategy: MergeStrategy::KeepBoth,
             policy_name_edit: TextEdit::new(""),
             policy_effect_is_deny: false,
@@ -1903,7 +1903,7 @@ impl DesktopApp {
             selected_policy_ids: Vec::new(),
             agent_token_label_edit: TextEdit::new(""),
             agent_token_max_uses_edit: TextEdit::new(""),
-            backup_dest_edit: TextEdit::new("vaelguard-backup.vgdb"),
+            backup_dest_edit: TextEdit::new("vaelkeep-backup.vkdb"),
             litestream_url_edit: TextEdit::new(""),
             selected_sync_remote_vault_id: None,
             remote_url_edit: TextEdit::new("http://127.0.0.1:8787"),
@@ -2095,7 +2095,7 @@ impl DesktopApp {
         self.age_export_passphrase_edit.replace_text("");
         self.age_import_secret_edit.replace_text("");
         self.age_import_ssh_path_edit.replace_text("");
-        self.merge_vgdb_passphrase_edit.replace_text("");
+        self.merge_vkdb_passphrase_edit.replace_text("");
         self.remote_auth_secret_edit.replace_text("");
         self.remote_unlock_secret_edit.replace_text("");
         self.ssh_agent_api_key_edit.replace_text("");
@@ -2250,7 +2250,7 @@ impl DesktopApp {
         ));
     }
 
-    /// Disconnect from the shared `vaelguard-daemon` via the unified session wipe.
+    /// Disconnect from the shared `vaelkeep-daemon` via the unified session wipe.
     pub fn disconnect_daemon(&mut self, tx: Option<&mut Tx>) {
         self.wipe_session_and_caches(tx);
         self.backend.disconnect_daemon();
@@ -2262,7 +2262,7 @@ impl DesktopApp {
         self.set_info("Disconnected from shared daemon.");
     }
 
-    /// Disconnect from the remote `vaelguard-server` via the unified session wipe.
+    /// Disconnect from the remote `vaelkeep-server` via the unified session wipe.
     pub fn disconnect_remote(&mut self, tx: Option<&mut Tx>) {
         self.wipe_session_and_caches(tx);
         self.backend.disconnect_remote();
@@ -2629,7 +2629,7 @@ impl DesktopApp {
         if self.backend.generated_secret().is_none() {
             let _ = self
                 .backend
-                .generate_password(&vaelguard_seal::PasswordGenConfig::default());
+                .generate_password(&vaelkeep_seal::PasswordGenConfig::default());
         }
         self.active_modal = ActiveModal::PasswordGenerator { target };
     }
@@ -2677,9 +2677,9 @@ impl DesktopApp {
         self.open_dropdown = OpenDropdown::None;
         self.export_modal = ExportModalState {
             format: if is_cert {
-                vaelguard_client::KeyOrCertExportFormat::CertPem
+                vaelkeep_client::KeyOrCertExportFormat::CertPem
             } else {
-                vaelguard_client::KeyOrCertExportFormat::Pkcs8EncryptedPem
+                vaelkeep_client::KeyOrCertExportFormat::Pkcs8EncryptedPem
             },
             dest_path_edit: TextEdit::new(""),
             passphrase_override_edit: TextEdit::new("").secure(),
@@ -2759,14 +2759,14 @@ impl DesktopApp {
                             self.pane = RightPaneView::Detail;
                             self.set_info(if create_new {
                                 if self.backend.is_fips_mode() {
-                                    "FIPS VGDB1 vault initialized and unlocked."
+                                    "FIPS VKDB1 vault initialized and unlocked."
                                 } else {
-                                    "Local .vgdb initialized and unlocked."
+                                    "Local .vkdb initialized and unlocked."
                                 }
                             } else if self.backend.is_fips_mode() {
-                                "FIPS VGDB1 vault unlocked."
+                                "FIPS VKDB1 vault unlocked."
                             } else {
-                                "Local .vgdb vault unlocked."
+                                "Local .vkdb vault unlocked."
                             });
                         }
                         Err(e) => self.set_error(e),

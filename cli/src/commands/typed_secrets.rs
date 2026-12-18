@@ -7,25 +7,25 @@ use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::read_bounded_regular_file;
-use vaelguard::key_import::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::read_bounded_regular_file;
+use vaelkeep::key_import::{
     infer_cert_export_format, infer_key_export_format, load_certificate, load_key,
     parse_cert_encoding, parse_cert_export_format, parse_key_export_format, parse_key_kind,
     parse_key_usage, parse_key_visibility,
 };
-use vaelguard_client::{ClientError, LocalVaultClient, RemoteClient};
-use vaelguard_core::api::{
+use vaelkeep_client::{ClientError, LocalVaultClient, RemoteClient};
+use vaelkeep_core::api::{
     CertSummaryDto, CreateCertDto, CreateKeyDto, CreateSecretDto, KeySummaryDto,
     MemberShareCreateDto, MemberShareRedeemDto, PatchField, RevealSecretRequestDto, SecretFieldDto,
     SecretFieldUpdateDto, SecretSummaryDto, SecretTagDto, TemplateDto, UpdateCertDto,
     UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldStorage, FieldTypeHint, Id, KeyKind, KeyUsage, PathSegment, SecretBytes, SecretKey,
-    SecretTemplateManifest, SecretText, ShareDomain, VgUri,
+    SecretTemplateManifest, SecretText, ShareDomain, VkUri,
 };
-use vaelguard_seal::MAX_CRYPTO_FILE_BYTES;
+use vaelkeep_seal::MAX_CRYPTO_FILE_BYTES;
 
 use crate::commands::entries::{RevealedView, extract_revealed_field};
 use crate::commands::{
@@ -75,7 +75,7 @@ struct RevokeOut {
     revoked: bool,
 }
 
-fn cert_meta_json(c: &vaelguard_core::VaultCertMeta) -> serde_json::Value {
+fn cert_meta_json(c: &vaelkeep_core::VaultCertMeta) -> serde_json::Value {
     serde_json::json!({
         "id": c.id,
         "vault_id": c.vault_id,
@@ -86,28 +86,28 @@ fn cert_meta_json(c: &vaelguard_core::VaultCertMeta) -> serde_json::Value {
         "subject": c.subject,
         "issuer": c.issuer,
         "serial": c.serial,
-        "not_before": vaelguard_core::format_rfc3339_micros(c.not_before).unwrap_or_default(),
-        "not_after": vaelguard_core::format_rfc3339_micros(c.not_after).unwrap_or_default(),
+        "not_before": vaelkeep_core::format_rfc3339_micros(c.not_before).unwrap_or_default(),
+        "not_after": vaelkeep_core::format_rfc3339_micros(c.not_after).unwrap_or_default(),
         "key_id": c.key_id,
         "disabled": c.disabled,
         "row_version": c.row_version,
     })
 }
 
-fn key_meta_json(k: &vaelguard_core::VaultKeyMeta) -> serde_json::Value {
+fn key_meta_json(k: &vaelkeep_core::VaultKeyMeta) -> serde_json::Value {
     serde_json::json!({
         "id": k.id,
         "vault_id": k.vault_id,
         "name": k.name,
         "description": k.description,
         "key_usage": k.key_usage.as_str(),
-        "key_kind": k.key_kind.map(vaelguard_core::KeyKind::as_str),
+        "key_kind": k.key_kind.map(vaelkeep_core::KeyKind::as_str),
         "visibility": k.visibility.as_str(),
         "algorithm": k.algorithm,
         "fingerprint": k.fingerprint,
         "comment": k.comment,
         "disabled": k.disabled,
-        "revoked_at": k.revoked_at.map(|t| vaelguard_core::format_rfc3339_micros(t).unwrap_or_default()),
+        "revoked_at": k.revoked_at.map(|t| vaelkeep_core::format_rfc3339_micros(t).unwrap_or_default()),
         "row_version": k.row_version,
     })
 }
@@ -496,7 +496,7 @@ async fn upsert_typed(
 async fn full_key(
     _leaf: &str,
     local: &LocalVaultClient,
-    row: &vaelguard_core::VaultSecret,
+    row: &vaelkeep_core::VaultSecret,
 ) -> String {
     let groups = local.list_groups().await.unwrap_or_default();
     let prefix = row
@@ -654,7 +654,7 @@ fn parse_tags(args: &ArgMatches) -> Result<Vec<SecretTagDto>, CliError> {
     Ok(out)
 }
 
-/// Handle `vaelguard secret <subcommand>`.
+/// Handle `vaelkeep secret <subcommand>`.
 pub async fn handle_secret(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -721,14 +721,14 @@ async fn handle_secret_list(
                         disabled: row.disabled,
                         expires_at: row
                             .expires_at
-                            .map(vaelguard_core::format_rfc3339_micros)
+                            .map(vaelkeep_core::format_rfc3339_micros)
                             .transpose()?,
                         deleted_at: row
                             .deleted_at
-                            .map(vaelguard_core::format_rfc3339_micros)
+                            .map(vaelkeep_core::format_rfc3339_micros)
                             .transpose()?,
-                        created_at: vaelguard_core::format_rfc3339_micros(row.created_at)?,
-                        updated_at: vaelguard_core::format_rfc3339_micros(row.updated_at)?,
+                        created_at: vaelkeep_core::format_rfc3339_micros(row.created_at)?,
+                        updated_at: vaelkeep_core::format_rfc3339_micros(row.updated_at)?,
                         row_version: row.row_version,
                     });
                 }
@@ -923,7 +923,7 @@ async fn handle_versions(
                 .map(|m| VersionRowOut {
                     row_version: m.row_version,
                     secret_type: m.secret_type,
-                    recorded_at: vaelguard_core::format_rfc3339_micros(m.recorded_at)
+                    recorded_at: vaelkeep_core::format_rfc3339_micros(m.recorded_at)
                         .unwrap_or_default(),
                 })
                 .collect()
@@ -1080,7 +1080,7 @@ async fn handle_secret_delete(
     })
 }
 
-/// Handle `vaelguard cert <subcommand>`.
+/// Handle `vaelkeep cert <subcommand>`.
 pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
@@ -1102,7 +1102,7 @@ pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
 async fn resolve_local_cert(
     local: &LocalVaultClient,
     name_or_id: &str,
-) -> Result<vaelguard_core::VaultCertMeta, CliError> {
+) -> Result<vaelkeep_core::VaultCertMeta, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
         return Ok(local.get_cert_meta(id).await?);
     }
@@ -1347,7 +1347,7 @@ async fn handle_cert_export(
     ensure_local_only(root, "cert export")?;
     let TargetClient::Local(local) = target else {
         return Err(CliError::InvalidArgs(
-            "cert export operates on local .vgdb databases".to_owned(),
+            "cert export operates on local .vkdb databases".to_owned(),
         ));
     };
     let name_or_id = required_str(args, "name-or-id")?;
@@ -1417,7 +1417,7 @@ async fn handle_cert_reveal(
             stdout
                 .write_all(&body.leaf)
                 .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
-            if body.encoding == vaelguard_core::CertEncoding::Pem && !body.leaf.ends_with(b"\n") {
+            if body.encoding == vaelkeep_core::CertEncoding::Pem && !body.leaf.ends_with(b"\n") {
                 stdout
                     .write_all(b"\n")
                     .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
@@ -1426,7 +1426,7 @@ async fn handle_cert_reveal(
                 stdout
                     .write_all(c)
                     .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
-                if body.encoding == vaelguard_core::CertEncoding::Pem && !c.ends_with(b"\n") {
+                if body.encoding == vaelkeep_core::CertEncoding::Pem && !c.ends_with(b"\n") {
                     stdout.write_all(b"\n").map_err(|e| {
                         CliError::Io(format!("failed writing stdout: {}", e.kind()))
                     })?;
@@ -1527,7 +1527,7 @@ async fn handle_cert_link_key(
 async fn resolve_local_key(
     local: &LocalVaultClient,
     name_or_id: &str,
-) -> Result<vaelguard_core::VaultKeyMeta, CliError> {
+) -> Result<vaelkeep_core::VaultKeyMeta, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
         return Ok(local.get_key_meta(id).await?);
     }
@@ -1555,7 +1555,7 @@ async fn resolve_remote_key(
         .ok_or(CliError::Client(ClientError::NotFound))
 }
 
-/// Handle `vaelguard key <subcommand>`.
+/// Handle `vaelkeep key <subcommand>`.
 pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
@@ -1677,7 +1677,7 @@ async fn handle_key_generate(
     ensure_local_only(root, "key generate")?;
     let TargetClient::Local(local) = target else {
         return Err(CliError::InvalidArgs(
-            "key generate operates on local .vgdb databases".to_owned(),
+            "key generate operates on local .vkdb databases".to_owned(),
         ));
     };
     let entry_name = derive_entry_name(
@@ -1808,7 +1808,7 @@ async fn handle_key_export(
     ensure_local_only(root, "key export")?;
     let TargetClient::Local(local) = target else {
         return Err(CliError::InvalidArgs(
-            "key export operates on local .vgdb databases".to_owned(),
+            "key export operates on local .vkdb databases".to_owned(),
         ));
     };
     let name_or_id = required_str(args, "name-or-id")?;
@@ -1852,7 +1852,7 @@ async fn handle_key_reveal(
         TargetClient::Local(local) => {
             let meta = resolve_local_key(local, name_or_id).await?;
             let body = local.reveal_key(meta.id).await?;
-            if let vaelguard_core::KeyBodyFormat::GenericRaw(bytes) = &body.format {
+            if let vaelkeep_core::KeyBodyFormat::GenericRaw(bytes) = &body.format {
                 if json {
                     #[derive(Serialize)]
                     struct KeyRevealJson {
@@ -2238,7 +2238,7 @@ fn split_login_set_passwords(
     }
 }
 
-/// Handle `vaelguard template <ls|get|create|retire>`.
+/// Handle `vaelkeep template <ls|get|create|retire>`.
 pub async fn handle_template(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -2300,7 +2300,7 @@ pub async fn handle_template(
                     let manifest = dto.to_manifest().map_err(|_| {
                         CliError::InvalidArgs("invalid template manifest".to_owned())
                     })?;
-                    vaelguard_core::validate_template_manifest(&manifest).map_err(|_| {
+                    vaelkeep_core::validate_template_manifest(&manifest).map_err(|_| {
                         CliError::InvalidArgs("template manifest failed validation".to_owned())
                     })?;
                     local.publish_template(&manifest).await?;
@@ -2336,7 +2336,7 @@ pub async fn handle_template(
     }
 }
 
-/// Handle `vaelguard member-share <create|revoke|redeem|ls>`.
+/// Handle `vaelkeep member-share <create|revoke|redeem|ls>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_member_share(
     root: &ArgMatches,
@@ -2474,7 +2474,7 @@ fn parse_id_arg(args: &ArgMatches, id: &str) -> Result<Id, CliError> {
     Id::parse_str(raw).map_err(|_| CliError::InvalidArgs(format!("invalid --{id} UUID")))
 }
 
-/// Handle `vaelguard version <ls|get|restore>`.
+/// Handle `vaelkeep version <ls|get|restore>`.
 pub async fn handle_version(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -2495,7 +2495,7 @@ pub async fn handle_version(
                         .map(|m| VersionRowOut {
                             row_version: m.row_version,
                             secret_type: m.secret_type,
-                            recorded_at: vaelguard_core::format_rfc3339_micros(m.recorded_at)
+                            recorded_at: vaelkeep_core::format_rfc3339_micros(m.recorded_at)
                                 .unwrap_or_default(),
                         })
                         .collect()
@@ -2570,18 +2570,18 @@ pub async fn handle_version(
     }
 }
 
-/// Handle `vaelguard resolve <vg://(<vault>|~<mount>)/<key>[#<selector>]>`.
+/// Handle `vaelkeep resolve <vk://(<vault>|~<mount>)/<key>[#<selector>]>`.
 pub async fn handle_resolve(
     root: &ArgMatches,
     sub: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let raw_uri = required_str(sub, "uri")?;
-    let uri = VgUri::parse(raw_uri)?;
+    let uri = VkUri::parse(raw_uri)?;
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     let secret = match &target {
-        TargetClient::Local(local) => local.resolve_vg_uri(&uri).await?,
-        TargetClient::Remote(remote) => remote.resolve_vg_uri(&uri).await?,
+        TargetClient::Local(local) => local.resolve_vk_uri(&uri).await?,
+        TargetClient::Remote(remote) => remote.resolve_vk_uri(&uri).await?,
     };
     if json {
         let utf8 = std::str::from_utf8(secret.expose())

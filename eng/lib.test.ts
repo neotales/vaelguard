@@ -37,7 +37,7 @@ test('buildPathEnv retains PATH and adds existing user tool directories once', (
 });
 
 test('ensurePrivateDir creates a private directory', () => {
-	const dir = mkdtempSync({ prefix: 'vaelguard-private-' });
+	const dir = mkdtempSync({ prefix: 'vaelkeep-private-' });
 	try {
 		const nested = path.join(dir, 'private');
 		ensurePrivateDir(nested);
@@ -54,7 +54,7 @@ test('ensurePrivateDir creates a private directory', () => {
 });
 
 test('removeIfExistsSync ignores missing paths and removes existing paths', () => {
-	const dir = mkdtempSync({ prefix: 'vaelguard-remove-' });
+	const dir = mkdtempSync({ prefix: 'vaelkeep-remove-' });
 	const file = path.join(dir, 'file');
 	try {
 		writeTextFileSync(file, 'test');
@@ -72,7 +72,7 @@ test('removeIfExistsSync ignores missing paths and removes existing paths', () =
 });
 
 test('isExecutableFileSync checks executable files', () => {
-	const dir = mkdtempSync({ prefix: 'vaelguard-executable-' });
+	const dir = mkdtempSync({ prefix: 'vaelkeep-executable-' });
 	const file = path.join(dir, 'program');
 	try {
 		writeTextFileSync(file, 'test');
@@ -99,28 +99,28 @@ test('isTruthyEnv accepts common truthy values and rejects falsey values', () =>
 
 test('resolveScriptArgv removes VaelJS KEY=VALUE prefixes and combines configured args', () => {
 	assert.deepEqual(
-		resolveScriptArgv(undefined, ['vjs', 'VAELGUARD_OFFLINE=1', 'eng/build.vts', '--help']),
+		resolveScriptArgv(undefined, ['vjs', 'VAELKEEP_OFFLINE=1', 'eng/build.vts', '--help']),
 		['--help']
 	);
-	const previous = process.env.VAELGUARD_TEST_ARGS;
-	process.env.VAELGUARD_TEST_ARGS = '--offline --skip-desktop';
+	const previous = process.env.VAELKEEP_TEST_ARGS;
+	process.env.VAELKEEP_TEST_ARGS = '--offline --skip-desktop';
 	try {
-		assert.deepEqual(resolveScriptArgv('VAELGUARD_TEST_ARGS', ['vjs', 'eng/test.vts']), [
+		assert.deepEqual(resolveScriptArgv('VAELKEEP_TEST_ARGS', ['vjs', 'eng/test.vts']), [
 			'--offline',
 			'--skip-desktop'
 		]);
 	} finally {
-		if (previous === undefined) delete process.env.VAELGUARD_TEST_ARGS;
-		else process.env.VAELGUARD_TEST_ARGS = previous;
+		if (previous === undefined) delete process.env.VAELKEEP_TEST_ARGS;
+		else process.env.VAELKEEP_TEST_ARGS = previous;
 	}
 });
 
 test('isMainModule finds the entry path even when env prefixes precede it', () => {
 	const modulePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib.ts');
 	const moduleUrl = pathToFileURL(modulePath).href;
-	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', modulePath]), true);
+	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELKEEP_OFFLINE=1', modulePath]), true);
 	assert.equal(isMainModule(pathToFileURL(path.resolve('lib.ts')).href, ['vjs', 'lib.ts']), true);
-	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', '/repo/other.ts']), false);
+	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELKEEP_OFFLINE=1', '/repo/other.ts']), false);
 });
 
 test('extractSetCookies handles getSetCookie, plain headers and combined cookie strings', () => {

@@ -9,8 +9,8 @@ use std::{
     process::{Child, Command, Output},
     time::Duration,
 };
-use vaelguard_core::KeyBytes;
-use vaelguard_server::{AuthMode, AuthSettings, Settings, app_with};
+use vaelkeep_core::KeyBytes;
+use vaelkeep_server::{AuthMode, AuthSettings, Settings, app_with};
 
 const PASSWORD: &str = "DisposableLivePassword123!";
 struct ChildGuard(Child);
@@ -121,10 +121,10 @@ fn rule(entries: Value, capabilities: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set VAELSPIRE_TEST_BINARY to the locally built vaelspire binary"]
 async fn live_vaelspire_group_policy_cli() {
-    if std::env::var("VAELGUARD_CLI_LIVE_CHILD").as_deref() != Ok("1") {
+    if std::env::var("VAELKEEP_CLI_LIVE_CHILD").as_deref() != Ok("1") {
         let mut child = Command::new(std::env::current_exe().unwrap());
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("VAELGUARD_") {
+            if key.to_string_lossy().starts_with("VAELKEEP_") {
                 child.env_remove(key);
             }
         }
@@ -136,7 +136,7 @@ async fn live_vaelspire_group_policy_cli() {
                     "--ignored",
                     "--nocapture"
                 ])
-                .env("VAELGUARD_CLI_LIVE_CHILD", "1")
+                .env("VAELKEEP_CLI_LIVE_CHILD", "1")
                 .status()
                 .unwrap()
                 .success(),
@@ -209,8 +209,8 @@ async fn live_vaelspire_group_policy_cli() {
         .post(
             "/admin/oidc/clients",
             json!({
-                "client_id":"vaelguard-live","name":"CLI E2E","confidential":true,
-                "redirect_uris":["https://vaelguard.example/callback"],
+                "client_id":"vaelkeep-live","name":"CLI E2E","confidential":true,
+                "redirect_uris":["https://vaelkeep.example/callback"],
                 "allowed_scopes":["openid","email","vault:read","vault:reveal"]
             }),
             201,
@@ -219,16 +219,16 @@ async fn live_vaelspire_group_policy_cli() {
     let mint = || async {
         // S256 of the fixed public test verifier below; no signing/token mock.
         let approved = external.post("/oauth2/authorize", json!({
-            "client_id":"vaelguard-live","redirect_uri":"https://vaelguard.example/callback",
+            "client_id":"vaelkeep-live","redirect_uri":"https://vaelkeep.example/callback",
             "scope":"openid email vault:read vault:reveal",
             "code_challenge":"RdRNttOmCA0w7u_4ZDgvHDBKTLlg6Rw6FdCxWN4z06M","code_challenge_method":"S256"
         }), 200).await;
         live_json(
             client.post(format!("{issuer}/oauth2/token")).json(&json!({
-                "grant_type":"authorization_code","client_id":"vaelguard-live",
+                "grant_type":"authorization_code","client_id":"vaelkeep-live",
                 "client_secret":oidc["client_secret"],"code":approved["code"],
-                "redirect_uri":"https://vaelguard.example/callback",
-                "code_verifier":"vaelguard-live-pkce-verifier-012345678901234567890123"
+                "redirect_uri":"https://vaelkeep.example/callback",
+                "code_verifier":"vaelkeep-live-pkce-verifier-012345678901234567890123"
             })),
             200,
         )
@@ -271,7 +271,7 @@ async fn live_vaelspire_group_policy_cli() {
     let url = format!("http://{address}");
     let router = app_with(
         Settings::new(dir.path().join("vault.sqlite"))
-            .with_instance_flavor(vaelguard_core::InstanceFlavor::Business)
+            .with_instance_flavor(vaelkeep_core::InstanceFlavor::Business)
             .with_key([61; 32])
             .with_admin("admin@live.test", PASSWORD)
             .with_initial_vault_kek(KeyBytes::new([62; 32]))
@@ -281,7 +281,7 @@ async fn live_vaelspire_group_policy_cli() {
                 mode: AuthMode::Hybrid,
                 vaelspire_url: Some(issuer.clone()),
                 vaelspire_issuer: Some(issuer.clone()),
-                vaelspire_audience: Some("vaelguard-live".into()),
+                vaelspire_audience: Some("vaelkeep-live".into()),
                 vaelspire_jwks_url: Some(format!("{issuer}/.well-known/jwks.json")),
                 vaelspire_userinfo_url: Some(format!("{issuer}/oauth2/userinfo")),
                 vaelspire_allow_loopback_http: true,
@@ -328,20 +328,20 @@ async fn live_vaelspire_group_policy_cli() {
         )
         .await;
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_vaelguard"))
+        Command::new(env!("CARGO_BIN_EXE_vaelkeep"))
             .args([
                 "--server",
                 &url,
                 "--access-token-env",
-                "VAELGUARD_ACCESS_TOKEN",
+                "VAELKEEP_ACCESS_TOKEN",
             ])
             .args(args)
-            .env("VAELGUARD_ACCESS_TOKEN", token)
-            .env_remove("VAELGUARD_API_KEY")
-            .env_remove("VAELGUARD_LOCAL_DB")
-            .env("VAELGUARD_CONFIG_DIR", dir.path().join("config"))
-            .env("VAELGUARD_DATA_DIR", dir.path().join("data"))
-            .env("VAELGUARD_RUNTIME_DIR", dir.path().join("runtime"))
+            .env("VAELKEEP_ACCESS_TOKEN", token)
+            .env_remove("VAELKEEP_API_KEY")
+            .env_remove("VAELKEEP_LOCAL_DB")
+            .env("VAELKEEP_CONFIG_DIR", dir.path().join("config"))
+            .env("VAELKEEP_DATA_DIR", dir.path().join("data"))
+            .env("VAELKEEP_RUNTIME_DIR", dir.path().join("runtime"))
             .env("NO_COLOR", "1")
             .output()
             .unwrap()

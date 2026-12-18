@@ -7,13 +7,13 @@ use clap::ArgMatches;
 use ed25519_dalek::SigningKey;
 use p256::SecretKey as P256SecretKey;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::{read_bounded_regular_file, write_regular_file_0600};
-use vaelguard_client::{ClientError, LocalVaultClient};
-use vaelguard_core::api::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::{read_bounded_regular_file, write_regular_file_0600};
+use vaelkeep_client::{ClientError, LocalVaultClient};
+use vaelkeep_core::api::{
     CreateGroupDto, ParentIdPatch, SecretFieldDto, UpdateGroupDto, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     BUILTIN_ICONS, FieldStorage, FieldTypeHint, Id, KeyBytes, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES,
     SecretBytes, SecretText, VaultGroup, validate_rp_id,
 };
@@ -162,7 +162,7 @@ fn group_to_out(g: &VaultGroup) -> GroupOut {
     }
 }
 
-/// Handle `vaelguard group <subcommand>`.
+/// Handle `vaelkeep group <subcommand>`.
 pub async fn handle_group(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "group")?;
     let local = open_local(
@@ -378,7 +378,7 @@ async fn create_nested_groups(
     last_created.ok_or(CliError::Client(ClientError::Conflict))
 }
 
-/// Handle `vaelguard tag <subcommand>`.
+/// Handle `vaelkeep tag <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_tag(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "tag")?;
@@ -433,7 +433,7 @@ pub async fn handle_tag(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Resu
                 .map(|t| format!("{}={}", t.tag_key, t.tag_value))
                 .collect();
             for raw in kvs {
-                let pair = vaelguard_core::api::SecretTagDto::parse_pair(raw).map_err(|_| {
+                let pair = vaelkeep_core::api::SecretTagDto::parse_pair(raw).map_err(|_| {
                     CliError::InvalidArgs(format!("invalid tag pair '{raw}'; expected key=value"))
                 })?;
                 let canonical = pair.as_pair();
@@ -484,7 +484,7 @@ pub async fn handle_tag(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Resu
     }
 }
 
-/// Handle `vaelguard field <subcommand>`.
+/// Handle `vaelkeep field <subcommand>`.
 pub async fn handle_field(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "field")?;
     let local = open_local(
@@ -664,7 +664,7 @@ const fn type_hint_kind(hint: FieldTypeHint) -> &'static str {
     }
 }
 
-/// Handle `vaelguard files <subcommand>`.
+/// Handle `vaelkeep files <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_files(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "files")?;
@@ -825,7 +825,7 @@ fn guess_mime(filename: &str) -> &'static str {
     }
 }
 
-/// Handle `vaelguard icon <subcommand>`.
+/// Handle `vaelkeep icon <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_icon(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "icon")?;
@@ -845,8 +845,8 @@ pub async fn handle_icon(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
                 .map(|ic| IconOut {
                     id: ic.id.clone(),
                     kind: match ic.kind {
-                        vaelguard_core::VaultIconKind::BuiltIn => "builtin",
-                        vaelguard_core::VaultIconKind::CustomPng => "custom_png",
+                        vaelkeep_core::VaultIconKind::BuiltIn => "builtin",
+                        vaelkeep_core::VaultIconKind::CustomPng => "custom_png",
                     },
                     width: ic.width,
                     height: ic.height,
@@ -969,7 +969,7 @@ pub async fn resolve_icon_ref(
     Ok(icon_ref.to_owned())
 }
 
-/// Handle `vaelguard passkey <subcommand>`.
+/// Handle `vaelkeep passkey <subcommand>`.
 pub async fn handle_passkey(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -1054,7 +1054,7 @@ pub async fn handle_passkey(
 
 async fn passkey_meta(
     local: &LocalVaultClient,
-    row: &vaelguard_core::VaultSecret,
+    row: &vaelkeep_core::VaultSecret,
 ) -> Result<PasskeyMetaOut, CliError> {
     let revealed = local.reveal_secret(row.id).await?;
     let field = revealed
@@ -1098,8 +1098,8 @@ async fn handle_passkey_add(
         .get_one::<String>("alg")
         .map_or("es256", String::as_str);
     let (alg_label, key_kind) = match alg_str.to_ascii_lowercase().as_str() {
-        "es256" => ("es256", vaelguard_core::KeyKind::EcP256),
-        "ed25519" => ("ed25519", vaelguard_core::KeyKind::Ed25519),
+        "es256" => ("es256", vaelkeep_core::KeyKind::EcP256),
+        "ed25519" => ("ed25519", vaelkeep_core::KeyKind::Ed25519),
         _ => {
             return Err(CliError::InvalidArgs(format!(
                 "invalid --alg '{alg_str}'; expected es256 or ed25519"
@@ -1136,7 +1136,7 @@ async fn handle_passkey_add(
     });
 
     let key_str = path.trim_matches('/').to_owned();
-    let dto = vaelguard_core::api::CreateSecretDto {
+    let dto = vaelkeep_core::api::CreateSecretDto {
         id: None,
         group_id: None,
         leaf_key: None,
@@ -1152,7 +1152,7 @@ async fn handle_passkey_add(
         expires_at: None,
         // The passkey JSON is both the primary value (the login template
         // requires a non-empty primary) and the sealed `passkey` field.
-        value: Some(vaelguard_core::api::WireSecretBytes::new(
+        value: Some(vaelkeep_core::api::WireSecretBytes::new(
             SecretBytes::from_slice(body_json.to_string().as_bytes()),
         )),
         notes: None,

@@ -28,12 +28,12 @@ change its authorization kind.
 
 Listing establishes an allowed policy witness before calling a driver and
 filters every result by that item's policy decision. Metadata does not contain
-values. `vg/resolve` additionally retains its existing administrator requirement.
+values. `vk/resolve` additionally retains its existing administrator requirement.
 Legacy resolver adapters are secret-only; `http_json` does not implement remote
 listing or mutation.
 
 Disk writes retain an adjacent OS lock through atomic 0600 replacement and sync.
-Database snapshots use tenant-isolated optimistic revisions and separate VG01
+Database snapshots use tenant-isolated optimistic revisions and separate VK01
 envelopes for the KDBX bytes, password, and optional key file. Every envelope binds
 tenant, backend, revision, and purpose. Database mounts require an unlocked server.
 Unlock verifies all three envelopes and the KEK label of every live database

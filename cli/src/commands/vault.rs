@@ -1,11 +1,11 @@
-//! `vaelguard vault ...` (`v ...`) command handlers (local singleton or `--server`).
+//! `vaelkeep vault ...` (`v ...`) command handlers (local singleton or `--server`).
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard_client::save_config;
-use vaelguard_core::api::{CreateVaultDto, VaultDto};
-use vaelguard_core::{Id, VaultKind, VaultSlug};
+use vaelkeep::error::CliError;
+use vaelkeep_client::save_config;
+use vaelkeep_core::api::{CreateVaultDto, VaultDto};
+use vaelkeep_core::{Id, VaultKind, VaultSlug};
 
 use crate::commands::{
     TargetClient, load_config_strict, local_vault_to_dto, open_target, resolve_remote_vault,
@@ -24,7 +24,7 @@ struct UseVaultOut {
     active_vault: String,
 }
 
-/// Handle `vaelguard vault <subcommand>`.
+/// Handle `vaelkeep vault <subcommand>`.
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     if let Some(("use", args)) = sub.subcommand() {
         return handle_use_vault(args, json);
@@ -125,7 +125,7 @@ async fn handle_create(
     let dto = match target {
         TargetClient::Local(_) => {
             return Err(CliError::InvalidArgs(
-                "local .vgdb databases hold exactly one vault (created by 'vaelguard init'); use --server to create additional vaults"
+                "local .vkdb databases hold exactly one vault (created by 'vaelkeep init'); use --server to create additional vaults"
                     .to_owned(),
             ));
         }
@@ -164,7 +164,7 @@ async fn handle_delete(
     let vault_id = match target {
         TargetClient::Local(_) => {
             return Err(CliError::InvalidArgs(
-                "the singleton local vault cannot be deleted; remove the .vgdb file to destroy it"
+                "the singleton local vault cannot be deleted; remove the .vkdb file to destroy it"
                     .to_owned(),
             ));
         }

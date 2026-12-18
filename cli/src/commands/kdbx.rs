@@ -12,15 +12,15 @@ use reqwest::Method;
 use serde::Serialize;
 use serde_json::json;
 use std::path::PathBuf;
-use vaelguard::{
+use vaelkeep::{
     error::CliError,
     fs_safe::{read_bounded_regular_file, write_new_file_0600},
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     CreateSecretDto, RevealSecretRequestDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{SecretBytes, SecretKey, SecretText, Timestamp};
-use vaelguard_import_kdbx::{self as keepass, KdbxBundle, KdbxCredentialsInput, KdbxEntry};
+use vaelkeep_core::{SecretBytes, SecretKey, SecretText, Timestamp};
+use vaelkeep_import_kdbx::{self as keepass, KdbxBundle, KdbxCredentialsInput, KdbxEntry};
 use zeroize::Zeroizing;
 
 struct PendingImport {
@@ -39,13 +39,13 @@ pub(super) struct Upload {
 
 #[derive(Serialize)]
 struct Import {
-    vault_id: vaelguard_core::Id,
+    vault_id: vaelkeep_core::Id,
     #[serde(flatten)]
     upload: Upload,
 }
 #[derive(Serialize)]
 struct Export {
-    vault_id: vaelguard_core::Id,
+    vault_id: vaelkeep_core::Id,
     password: WireSecretText,
 }
 
@@ -161,7 +161,7 @@ pub async fn handle(
     let creds = credentials(root)?;
     if resolve_target_mode(root)? == TargetMode::Remote {
         let api = Api::new(root, true)?;
-        let vaults: vaelguard_core::api::ListVaultsResponseDto = api.get(&["vaults"], &[]).await?;
+        let vaults: vaelkeep_core::api::ListVaultsResponseDto = api.get(&["vaults"], &[]).await?;
         let vault = if let Some(wanted) = text(root, "vault") {
             vaults
                 .vaults
@@ -274,8 +274,8 @@ pub async fn handle(
             for (name, value) in &data.fields {
                 let hint = manifest
                     .field(name)
-                    .map_or(vaelguard_core::FieldTypeHint::Text, |d| d.type_hint);
-                let () = vaelguard_core::validate_field_value(hint, value.as_str(), false)
+                    .map_or(vaelkeep_core::FieldTypeHint::Text, |d| d.type_hint);
+                let () = vaelkeep_core::validate_field_value(hint, value.as_str(), false)
                     .map_err(|_| transfer_error())?;
             }
             pending.push(PendingImport {
@@ -292,7 +292,7 @@ pub async fn handle(
                 .map(Timestamp::from_unix_timestamp)
                 .transpose()
                 .map_err(|_| transfer_error())?;
-            let fields: Vec<vaelguard_core::api::SecretFieldDto> = item
+            let fields: Vec<vaelkeep_core::api::SecretFieldDto> = item
                 .data
                 .fields
                 .iter()
@@ -300,11 +300,11 @@ pub async fn handle(
                     let (type_hint, encrypted) = match manifest.field(name) {
                         Some(def) => (
                             def.type_hint,
-                            def.storage == vaelguard_core::FieldStorage::Sealed,
+                            def.storage == vaelkeep_core::FieldStorage::Sealed,
                         ),
-                        None => (vaelguard_core::FieldTypeHint::Text, true),
+                        None => (vaelkeep_core::FieldTypeHint::Text, true),
                     };
-                    vaelguard_core::api::SecretFieldDto {
+                    vaelkeep_core::api::SecretFieldDto {
                         field_id: None,
                         name: name.clone(),
                         label: None,
@@ -319,10 +319,10 @@ pub async fn handle(
                     }
                 })
                 .collect();
-            let tags: Vec<vaelguard_core::api::SecretTagDto> = item
+            let tags: Vec<vaelkeep_core::api::SecretTagDto> = item
                 .tags
                 .iter()
-                .filter_map(|tag| vaelguard_core::api::SecretTagDto::parse_pair(tag).ok())
+                .filter_map(|tag| vaelkeep_core::api::SecretTagDto::parse_pair(tag).ok())
                 .collect();
             let dto = CreateSecretDto {
                 key: Some(item.path.clone()),
@@ -336,7 +336,7 @@ pub async fn handle(
                 ))),
                 notes: item.data.notes.clone().map(WireSecretText::new),
                 expires_at: expiry
-                    .map(vaelguard_core::format_rfc3339_micros)
+                    .map(vaelkeep_core::format_rfc3339_micros)
                     .transpose()?,
                 fields,
                 tags,
@@ -346,7 +346,7 @@ pub async fn handle(
         }
         show(json_output, &json!({"imported":count}))
     } else {
-        let mut bundle = KdbxBundle::new("Vaelguard export");
+        let mut bundle = KdbxBundle::new("Vaelkeep export");
         let mut budget = ExportBudget::default();
         let groups = local.list_groups().await?;
         for row in local.list_secrets(false).await? {
@@ -408,7 +408,7 @@ fn insert_unique(bundle: &mut KdbxBundle, path: &str, entry: KdbxEntry) -> Resul
 
 async fn remote_snapshot(
     root: &ArgMatches,
-    vault_id: vaelguard_core::Id,
+    vault_id: vaelkeep_core::Id,
 ) -> Result<KdbxBundle, CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     let TargetClient::Remote(remote) = &target else {
@@ -421,7 +421,7 @@ async fn remote_snapshot(
             || summary
                 .expires_at
                 .as_deref()
-                .map(vaelguard_core::parse_rfc3339_micros)
+                .map(vaelkeep_core::parse_rfc3339_micros)
                 .transpose()?
                 .is_some_and(|t| t <= Timestamp::now_utc())
         {
@@ -461,7 +461,7 @@ async fn remote_snapshot(
         let tags: Vec<String> = summary
             .tags
             .iter()
-            .map(vaelguard_core::SecretTagDto::as_pair)
+            .map(vaelkeep_core::SecretTagDto::as_pair)
             .collect();
         budget.account(data.password.len(), &summary.key, &tags)?;
         let mut entry = to_entry(&summary.key, &data);
@@ -470,7 +470,7 @@ async fn remote_snapshot(
         entry.expires_unix = summary
             .expires_at
             .as_deref()
-            .map(vaelguard_core::parse_rfc3339_micros)
+            .map(vaelkeep_core::parse_rfc3339_micros)
             .transpose()?
             .map(Timestamp::unix_timestamp);
         insert_unique(&mut expected, &summary.key, entry)?;

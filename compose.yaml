@@ -1,22 +1,22 @@
 x-server: &server
   build: .
-  image: vaelguard-server:local
+  image: vaelkeep-server:local
   ports:
-    - "127.0.0.1:${VAELGUARD_PORT:-8787}:8787"
+    - "127.0.0.1:${VAELKEEP_PORT:-8787}:8787"
   env_file:
-    - path: ${VAELGUARD_ENV_FILE:-.vaelguard/server.env}
+    - path: ${VAELKEEP_ENV_FILE:-.vaelkeep/server.env}
       required: false
   environment: &server-env
-    VAELGUARD_CONFIG: /etc/vaelguard/server.toml
-    VAELGUARD_AUTH_KEY: ${VAELGUARD_AUTH_KEY:?Set VAELGUARD_AUTH_KEY}
-    VAELGUARD_ADMIN_EMAIL: ${VAELGUARD_ADMIN_EMAIL:?Set VAELGUARD_ADMIN_EMAIL}
-    VAELGUARD_ADMIN_PASSWORD: ${VAELGUARD_ADMIN_PASSWORD:?Set VAELGUARD_ADMIN_PASSWORD}
-    VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL-}
+    VAELKEEP_CONFIG: /etc/vaelkeep/server.toml
+    VAELKEEP_AUTH_KEY: ${VAELKEEP_AUTH_KEY:?Set VAELKEEP_AUTH_KEY}
+    VAELKEEP_ADMIN_EMAIL: ${VAELKEEP_ADMIN_EMAIL:?Set VAELKEEP_ADMIN_EMAIL}
+    VAELKEEP_ADMIN_PASSWORD: ${VAELKEEP_ADMIN_PASSWORD:?Set VAELKEEP_ADMIN_PASSWORD}
+    VAELKEEP_DATABASE_URL: ${VAELKEEP_DATABASE_URL-}
   configs:
     - source: server-config
-      target: /etc/vaelguard/server.toml
+      target: /etc/vaelkeep/server.toml
   volumes:
-    - vaelguard-data:/data
+    - vaelkeep-data:/data
   security_opt:
     - no-new-privileges:true
   read_only: true
@@ -27,21 +27,21 @@ x-server: &server
   restart: unless-stopped
 
 services:
-  vaelguard:
+  vaelkeep:
     <<: *server
   postgres:
     profiles: [postgres]
     image: postgres:17-alpine
     ports:
-      - "127.0.0.1:${VAELGUARD_DB_PORT:-5432}:5432"
+      - "127.0.0.1:${VAELKEEP_DB_PORT:-5432}:5432"
     environment:
-      POSTGRES_DB: vaelguard
-      POSTGRES_USER: vaelguard
-      POSTGRES_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
+      POSTGRES_DB: vaelkeep
+      POSTGRES_USER: vaelkeep
+      POSTGRES_PASSWORD: ${VAELKEEP_DB_PASSWORD-}
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vaelguard -d vaelguard"]
+      test: ["CMD-SHELL", "pg_isready -U vaelkeep -d vaelkeep"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -49,13 +49,13 @@ services:
     profiles: [mysql]
     image: mysql:8.4
     ports:
-      - "127.0.0.1:${VAELGUARD_DB_PORT:-3306}:3306"
+      - "127.0.0.1:${VAELKEEP_DB_PORT:-3306}:3306"
     command: ["--log-bin-trust-function-creators=ON"]
     environment:
-      MYSQL_DATABASE: vaelguard
-      MYSQL_USER: vaelguard
-      MYSQL_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
-      MYSQL_ROOT_PASSWORD: ${VAELGUARD_DB_ROOT_PASSWORD-}
+      MYSQL_DATABASE: vaelkeep
+      MYSQL_USER: vaelkeep
+      MYSQL_PASSWORD: ${VAELKEEP_DB_PASSWORD-}
+      MYSQL_ROOT_PASSWORD: ${VAELKEEP_DB_ROOT_PASSWORD-}
     volumes:
       - mysql-data:/var/lib/mysql
     healthcheck:
@@ -68,13 +68,13 @@ services:
     profiles: [mariadb]
     image: mariadb:11
     ports:
-      - "127.0.0.1:${VAELGUARD_DB_PORT:-3306}:3306"
+      - "127.0.0.1:${VAELKEEP_DB_PORT:-3306}:3306"
     command: ["--log-bin-trust-function-creators=ON"]
     environment:
-      MARIADB_DATABASE: vaelguard
-      MARIADB_USER: vaelguard
-      MARIADB_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
-      MARIADB_ROOT_PASSWORD: ${VAELGUARD_DB_ROOT_PASSWORD-}
+      MARIADB_DATABASE: vaelkeep
+      MARIADB_USER: vaelkeep
+      MARIADB_PASSWORD: ${VAELKEEP_DB_PASSWORD-}
+      MARIADB_ROOT_PASSWORD: ${VAELKEEP_DB_ROOT_PASSWORD-}
     volumes:
       - mariadb-data:/var/lib/mysql
     healthcheck:
@@ -83,40 +83,40 @@ services:
       timeout: 5s
       retries: 30
       start_period: 30s
-  vaelguard-postgres:
+  vaelkeep-postgres:
     <<: *server
     profiles: [postgres]
     environment:
       <<: *server-env
-      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-postgres://invalid}
+      VAELKEEP_DATABASE_URL: ${VAELKEEP_DATABASE_URL:-postgres://invalid}
     depends_on:
       postgres:
         condition: service_healthy
-  vaelguard-mysql:
+  vaelkeep-mysql:
     <<: *server
     profiles: [mysql]
     environment:
       <<: *server-env
-      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-mysql://invalid}
+      VAELKEEP_DATABASE_URL: ${VAELKEEP_DATABASE_URL:-mysql://invalid}
     depends_on:
       mysql:
         condition: service_healthy
-  vaelguard-mariadb:
+  vaelkeep-mariadb:
     <<: *server
     profiles: [mariadb]
     environment:
       <<: *server-env
-      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-mysql://invalid}
+      VAELKEEP_DATABASE_URL: ${VAELKEEP_DATABASE_URL:-mysql://invalid}
     depends_on:
       mariadb:
         condition: service_healthy
 
 configs:
   server-config:
-    file: ${VAELGUARD_CONFIG_FILE:-.vaelguard/server-8787.toml}
+    file: ${VAELKEEP_CONFIG_FILE:-.vaelkeep/server-8787.toml}
 
 volumes:
-  vaelguard-data:
+  vaelkeep-data:
   postgres-data:
   mysql-data:
   mariadb-data:

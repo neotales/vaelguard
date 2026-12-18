@@ -1,11 +1,11 @@
 //! Bounds and redaction checks; no network or real cloud credentials.
-use vaelguard_remote::kdbx_store::{KdbxRemoteStore, KdbxSnapshot, KdbxStorage};
-use vaelguard_remote::object_store::{MemoryObjectStore, ObjectStore, validate_url};
-use vaelguard_remote::{
+use vaelkeep_remote::kdbx_store::{KdbxRemoteStore, KdbxSnapshot, KdbxStorage};
+use vaelkeep_remote::object_store::{MemoryObjectStore, ObjectStore, validate_url};
+use vaelkeep_remote::{
     CanonicalSelector, Id, KdbxAttachment, KdbxBundle, KdbxCredentialsInput, KdbxCustomField,
     KdbxEntry, KdbxFieldValue, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, MemoryRemoteStore, MountSlug,
     ROOT_UUID, RemoteError, RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes,
-    SecretKey, StoreError, VgSelector, VgUri, export_bytes, validate_mark2_key, validate_path,
+    SecretKey, StoreError, VkSelector, VkUri, export_bytes, validate_mark2_key, validate_path,
 };
 use zeroize::Zeroizing;
 
@@ -75,8 +75,8 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
     let key = SecretKey::parse("group/entry").expect("key");
     let caps = remote.selector_capabilities();
     assert_eq!(caps, RemoteSelectorCapabilities::external_value_only());
-    assert!(remote.supports_selector(&VgSelector::parse("value").expect("selector")));
-    assert!(remote.supports_selector(&VgSelector::parse("password").expect("selector")));
+    assert!(remote.supports_selector(&VkSelector::parse("value").expect("selector")));
+    assert!(remote.supports_selector(&VkSelector::parse("password").expect("selector")));
     // Canonicalization for a primary-value-only store: None/#value/#password
     // -> Value; everything else -> Unsupported (before any provider call).
     assert_eq!(
@@ -84,7 +84,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
         CanonicalSelector::Value
     );
     for field in ["value", "password"] {
-        let selector = VgSelector::parse(field).expect("selector");
+        let selector = VkSelector::parse(field).expect("selector");
         assert_eq!(
             remote.canonicalize_selector(Some(&selector)).expect(field),
             CanonicalSelector::Value,
@@ -92,7 +92,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
         );
     }
     for field in ["username", "url", "notes", "token"] {
-        let selector = VgSelector::parse(field).expect("selector");
+        let selector = VkSelector::parse(field).expect("selector");
         assert_eq!(
             remote.canonicalize_selector(Some(&selector)),
             Err(RemoteError::Unsupported),
@@ -100,7 +100,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
         );
     }
     for field in ["username", "url", "notes", "token"] {
-        let selector = VgSelector::parse(field).expect("selector");
+        let selector = VkSelector::parse(field).expect("selector");
         assert!(!remote.supports_selector(&selector), "{field}");
         assert_eq!(
             remote
@@ -110,7 +110,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
             "{field}"
         );
     }
-    let attachment = VgSelector::parse("attachment:note.txt").expect("selector");
+    let attachment = VkSelector::parse("attachment:note.txt").expect("selector");
     assert_eq!(
         remote.canonicalize_selector(Some(&attachment)),
         Err(RemoteError::Unsupported)
@@ -137,7 +137,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
                 RemoteKind::Secret,
                 scope_id,
                 &key,
-                Some(&VgSelector::parse("password").expect("selector")),
+                Some(&VkSelector::parse("password").expect("selector")),
             )
             .await
             .expect("password alias")
@@ -165,7 +165,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
     // KDBX capability set advertises the full selector surface.
     let kdbx_caps = RemoteSelectorCapabilities::kdbx_full();
     for field in ["value", "username", "url", "notes", "anything"] {
-        let selector = VgSelector::parse(field).expect("selector");
+        let selector = VkSelector::parse(field).expect("selector");
         assert!(kdbx_caps.supports(Some(&selector)), "{field}");
         assert!(kdbx_caps.check(Some(&selector)).is_ok(), "{field}");
     }
@@ -174,7 +174,7 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
 
 #[test]
 fn mark2_mount_uri_and_error_mapping() {
-    let uri = VgUri::parse("vg://~team-shared/prod/api/key#password").expect("mount uri");
+    let uri = VkUri::parse("vk://~team-shared/prod/api/key#password").expect("mount uri");
     assert!(uri.authority().is_mount());
     assert_eq!(uri.authority().slug(), "team-shared");
     assert_eq!(
@@ -443,10 +443,10 @@ async fn kdbx_canonical_selectors_fail_closed_on_ambiguous_aliases() {
     entry.username = "ada".to_owned();
     entry.url = "https://db.example".to_owned();
     entry.password = Some(SecretBytes::from_slice(b"fixture-password"));
-    entry.notes = Some(vaelguard_remote::SecretText::new("fixture-notes"));
+    entry.notes = Some(vaelkeep_remote::SecretText::new("fixture-notes"));
     entry.custom_fields.push(KdbxCustomField::new(
         "token",
-        KdbxFieldValue::Text(vaelguard_remote::SecretText::new("fixture-token")),
+        KdbxFieldValue::Text(vaelkeep_remote::SecretText::new("fixture-token")),
     ));
     entry.attachments.push(KdbxAttachment {
         name: "note.txt".to_owned(),
@@ -476,7 +476,7 @@ async fn kdbx_canonical_selectors_fail_closed_on_ambiguous_aliases() {
         ("url", CanonicalSelector::Url),
         ("notes", CanonicalSelector::Notes),
     ] {
-        let selector = VgSelector::parse(raw).expect("selector");
+        let selector = VkSelector::parse(raw).expect("selector");
         assert_eq!(
             store.canonicalize_selector(Some(&selector)).expect(raw),
             expected,
@@ -493,7 +493,7 @@ async fn kdbx_canonical_selectors_fail_closed_on_ambiguous_aliases() {
         "pass",
         "user",
     ] {
-        let selector = VgSelector::parse(alias).expect("selector");
+        let selector = VkSelector::parse(alias).expect("selector");
         assert_eq!(
             store.canonicalize_selector(Some(&selector)),
             Err(RemoteError::Unsupported),
@@ -517,7 +517,7 @@ async fn kdbx_canonical_selectors_fail_closed_on_ambiguous_aliases() {
         ("token", b"fixture-token".as_slice()),
         ("attachment:note.txt", b"fixture-attachment".as_slice()),
     ] {
-        let selector = VgSelector::parse(raw).expect("selector");
+        let selector = VkSelector::parse(raw).expect("selector");
         assert_eq!(
             store
                 .reveal_selector(RemoteKind::Secret, scope_id, &key, Some(&selector))

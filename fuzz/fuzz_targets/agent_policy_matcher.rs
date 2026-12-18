@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{
+use vaelkeep_core::{
     AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, GrantEffect, Id, KeyBytes,
     LocalFactorKind, SecretKey, VaultAgentPolicy, VaultAgentToken, evaluate_agent_policies,
     parse_agent_allowed_commands, parse_agent_allowed_fields, parse_agent_policy_ids,
@@ -80,7 +80,7 @@ fuzz_target!(|data: &[u8]| {
         scope_id: tid,
         vault_id: vid,
         label: "fuzz-token".to_owned(),
-        token_prefix: "vgc_aaaaaaaaaaaa".to_owned(),
+        token_prefix: "vkc_aaaaaaaaaaaa".to_owned(),
         token_hash: KeyBytes::new([0x22; 32]),
         policy_ids: vec![pid],
         expires_at: None,

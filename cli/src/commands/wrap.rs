@@ -12,10 +12,10 @@ use clap::ArgMatches;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::{read_bounded_reader, read_bounded_regular_file};
-use vaelguard_core::api::WireSecretText;
-use vaelguard_store::ext::wrap::{MAX_WRAP_PAYLOAD_BYTES, validate_wrap_token};
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::{read_bounded_reader, read_bounded_regular_file};
+use vaelkeep_core::api::WireSecretText;
+use vaelkeep_store::ext::wrap::{MAX_WRAP_PAYLOAD_BYTES, validate_wrap_token};
 use zeroize::Zeroizing;
 
 #[derive(Deserialize, Serialize)]
@@ -131,7 +131,7 @@ fn token_from_env(args: &ArgMatches) -> Result<Zeroizing<String>, CliError> {
     let token = Zeroizing::new(value);
     if !validate_wrap_token(token.as_str()) {
         return Err(CliError::InvalidArgs(
-            "wrap token must be 'vgw_' followed by 43 base64url characters".into(),
+            "wrap token must be 'vkw_' followed by 43 base64url characters".into(),
         ));
     }
     Ok(token)
@@ -167,32 +167,32 @@ mod tests {
 
     #[test]
     fn commands_never_accept_a_raw_token_argument() {
-        let cli = vaelguard::cli::build_cli();
+        let cli = vaelkeep::cli::build_cli();
         cli.clone().debug_assert();
         assert!(
             cli.clone()
-                .try_get_matches_from(["vg", "unwrap", "--token-env", "WRAP_TOKEN"])
+                .try_get_matches_from(["vk", "unwrap", "--token-env", "WRAP_TOKEN"])
                 .is_ok()
         );
         assert!(
             cli.clone()
-                .try_get_matches_from(["vg", "wrap", "lookup", "--token-env", "WRAP_TOKEN"])
+                .try_get_matches_from(["vk", "wrap", "lookup", "--token-env", "WRAP_TOKEN"])
                 .is_ok()
         );
-        assert!(cli.clone().try_get_matches_from(["vg", "unwrap"]).is_err());
+        assert!(cli.clone().try_get_matches_from(["vk", "unwrap"]).is_err());
         assert!(
             cli.clone()
-                .try_get_matches_from(["vg", "unwrap", "--token", "vgw_raw"])
+                .try_get_matches_from(["vk", "unwrap", "--token", "vkw_raw"])
                 .is_err()
         );
         assert!(
             cli.clone()
-                .try_get_matches_from(["vg", "wrap", "--ttl", "9"])
+                .try_get_matches_from(["vk", "wrap", "--ttl", "9"])
                 .is_err()
         );
         assert!(
             cli.clone()
-                .try_get_matches_from(["vg", "wrap", "--ttl", "86401"])
+                .try_get_matches_from(["vk", "wrap", "--ttl", "86401"])
                 .is_err()
         );
     }

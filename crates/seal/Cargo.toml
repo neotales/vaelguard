@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-seal"
+name = "vaelkeep-seal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,10 +8,10 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Self-describing VG01 authenticated binary envelope and composite local unlock combiner for vaelguard."
+description = "Self-describing VK01 authenticated binary envelope and composite local unlock combiner for vaelkeep."
 
 [dependencies]
-vaelguard-core = { path = "../core" }
+vaelkeep-core = { path = "../core" }
 aes = { version = "0.9.4", features = ["zeroize"] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = { version = "0.6.0", features = ["zeroize"] }

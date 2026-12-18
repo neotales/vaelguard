@@ -15,10 +15,10 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vaelguard_access::{AccessCapability as Cap, AccessKind, AccessRequest, Effect, EmptyPolicy};
-use vaelguard_core::{ActorKind, AuditOutcome, Id, StoreError, api::WireSecretText};
-use vaelguard_jit::{JitCredential, TargetConfig};
-use vaelguard_store::ext::jit::{JitLease, JitRequest, JitTarget};
+use vaelkeep_access::{AccessCapability as Cap, AccessKind, AccessRequest, Effect, EmptyPolicy};
+use vaelkeep_core::{ActorKind, AuditOutcome, Id, StoreError, api::WireSecretText};
+use vaelkeep_jit::{JitCredential, TargetConfig};
+use vaelkeep_store::ext::jit::{JitLease, JitRequest, JitTarget};
 use zeroize::Zeroizing;
 
 type ApiResult = Result<Response, Response>;
@@ -345,7 +345,7 @@ struct Issued {
     certificate: Option<WireSecretText>,
 }
 fn issued(lease: JitLease, credential: &JitCredential) -> Issued {
-    fn wire(v: Option<&vaelguard_jit::SecretText>) -> Option<WireSecretText> {
+    fn wire(v: Option<&vaelkeep_jit::SecretText>) -> Option<WireSecretText> {
         v.map(|s| WireSecretText::from_str_slice(s.expose()))
     }
     let certificate = credential.certificate.as_ref().map(|blob| {

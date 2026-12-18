@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tower::ServiceExt as _;
 use url::Url;
-use vaelguard_server::{
+use vaelkeep_server::{
     AuthMode, AuthSettings, Settings, app_with,
     vaelspire::{self, VaelspireAuth},
 };
@@ -41,14 +41,14 @@ impl Key {
         match alg {
             "RS256" => {
                 use rsa::{pkcs8::DecodePrivateKey as _, traits::PublicKeyParts as _};
-                let body = vaelguard_seal::generate_key(
-                    vaelguard_core::KeyKind::Rsa2048,
-                    vaelguard_core::KeyUsage::Signing,
+                let body = vaelkeep_seal::generate_key(
+                    vaelkeep_core::KeyKind::Rsa2048,
+                    vaelkeep_core::KeyUsage::Signing,
                     "",
                     false,
                 )
                 .unwrap();
-                let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+                let vaelkeep_core::KeyBodyFormat::Unified(material) = body.format else {
                     panic!("unified key");
                 };
                 let der = material.private_key.unwrap();
@@ -256,8 +256,8 @@ impl Mock {
             mode,
             vaelspire_url: Some(self.url.clone()),
             vaelspire_issuer: Some(self.url.clone()),
-            vaelspire_audience: Some("vaelguard".into()),
-            vaelspire_client_id: Some("vaelguard-test".into()),
+            vaelspire_audience: Some("vaelkeep".into()),
+            vaelspire_client_id: Some("vaelkeep-test".into()),
             vaelspire_allow_loopback_http: true,
             vaelspire_forward_auth_url: Some(format!("{}/forward-auth", self.url)),
             vaelspire_admin_groups: vec!["ops".into()],
@@ -266,7 +266,7 @@ impl Mock {
         }
     }
     fn claims(&self) -> Value {
-        json!({"sub":"external-user","tenant_id":"org","iss":self.url,"aud":"vaelguard",
+        json!({"sub":"external-user","tenant_id":"org","iss":self.url,"aud":"vaelkeep",
             "exp":time::OffsetDateTime::now_utc().unix_timestamp()+3600,
             "roles":["reader"],"groups":["ops"],"scope":"vault:read","token_use":"access",
             "account_kind":"human","is_bot":false})
@@ -477,7 +477,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
             let mut id_claims = mock.claims();
             let id_claims = id_claims.as_object_mut().unwrap();
             id_claims.remove("token_use");
-            id_claims.insert("aud".into(), json!("vaelguard-test"));
+            id_claims.insert("aud".into(), json!("vaelkeep-test"));
             id_claims.insert(
                 "iat".into(),
                 json!(time::OffsetDateTime::now_utc().unix_timestamp()),
@@ -596,7 +596,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
             let mut denied_claims = mock.claims();
             let denied_claims = denied_claims.as_object_mut().unwrap();
             denied_claims.remove("token_use");
-            denied_claims.insert("aud".into(), json!("vaelguard-test"));
+            denied_claims.insert("aud".into(), json!("vaelkeep-test"));
             denied_claims.insert(
                 "iat".into(),
                 json!(time::OffsetDateTime::now_utc().unix_timestamp()),
@@ -674,7 +674,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
             let mut malformed_claims = mock.claims();
             let malformed_claims = malformed_claims.as_object_mut().unwrap();
             malformed_claims.remove("token_use");
-            malformed_claims.insert("aud".into(), json!("vaelguard-test"));
+            malformed_claims.insert("aud".into(), json!("vaelkeep-test"));
             malformed_claims.insert(
                 "iat".into(),
                 json!(time::OffsetDateTime::now_utc().unix_timestamp()),
@@ -895,7 +895,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                 .0,
             StatusCode::BAD_REQUEST
         );
-        for local_key in ["vg_invalid", "vgk_invalid"] {
+        for local_key in ["vk_invalid", "vkk_invalid"] {
             let expected = if mode == AuthMode::Vaelspire {
                 StatusCode::FORBIDDEN
             } else {
@@ -1061,7 +1061,7 @@ async fn secure_cookie_mode_uses_host_cookies_end_to_end() {
     let mut id_claims = mock.claims();
     let id_claims = id_claims.as_object_mut().unwrap();
     id_claims.remove("token_use");
-    id_claims.insert("aud".into(), json!("vaelguard-test"));
+    id_claims.insert("aud".into(), json!("vaelkeep-test"));
     id_claims.insert(
         "iat".into(),
         json!(time::OffsetDateTime::now_utc().unix_timestamp()),
@@ -1336,35 +1336,32 @@ async fn public_debug_implementations_redact_oauth_credentials() {
 fn config_env_overrides_without_process_global_mutation() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "config_env_child", "--nocapture"])
-        .env("VAELGUARD_AUTH_CONFIG_CHILD", "1")
-        .env_remove("VAELGUARD_CONFIG")
-        .env("VAELGUARD_AUTH_MODE", "hybrid")
-        .env("VAELGUARD_VAELSPIRE_URL", "http://127.0.0.1:18788")
-        .env("VAELGUARD_VAELSPIRE_ISSUER", "http://127.0.0.1:18788")
-        .env("VAELGUARD_VAELSPIRE_AUDIENCE", "vault-api")
-        .env("VAELGUARD_VAELSPIRE_CLIENT_ID", "vault-client")
-        .env("VAELGUARD_VAELSPIRE_APP_SLUG", "vault")
+        .env("VAELKEEP_AUTH_CONFIG_CHILD", "1")
+        .env_remove("VAELKEEP_CONFIG")
+        .env("VAELKEEP_AUTH_MODE", "hybrid")
+        .env("VAELKEEP_VAELSPIRE_URL", "http://127.0.0.1:18788")
+        .env("VAELKEEP_VAELSPIRE_ISSUER", "http://127.0.0.1:18788")
+        .env("VAELKEEP_VAELSPIRE_AUDIENCE", "vault-api")
+        .env("VAELKEEP_VAELSPIRE_CLIENT_ID", "vault-client")
+        .env("VAELKEEP_VAELSPIRE_APP_SLUG", "vault")
+        .env("VAELKEEP_VAELSPIRE_JWKS_URL", "http://127.0.0.1:18788/keys")
         .env(
-            "VAELGUARD_VAELSPIRE_JWKS_URL",
-            "http://127.0.0.1:18788/keys",
-        )
-        .env(
-            "VAELGUARD_VAELSPIRE_USERINFO_URL",
+            "VAELKEEP_VAELSPIRE_USERINFO_URL",
             "http://127.0.0.1:18788/info",
         )
         .env(
-            "VAELGUARD_VAELSPIRE_FORWARD_AUTH_URL",
+            "VAELKEEP_VAELSPIRE_FORWARD_AUTH_URL",
             "http://127.0.0.1:18788/forward",
         )
-        .env("VAELGUARD_VAELSPIRE_JWKS_CACHE_SECS", "42")
-        .env("VAELGUARD_VAELSPIRE_ALLOW_LOOPBACK_HTTP", "true")
-        .env("VAELGUARD_VAELSPIRE_ADMIN_ROLES", r#"["vault:admin"]"#)
-        .env("VAELGUARD_VAELSPIRE_ADMIN_GROUPS", r#"["ops"]"#)
+        .env("VAELKEEP_VAELSPIRE_JWKS_CACHE_SECS", "42")
+        .env("VAELKEEP_VAELSPIRE_ALLOW_LOOPBACK_HTTP", "true")
+        .env("VAELKEEP_VAELSPIRE_ADMIN_ROLES", r#"["vault:admin"]"#)
+        .env("VAELKEEP_VAELSPIRE_ADMIN_GROUPS", r#"["ops"]"#)
         .env(
-            "VAELGUARD_VAELSPIRE_TRUSTED_CIDRS",
+            "VAELKEEP_VAELSPIRE_TRUSTED_CIDRS",
             "100.64.0.0/10, 10.0.0.0/8",
         )
-        .env("VAELGUARD_VAELSPIRE_ADMIN_ORG", "tenant")
+        .env("VAELKEEP_VAELSPIRE_ADMIN_ORG", "tenant")
         .status()
         .unwrap();
     assert!(status.success());
@@ -1372,10 +1369,10 @@ fn config_env_overrides_without_process_global_mutation() {
 
 #[test]
 fn config_env_child() {
-    if std::env::var("VAELGUARD_AUTH_CONFIG_CHILD").as_deref() != Ok("1") {
+    if std::env::var("VAELKEEP_AUTH_CONFIG_CHILD").as_deref() != Ok("1") {
         return;
     }
-    let config = vaelguard_server::ServerConfig::load(None).unwrap();
+    let config = vaelkeep_server::ServerConfig::load(None).unwrap();
     let s = config.auth;
     assert_eq!(s.mode, AuthMode::Hybrid);
     assert_eq!(s.vaelspire_url.as_deref(), Some("http://127.0.0.1:18788"));
@@ -1530,22 +1527,22 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
     assert_ne!(jwks["keys"].as_array().unwrap().len(), 0);
     let created = live_json(
         post("/admin/oidc/clients").json(&json!({
-            "client_id":"vaelguard-live","name":"Vaelguard integration test","confidential":true,
-            "redirect_uris":["https://vaelguard.example/callback"],
+            "client_id":"vaelkeep-live","name":"Vaelkeep integration test","confidential":true,
+            "redirect_uris":["https://vaelkeep.example/callback"],
             "allowed_scopes":["openid","email","vault:read","vault:admin"]
         })),
         201,
     )
     .await;
-    let verifier = "vaelguard-live-pkce-verifier-012345678901234567890123";
+    let verifier = "vaelkeep-live-pkce-verifier-012345678901234567890123";
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let approved=live_json(post("/oauth2/authorize").json(&json!({
-        "client_id":"vaelguard-live","redirect_uri":"https://vaelguard.example/callback",
+        "client_id":"vaelkeep-live","redirect_uri":"https://vaelkeep.example/callback",
         "scope":"openid email vault:read vault:admin","code_challenge":challenge,"code_challenge_method":"S256"
     })),200).await;
     let tokens=live_json(client.post(format!("{url}/oauth2/token")).json(&json!({
-        "grant_type":"authorization_code","client_id":"vaelguard-live","client_secret":created["client_secret"],
-        "code":approved["code"],"redirect_uri":"https://vaelguard.example/callback","code_verifier":verifier
+        "grant_type":"authorization_code","client_id":"vaelkeep-live","client_secret":created["client_secret"],
+        "code":approved["code"],"redirect_uri":"https://vaelkeep.example/callback","code_verifier":verifier
     })),200).await;
     let token = tokens["access_token"].as_str().unwrap();
     let info = live_json(
@@ -1562,7 +1559,7 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
     )
     .await;
     let role = live_json(
-        post("/admin/rbac/roles").json(&json!({"app_id":"vaelguard","name":"reader"})),
+        post("/admin/rbac/roles").json(&json!({"app_id":"vaelkeep","name":"reader"})),
         201,
     )
     .await;
@@ -1591,7 +1588,7 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
     )
     .await;
     assert_eq!(access["groups"], json!(["vault-ops"]));
-    assert_eq!(access["roles"], json!(["vaelguard:reader"]));
+    assert_eq!(access["roles"], json!(["vaelkeep:reader"]));
     let fwd = client
         .get(format!("{url}/forward-auth"))
         .bearer_auth(token)
@@ -1622,8 +1619,8 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
         mode: AuthMode::Vaelspire,
         vaelspire_url: Some(url.clone()),
         vaelspire_issuer: Some(url.clone()),
-        vaelspire_audience: Some("vaelguard-live".into()),
-        vaelspire_app_slug: Some("vaelguard".into()),
+        vaelspire_audience: Some("vaelkeep-live".into()),
+        vaelspire_app_slug: Some("vaelkeep".into()),
         vaelspire_allow_loopback_http: true,
         vaelspire_admin_groups: vec!["vault-ops".into()],
         vaelspire_admin_org: info["tenant_id"].as_str().map(str::to_owned),
@@ -1646,7 +1643,7 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
         .expect("real API token verifies");
     assert_eq!(authenticated.groups, vec!["vault-ops"]);
     let app = app_with(
-        Settings::new(dir.path().join("vaelguard.sqlite"))
+        Settings::new(dir.path().join("vaelkeep.sqlite"))
             .with_key([12; 32])
             .with_auth(settings),
     )
@@ -1655,7 +1652,7 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
     let (status, me) = request(&app, "/api/v1/me", Some(token), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(me["groups"], json!(["vault-ops"]));
-    assert_eq!(me["roles"], json!(["vaelguard:reader"]));
+    assert_eq!(me["roles"], json!(["vaelkeep:reader"]));
     assert_eq!(me["is_admin"], true);
     live_json(
         client
@@ -1678,7 +1675,7 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
     );
     live_json(
         client.post(format!("{url}/oauth2/revoke")).json(&json!({
-            "token":token,"client_id":"vaelguard-live","client_secret":created["client_secret"]
+            "token":token,"client_id":"vaelkeep-live","client_secret":created["client_secret"]
         })),
         200,
     )

@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 
-use vaelguard_core::{SecretText, VgUri};
+use vaelkeep_core::{SecretText, VkUri};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
@@ -20,11 +20,11 @@ pub const MAX_DOTENV_VALUE_BYTES: usize = 65_536;
 /// Maximum environment variable name length (`128` bytes).
 const MAX_ENV_KEY_BYTES: usize = 128;
 
-/// Parsed `.env` value (`vg://...` secret reference or literal [`SecretText`]).
+/// Parsed `.env` value (`vk://...` secret reference or literal [`SecretText`]).
 #[derive(Clone, PartialEq, Eq)]
 pub enum DotenvValue {
-    /// Secret URI resolved at runtime (`vg://<vault>/<kind>/<path>[#<field>]`).
-    VgUri(VgUri),
+    /// Secret URI resolved at runtime (`vk://<vault>/<kind>/<path>[#<field>]`).
+    VkUri(VkUri),
     /// Literal value wrapped in [`SecretText`] (zero bare `String`s, redacted `Debug`).
     Literal(SecretText),
 }
@@ -32,7 +32,7 @@ pub enum DotenvValue {
 impl fmt::Debug for DotenvValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::VgUri(uri) => f.debug_tuple("DotenvValue::VgUri").field(uri).finish(),
+            Self::VkUri(uri) => f.debug_tuple("DotenvValue::VkUri").field(uri).finish(),
             Self::Literal(_) => f.write_str("DotenvValue::Literal([redacted])"),
         }
     }
@@ -43,7 +43,7 @@ impl fmt::Debug for DotenvValue {
 pub struct DotenvEntry {
     /// Environment variable name (`^[A-Za-z_][A-Za-z0-9_]*$`, `1..=128` bytes).
     pub key: String,
-    /// Parsed value (`VgUri` or redacted `SecretText` literal).
+    /// Parsed value (`VkUri` or redacted `SecretText` literal).
     pub value: DotenvValue,
 }
 
@@ -81,7 +81,7 @@ pub fn validate_dotenv_key(key: &str) -> Result<(), ClientError> {
 /// - Optional `export ` prefix
 /// - Single-quoted multi-line strings (`'...'`, zero escapes)
 /// - Double-quoted multi-line strings (`"..."`, supporting ONLY `\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\$` — zero `$VAR`/`$(cmd)` interpolation)
-/// - Unquoted values preserving `#fragment` in `vg://vault/secrets/app#field` while stripping inline `#` comments preceded by horizontal whitespace (`' '` or `'\t'`)
+/// - Unquoted values preserving `#fragment` in `vk://vault/secrets/app#field` while stripping inline `#` comments preceded by horizontal whitespace (`' '` or `'\t'`)
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] or [`ClientError::Uri`] on malformed input, NUL bytes,
@@ -294,8 +294,8 @@ pub fn parse_dotenv_bytes(bytes: &[u8]) -> Result<Vec<DotenvEntry>, ClientError>
         let val_slice = &val_stage[..val_len];
         let val_str = std::str::from_utf8(val_slice)
             .map_err(|_| ClientError::InvalidInput("dotenv value is not valid UTF-8"))?;
-        let value = if val_str.starts_with("vg://") {
-            DotenvValue::VgUri(VgUri::parse(val_str)?)
+        let value = if val_str.starts_with("vk://") {
+            DotenvValue::VkUri(VkUri::parse(val_str)?)
         } else {
             DotenvValue::Literal(
                 SecretText::from_utf8(val_slice)
@@ -318,7 +318,7 @@ pub fn parse_dotenv_bytes(bytes: &[u8]) -> Result<Vec<DotenvEntry>, ClientError>
 /// # Errors
 /// Returns [`ClientError`] on symlinked path/ancestors, size overflow, or parse error.
 pub fn read_dotenv_file(path: &Path) -> Result<Vec<DotenvEntry>, ClientError> {
-    crate::vgdb1_io::ensure_no_symlinks_on_vgdb_path(path)?;
+    crate::vkdb1_io::ensure_no_symlinks_on_vkdb_path(path)?;
     let pre_meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ClientError::NotFound,
         _ => ClientError::Io("failed stating env file"),

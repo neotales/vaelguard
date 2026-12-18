@@ -1,5 +1,5 @@
 [package]
-name = "vaelguard-core"
+name = "vaelkeep-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Pure domain types, secret wrappers, URI/path validation, binary payload codecs, and VaultStore trait for vaelguard."
+description = "Pure domain types, secret wrappers, URI/path validation, binary payload codecs, and VaultStore trait for vaelkeep."
 
 [dependencies]
 async-trait = "0.1.92"

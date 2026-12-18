@@ -15,7 +15,7 @@
 use axum::{Json, Router};
 use laravel::container::Inject;
 use laravel::routing::Router as LaravelRouter;
-use vaelguard_core::api::VaultHealthDto;
+use vaelkeep_core::api::VaultHealthDto;
 
 use crate::vault_state::VaultServerState;
 
@@ -46,10 +46,10 @@ pub use settings::{DigestKey, Settings, StartupError, decode_hex};
 pub use crate::app::app_with;
 
 /// Database file the process opens when no other path is given.
-pub const DEFAULT_DATABASE: &str = "vaelguard.sqlite";
+pub const DEFAULT_DATABASE: &str = "vaelkeep.sqlite";
 
 /// File beside the database that holds the 32-byte digest key when
-/// `VAELGUARD_AUTH_KEY` is not set.
+/// `VAELKEEP_AUTH_KEY` is not set.
 pub const KEY_FILE: &str = "auth.key";
 
 /// Length in bytes of the session and proof digest key.
@@ -59,23 +59,23 @@ pub const KEY_LEN: usize = 32;
 pub(super) const MAX_AUTH_BODY_BYTES: usize = 256 * 1024;
 
 /// Environment variable holding the digest key as 64 hexadecimal characters.
-pub(crate) const KEY_VARIABLE: &str = "VAELGUARD_AUTH_KEY";
+pub(crate) const KEY_VARIABLE: &str = "VAELKEEP_AUTH_KEY";
 /// Environment variable holding the first administrator's email.
-pub(super) const ADMIN_EMAIL_VARIABLE: &str = "VAELGUARD_ADMIN_EMAIL";
+pub(super) const ADMIN_EMAIL_VARIABLE: &str = "VAELKEEP_ADMIN_EMAIL";
 /// Environment variable holding the first administrator's password.
-pub(super) const ADMIN_PASSWORD_VARIABLE: &str = "VAELGUARD_ADMIN_PASSWORD";
+pub(super) const ADMIN_PASSWORD_VARIABLE: &str = "VAELKEEP_ADMIN_PASSWORD";
 /// Optional environment toggle (`1`/`true`) to include Vite's loopback dev origins.
-pub(super) const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELGUARD_VITE_DEV_ORIGIN";
+pub(super) const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELKEEP_VITE_DEV_ORIGIN";
 /// Environment variable specifying an optional PostgreSQL (or SQL) connection URL for `auth_*` (and default `vault_*`).
-pub(crate) const DATABASE_URL_VARIABLE: &str = "VAELGUARD_DATABASE_URL";
+pub(crate) const DATABASE_URL_VARIABLE: &str = "VAELKEEP_DATABASE_URL";
 /// Environment variable specifying an optional separate PostgreSQL connection URL for `vault_*` tables.
-pub(crate) const VAULT_DATABASE_URL_VARIABLE: &str = "VAELGUARD_VAULT_DATABASE_URL";
+pub(crate) const VAULT_DATABASE_URL_VARIABLE: &str = "VAELKEEP_VAULT_DATABASE_URL";
 /// Environment variable specifying an optional separate SQLite file for `vault_*` tables.
-pub(crate) const VAULT_DB_VARIABLE: &str = "VAELGUARD_VAULT_DB";
+pub(crate) const VAULT_DB_VARIABLE: &str = "VAELKEEP_VAULT_DB";
 /// Environment variable enabling Litestream WAL management (`1`/`true`).
-pub(super) const LITESTREAM_VARIABLE: &str = "VAELGUARD_LITESTREAM";
+pub(super) const LITESTREAM_VARIABLE: &str = "VAELKEEP_LITESTREAM";
 /// Environment variable holding an optional initial 64-hex server KEK (boots locked if unset).
-pub(crate) const VAULT_KEK_VARIABLE: &str = "VAELGUARD_VAULT_KEK";
+pub(crate) const VAULT_KEK_VARIABLE: &str = "VAELKEEP_VAULT_KEK";
 /// Default `Host` header values accepted by the loopback listener.
 pub(super) const DEFAULT_ALLOWED_HOSTS: [&str; 3] =
     ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"];
@@ -85,14 +85,14 @@ pub(super) const DEFAULT_ALLOWED_ORIGINS: [&str; 3] = [
     "http://localhost:8787",
     "http://[::1]:8787",
 ];
-/// Vite development origins enabled when `with_vite_dev_origin(true)` or `VAELGUARD_VITE_DEV_ORIGIN` is set.
+/// Vite development origins enabled when `with_vite_dev_origin(true)` or `VAELKEEP_VITE_DEV_ORIGIN` is set.
 pub(super) const VITE_DEV_ORIGINS: [&str; 3] = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "http://[::1]:5173",
 ];
 /// Tenant name used when the store has no tenant yet. Not a secret.
-pub(super) const TENANT_NAME: &str = "vaelguard";
+pub(super) const TENANT_NAME: &str = "vaelkeep";
 pub(super) const CSP_HEADER_VALUE: &str =
     "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 
@@ -106,7 +106,7 @@ pub async fn app() -> Result<Router, StartupError> {
     app_with(Settings::new(DEFAULT_DATABASE)).await
 }
 
-/// Mount `/health` and `vaelguard`'s hardened root auth and list routes onto Laravel's router.
+/// Mount `/health` and `vaelkeep`'s hardened root auth and list routes onto Laravel's router.
 ///
 /// Proof-issuing routes (`POST /invitations`, `POST /email/verify/request`,
 /// `POST /password/reset/request`) are intentionally not registered until a real delivery sink
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn settings_debug_redacts_key_and_admin() {
-        let settings = Settings::new("vaelguard.sqlite")
+        let settings = Settings::new("vaelkeep.sqlite")
             .with_key([0xab; KEY_LEN])
             .with_admin("secret-admin@example.test", "secret-passphrase");
         let debug = format!("{settings:?}");
@@ -219,7 +219,7 @@ mod tests {
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
                 .expect("0700 dir");
         }
-        let database = directory.path().join("vaelguard.sqlite");
+        let database = directory.path().join("vaelkeep.sqlite");
         let first = load_or_create_key(&database).expect("created key");
         let second = load_or_create_key(&database).expect("reused key");
         assert_eq!(first.as_bytes(), second.as_bytes());
@@ -235,7 +235,7 @@ mod tests {
         let directory = canonical_tempdir().expect("temp dir");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("0700 dir");
-        let db = directory.path().join("vaelguard.sqlite");
+        let db = directory.path().join("vaelkeep.sqlite");
         let key_path = directory.path().join("auth.key");
         let target = directory.path().join("other.key");
         std::fs::write(&target, [0x55u8; KEY_LEN]).expect("target");
@@ -347,7 +347,7 @@ mod tests {
 
         let directory = canonical_tempdir().expect("temp dir");
         let app = app_with(
-            Settings::new(directory.path().join("vaelguard.sqlite"))
+            Settings::new(directory.path().join("vaelkeep.sqlite"))
                 .with_key([0x11; KEY_LEN])
                 .with_admin("admin@example.test", "correct horse battery staple"),
         )

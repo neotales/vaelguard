@@ -2,16 +2,16 @@
 
 use std::path::Path;
 
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, Id, SecretBytes, SecretTemplateManifest, StoreError, VaultAudit, VaultIcon,
     VaultStore, builtin_templates, validate_and_normalize_icon, validate_template_manifest,
 };
-use vaelguard_seal::{BreachResult, VGDB1_FLAG_FIPS_MODE, Vgdb1SealParams};
+use vaelkeep_seal::{BreachResult, VKDB1_FLAG_FIPS_MODE, Vkdb1SealParams};
 
 use super::{LocalVaultClient, generate_litestream_config, now_micros};
 use crate::error::ClientError;
 use crate::hibp;
-use crate::vgdb1_io::{Vgdb1DiskPersister, build_vgdb1_slots_from_rows, write_sealed_vgdb1_locked};
+use crate::vkdb1_io::{Vkdb1DiskPersister, build_vkdb1_slots_from_rows, write_sealed_vkdb1_locked};
 
 impl LocalVaultClient {
     /// Publish one immutable template revision (9 built-ins and custom
@@ -70,7 +70,7 @@ impl LocalVaultClient {
                 let mut builtins: Vec<_> = builtin_templates()
                     .into_iter()
                     .filter(|t| {
-                        include_retired || t.state == vaelguard_core::TemplateState::Published
+                        include_retired || t.state == vaelkeep_core::TemplateState::Published
                     })
                     .collect();
                 builtins.sort_by(|a, b| {
@@ -82,7 +82,7 @@ impl LocalVaultClient {
             }
             Err(StoreError::Unsupported) => Ok(builtin_templates()
                 .into_iter()
-                .filter(|t| include_retired || t.state == vaelguard_core::TemplateState::Published)
+                .filter(|t| include_retired || t.state == vaelkeep_core::TemplateState::Published)
                 .collect()),
             Err(e) => Err(ClientError::Store(e)),
         }
@@ -203,37 +203,37 @@ impl LocalVaultClient {
     }
 
     /// Crash-safe backup to `dest_path` (`VACUUM INTO` for plaintext stores,
-    /// sealed `VGDB1` generation-1 container for encrypted stores).
+    /// sealed `VKDB1` generation-1 container for encrypted stores).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, FIPS/plaintext policy violation, or I/O/DB failure.
     pub async fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<(), ClientError> {
         let mk = self.require_mk()?;
         let dest = dest_path.as_ref();
-        if self.container_mode.is_encrypted_vgdb1() {
+        if self.container_mode.is_encrypted_vkdb1() {
             let Some(ram) = &self.ram_pool else {
                 return Err(ClientError::Store(StoreError::Store));
             };
             let Some(persister) = self.persister.as_ref() else {
                 return Err(ClientError::Store(StoreError::Store));
             };
-            vaelguard_store::sqlite::verify_store_integrity_and_audit(
+            vaelkeep_store::sqlite::verify_store_integrity_and_audit(
                 self.store.provider(),
                 false,
                 false,
             )
             .await?;
             let snapshot = ram.snapshot_full().await?;
-            let (_, unlock_slots) = build_vgdb1_slots_from_rows(
+            let (_, unlock_slots) = build_vkdb1_slots_from_rows(
                 &snapshot.slots,
                 &persister.hints(),
                 Some(self.db_id),
                 persister.fips_mode(),
                 persister.kdf_policy(),
             )?;
-            let params = Vgdb1SealParams {
+            let params = Vkdb1SealParams {
                 flags: if persister.fips_mode() {
-                    VGDB1_FLAG_FIPS_MODE
+                    VKDB1_FLAG_FIPS_MODE
                 } else {
                     0
                 },
@@ -245,9 +245,9 @@ impl LocalVaultClient {
                 unlock_slots,
             };
             let dest_owned = dest.to_path_buf();
-            let mk_copy = vaelguard_core::KeyBytes::new(*mk.expose());
+            let mk_copy = vaelkeep_core::KeyBytes::new(*mk.expose());
             tokio::task::spawn_blocking(move || {
-                write_sealed_vgdb1_locked(
+                write_sealed_vkdb1_locked(
                     &dest_owned,
                     &params,
                     &mk_copy,
@@ -257,7 +257,7 @@ impl LocalVaultClient {
                 )
             })
             .await
-            .map_err(|_| ClientError::Io("VGDB1 backup task failed"))??;
+            .map_err(|_| ClientError::Io("VKDB1 backup task failed"))??;
             return Ok(());
         }
         if self.fips_mode {
@@ -273,16 +273,16 @@ impl LocalVaultClient {
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] in FIPS mode,
-    /// [`ClientError::InvalidInput`] for `VGDB1`/invalid URLs, or on missing disk path.
+    /// [`ClientError::InvalidInput`] for `VKDB1`/invalid URLs, or on missing disk path.
     pub fn generate_litestream_config(&self, replica_url: &str) -> Result<String, ClientError> {
         if self.fips_mode {
             return Err(ClientError::FipsDisallowed(
                 "litestream replication is disallowed in FIPS mode",
             ));
         }
-        if self.container_mode.is_encrypted_vgdb1() {
+        if self.container_mode.is_encrypted_vkdb1() {
             return Err(ClientError::InvalidInput(
-                "litestream is incompatible with VGDB1 encrypted containers; use --plain-sqlite",
+                "litestream is incompatible with VKDB1 encrypted containers; use --plain-sqlite",
             ));
         }
         generate_litestream_config(&self.db_path, replica_url)
@@ -335,4 +335,4 @@ impl LocalVaultClient {
 
 // Keep the persister type referenced for `backup_to` documentation links.
 #[allow(dead_code)]
-fn _persister_anchor(_: &Vgdb1DiskPersister) {}
+fn _persister_anchor(_: &Vkdb1DiskPersister) {}

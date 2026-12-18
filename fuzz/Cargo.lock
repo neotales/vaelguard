@@ -5902,7 +5902,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard"
+name = "vaelkeep"
 version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
@@ -5921,28 +5921,28 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-width",
- "vaelguard-access",
- "vaelguard-client",
- "vaelguard-core",
- "vaelguard-daemon",
- "vaelguard-import-kdbx",
- "vaelguard-seal",
- "vaelguard-store",
+ "vaelkeep-access",
+ "vaelkeep-client",
+ "vaelkeep-core",
+ "vaelkeep-daemon",
+ "vaelkeep-import-kdbx",
+ "vaelkeep-seal",
+ "vaelkeep-store",
  "x509-parser",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-access"
+name = "vaelkeep-access"
 version = "0.0.0-alpha.0"
 dependencies = [
  "serde",
  "serde_json",
- "vaelguard-core",
+ "vaelkeep-core",
 ]
 
 [[package]]
-name = "vaelguard-client"
+name = "vaelkeep-client"
 version = "0.0.0-alpha.0"
 dependencies = [
  "arboard",
@@ -5968,15 +5968,15 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "url",
  "uuid",
- "vaelguard-core",
- "vaelguard-seal",
- "vaelguard-store",
+ "vaelkeep-core",
+ "vaelkeep-seal",
+ "vaelkeep-store",
  "zbus",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-core"
+name = "vaelkeep-core"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -6009,7 +6009,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard-daemon"
+name = "vaelkeep-daemon"
 version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
@@ -6022,38 +6022,38 @@ dependencies = [
  "subtle",
  "tokio",
  "uuid",
- "vaelguard-client",
- "vaelguard-core",
- "vaelguard-seal",
+ "vaelkeep-client",
+ "vaelkeep-core",
+ "vaelkeep-seal",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-fuzz"
+name = "vaelkeep-fuzz"
 version = "0.0.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
  "libfuzzer-sys",
  "serde_json",
- "vaelguard",
- "vaelguard-access",
- "vaelguard-client",
- "vaelguard-core",
- "vaelguard-daemon",
- "vaelguard-import-kdbx",
- "vaelguard-jit",
- "vaelguard-pki",
- "vaelguard-remote",
- "vaelguard-seal",
- "vaelguard-server",
- "vaelguard-store",
+ "vaelkeep",
+ "vaelkeep-access",
+ "vaelkeep-client",
+ "vaelkeep-core",
+ "vaelkeep-daemon",
+ "vaelkeep-import-kdbx",
+ "vaelkeep-jit",
+ "vaelkeep-pki",
+ "vaelkeep-remote",
+ "vaelkeep-seal",
+ "vaelkeep-server",
+ "vaelkeep-store",
  "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-import-kdbx"
+name = "vaelkeep-import-kdbx"
 version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-keepass",
@@ -6061,7 +6061,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard-jit"
+name = "vaelkeep-jit"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -6078,15 +6078,15 @@ dependencies = [
  "sha2",
  "time",
  "url",
- "vaelguard-access",
- "vaelguard-core",
- "vaelguard-pki",
+ "vaelkeep-access",
+ "vaelkeep-core",
+ "vaelkeep-pki",
  "webpki-roots",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-migrations"
+name = "vaelkeep-migrations"
 version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-dbapi",
@@ -6099,7 +6099,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard-pki"
+name = "vaelkeep-pki"
 version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
@@ -6111,15 +6111,15 @@ dependencies = [
  "rustls-pki-types",
  "sha2",
  "time",
- "vaelguard-core",
- "vaelguard-seal",
+ "vaelkeep-core",
+ "vaelkeep-seal",
  "x509-parser",
  "yasna",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-remote"
+name = "vaelkeep-remote"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -6134,13 +6134,13 @@ dependencies = [
  "time",
  "tokio",
  "url",
- "vaelguard-core",
- "vaelguard-import-kdbx",
+ "vaelkeep-core",
+ "vaelkeep-import-kdbx",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-seal"
+name = "vaelkeep-seal"
 version = "0.0.0-alpha.0"
 dependencies = [
  "aes",
@@ -6176,14 +6176,14 @@ dependencies = [
  "sha2",
  "spki",
  "subtle",
- "vaelguard-core",
+ "vaelkeep-core",
  "x25519-dalek",
  "x509-parser",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelguard-server"
+name = "vaelkeep-server"
 version = "0.0.0-alpha.0"
 dependencies = [
  "argon2",
@@ -6233,14 +6233,14 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "vaelguard-access",
- "vaelguard-core",
- "vaelguard-jit",
- "vaelguard-migrations",
- "vaelguard-pki",
- "vaelguard-remote",
- "vaelguard-seal",
- "vaelguard-store",
+ "vaelkeep-access",
+ "vaelkeep-core",
+ "vaelkeep-jit",
+ "vaelkeep-migrations",
+ "vaelkeep-pki",
+ "vaelkeep-remote",
+ "vaelkeep-seal",
+ "vaelkeep-store",
  "vaelx-audit",
  "vaelx-audit-core",
  "vaelx-audit-sink-dbapi",
@@ -6259,7 +6259,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard-store"
+name = "vaelkeep-store"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -6276,11 +6276,11 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
- "vaelguard-access",
- "vaelguard-core",
- "vaelguard-jit",
- "vaelguard-migrations",
- "vaelguard-seal",
+ "vaelkeep-access",
+ "vaelkeep-core",
+ "vaelkeep-jit",
+ "vaelkeep-migrations",
+ "vaelkeep-seal",
  "zeroize",
 ]
 

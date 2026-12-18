@@ -2,14 +2,14 @@
 //! policies/tokens. Multi-user operations are server-only
 //! (`StoreFormat::RemoteServer`); `local_sqlite` rejects them with
 //! [`StoreError::Unsupported`]. Agent policies/tokens are shared by both
-//! formats so a local `.vgdb` can serve the daemon's `AgentExec`.
+//! formats so a local `.vkdb` can serve the daemon's `AgentExec`.
 
 use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update, col};
-use vaelguard_access::{
+use vaelkeep_access::{
     AccessCapability, AccessKind, AccessRequest, Binding, Effect, EmptyPolicy, Policy,
     PolicyStatus, Principal, PrincipalKind, evaluate,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
     AgentTokenConsumeResult, AuditOutcome, CanonicalSelector, ChangeEntityKind, ChangeOp,
     EncryptionMode, EvalGrantRequest, FieldKey, FieldStorage, GrantEffect, GrantPrincipalKind,
@@ -17,7 +17,7 @@ use vaelguard_core::{
     MemberRole, MemberShareRedemption, MemberState, RedeemMemberShareRequest, SecretKey,
     SecretTemplateManifest, ShareDomain, StoreError, Timestamp, Vault, VaultAgentPolicy,
     VaultAgentToken, VaultAuditInput, VaultCapability, VaultGrant, VaultMember, VaultMemberGroup,
-    VaultMemberShare, VaultSecret, VaultSecretField, VaultSecretTag, VgSelector, builtin_templates,
+    VaultMemberShare, VaultSecret, VaultSecretField, VaultSecretTag, VkSelector, builtin_templates,
     encode_agent_allowed_commands, encode_agent_allowed_fields, encode_agent_policy_ids,
     encode_canonical_permissions, evaluate_agent_policies, resolve_selector, validate_agent_policy,
     validate_token_prefix,
@@ -47,7 +47,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         audit: Option<VaultAuditInput>,
     ) -> Result<(), StoreError> {
         self.ensure_remote()?;
-        if member.principal_id == vaelguard_core::ROOT_UUID {
+        if member.principal_id == vaelkeep_core::ROOT_UUID {
             return Err(StoreError::Invalid);
         }
         let mut session = self.acquire_session().await?;
@@ -197,8 +197,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         audit: Option<VaultAuditInput>,
     ) -> Result<(), StoreError> {
         self.ensure_remote()?;
-        if group.id == vaelguard_core::ROOT_UUID || group.name.is_empty() || group.name.len() > 128
-        {
+        if group.id == vaelkeep_core::ROOT_UUID || group.name.is_empty() || group.name.len() > 128 {
             return Err(StoreError::Invalid);
         }
         let mut session = self.acquire_session().await?;
@@ -415,7 +414,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
         self.ensure_remote()?;
-        if grant.scope_id != scope_id || grant.id == vaelguard_core::ROOT_UUID {
+        if grant.scope_id != scope_id || grant.id == vaelkeep_core::ROOT_UUID {
             return Err(StoreError::Invalid);
         }
         let shape_ok = match grant.grant_scope {
@@ -774,10 +773,10 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         // never bypass expiry, while a future-dated caller instant (the
         // deterministic-test case) still governs via the max.
         lock_vault_meta(&mut tx).await?;
-        let wall_now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc())
+        let wall_now = vaelkeep_core::floor_micros(vaelkeep_core::Timestamp::now_utc())
             .map_err(|_| StoreError::Invalid)?;
         let requested_now =
-            vaelguard_core::floor_micros(req.now).map_err(|_| StoreError::Invalid)?;
+            vaelkeep_core::floor_micros(req.now).map_err(|_| StoreError::Invalid)?;
         let now = requested_now.max(wall_now);
         let share =
             load_share_by_digest_tx(&mut tx, req.scope_id, req.token_digest.expose()).await?;
@@ -862,7 +861,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         policy: &VaultAgentPolicy,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
-        if policy.scope_id != scope_id || policy.id == vaelguard_core::ROOT_UUID {
+        if policy.scope_id != scope_id || policy.id == vaelkeep_core::ROOT_UUID {
             return Err(StoreError::Invalid);
         }
         validate_agent_policy(policy)?;
@@ -1094,7 +1093,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     ) -> Result<(), StoreError> {
         validate_token_prefix(&token.token_prefix)?;
         if token.scope_id != scope_id
-            || token.id == vaelguard_core::ROOT_UUID
+            || token.id == vaelkeep_core::ROOT_UUID
             || token.label.is_empty()
             || token.label.len() > 128
             || token.label.bytes().any(|b| b < 0x20 || b == 0x7F)
@@ -1353,7 +1352,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         scope_id: Id,
         vault_id: Id,
         token_prefix: &str,
-        presented_token_hash: &vaelguard_core::KeyBytes,
+        presented_token_hash: &vaelkeep_core::KeyBytes,
         now: Timestamp,
     ) -> Result<VaultAgentToken, StoreError> {
         if validate_token_prefix(token_prefix).is_err() {
@@ -1370,7 +1369,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?
             .ok_or(StoreError::Denied)?;
-        let stored = vaelguard_core::KeyBytes::new(
+        let stored = vaelkeep_core::KeyBytes::new(
             crate::params::read_bytes32(&row, "token_hash").map_err(|_| StoreError::Denied)?,
         );
         if stored != *presented_token_hash {
@@ -1483,7 +1482,7 @@ pub(crate) async fn load_share_by_digest_tx(
 }
 
 fn validate_share_shape(share: &VaultMemberShare) -> Result<(), StoreError> {
-    if share.id == vaelguard_core::ROOT_UUID
+    if share.id == vaelkeep_core::ROOT_UUID
         || share.expires_at <= share.created_at
         || share.projection_json.is_empty()
         || share.projection_json.len() > 16_384
@@ -1652,7 +1651,7 @@ pub(crate) async fn verify_agent_token_row_tx(
         .await
         .map_err(map_db_error)?
         .ok_or(StoreError::Denied)?;
-    let stored = vaelguard_core::KeyBytes::new(
+    let stored = vaelkeep_core::KeyBytes::new(
         crate::params::read_bytes32(&row, "token_hash").map_err(|_| StoreError::Denied)?,
     );
     if stored != first.presented_token_hash {
@@ -1674,7 +1673,7 @@ pub(crate) async fn verify_agent_token_row_tx(
 pub(crate) async fn load_active_secret_for_agent_tx(
     tx: &mut dyn DialectExec,
     req: &AgentTokenConsumeRequest,
-) -> Result<vaelguard_core::VaultSecret, StoreError> {
+) -> Result<vaelkeep_core::VaultSecret, StoreError> {
     let secret = super::load_secret_tx(tx, req.vault_id, req.secret_id)
         .await
         .map_err(|_| StoreError::Denied)?;
@@ -1690,8 +1689,8 @@ pub(crate) async fn load_active_secret_for_agent_tx(
 /// Full canonical key for a secret (prefix lookup for grouped secrets).
 pub(crate) async fn secret_key_for_tx(
     tx: &mut dyn DialectExec,
-    secret: &vaelguard_core::VaultSecret,
-) -> Result<vaelguard_core::SecretKey, StoreError> {
+    secret: &vaelkeep_core::VaultSecret,
+) -> Result<vaelkeep_core::SecretKey, StoreError> {
     let prefix = match secret.group_id {
         None => None,
         Some(gid) => {
@@ -1810,7 +1809,7 @@ fn share_policy_targets(vault: &Vault, secret_key: Option<&SecretKey>) -> Vec<St
     ];
     if let Some(key) = secret_key {
         targets.push(format!(
-            "vg://{vault_slug}/{key}",
+            "vk://{vault_slug}/{key}",
             vault_slug = vault.slug.as_str()
         ));
     }
@@ -2119,7 +2118,7 @@ fn canonicalize_stored_secret_projection(
             return Err(StoreError::Denied);
         }
         let field_key = FieldKey::parse(entry).map_err(|_| StoreError::Denied)?;
-        let selector = VgSelector::Field(field_key);
+        let selector = VkSelector::Field(field_key);
         let canonical = resolve_selector(template, Some(&selector), &custom_keys)
             .map_err(|_| StoreError::Denied)?;
         if matches!(canonical, CanonicalSelector::Attachment(_)) {
@@ -2421,6 +2420,6 @@ fn fix_opt_u64(
 
 // Capability re-exports used by tests/callers of this module's helpers.
 #[allow(unused_imports)]
-pub(crate) use vaelguard_core::{
+pub(crate) use vaelkeep_core::{
     AgentCapability as _AgentCapabilityMarker, GrantPrincipalKind as _GrantPrincipalKindMarker,
 };

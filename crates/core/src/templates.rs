@@ -9,7 +9,7 @@
 //! describes them as [`TemplateFieldDef`] rows with [`TemplateFieldTarget::Value`] and friends so
 //! the `featured` flag can choose which appear on the primary form, and it describes additional
 //! stored fields with [`TemplateFieldTarget::Custom`]. A value key such as `password` or
-//! `private_key` is the template's canonical name for the primary value: `vg://...#password`
+//! `private_key` is the template's canonical name for the primary value: `vk://...#password`
 //! resolves to the same sealed `value` slot that `#value` resolves to.
 
 #![forbid(unsafe_code)]
@@ -19,7 +19,7 @@ use std::fmt;
 use time::{Date, Month};
 
 use crate::types::Id;
-use crate::uri::{AttachmentKey, FieldKey, VgSelector, validate_plaintext_url};
+use crate::uri::{AttachmentKey, FieldKey, VkSelector, validate_plaintext_url};
 
 /// Maximum number of field definitions in one template revision (`64`).
 pub const MAX_TEMPLATE_FIELDS: usize = 64;
@@ -337,7 +337,7 @@ impl TemplateState {
     }
 }
 
-/// Canonical resolution result for a `vg://` fragment selector.
+/// Canonical resolution result for a `vk://` fragment selector.
 ///
 /// Access policy is evaluated against this canonical target, never against the raw alias, so
 /// `#password` cannot bypass a denial on `value`.
@@ -670,7 +670,7 @@ fn validate_label(label: &str) -> Result<(), TemplateError> {
     Ok(())
 }
 
-/// Resolve a `vg://` fragment selector to its canonical policy target (Section 5 precedence).
+/// Resolve a `vk://` fragment selector to its canonical policy target (Section 5 precedence).
 ///
 /// Precedence, failing closed at every step:
 /// 1. no selector -> [`CanonicalSelector::Value`];
@@ -686,7 +686,7 @@ fn validate_label(label: &str) -> Result<(), TemplateError> {
 /// [`TemplateError::UnknownSelector`] when nothing matches.
 pub fn resolve_selector(
     template: &SecretTemplateManifest,
-    selector: Option<&VgSelector>,
+    selector: Option<&VkSelector>,
     custom_field_keys: &[FieldKey],
 ) -> Result<CanonicalSelector, TemplateError> {
     validate_template_manifest(template)?;
@@ -694,8 +694,8 @@ pub fn resolve_selector(
         return Ok(CanonicalSelector::Value);
     };
     match selector {
-        VgSelector::Attachment(attachment) => Ok(CanonicalSelector::Attachment(attachment.clone())),
-        VgSelector::Field(field) => {
+        VkSelector::Attachment(attachment) => Ok(CanonicalSelector::Attachment(attachment.clone())),
+        VkSelector::Field(field) => {
             let raw = field.as_str();
             match raw {
                 "value" => Ok(CanonicalSelector::Value),
@@ -1499,8 +1499,8 @@ mod tests {
         }
     }
 
-    fn selector(raw: &str) -> VgSelector {
-        VgSelector::parse(raw).expect("selector")
+    fn selector(raw: &str) -> VkSelector {
+        VkSelector::parse(raw).expect("selector")
     }
 
     #[test]

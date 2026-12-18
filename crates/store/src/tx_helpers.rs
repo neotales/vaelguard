@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use neotales_dbapi::query::prelude::{Expr, Insert, LockMode, Select, Update, col};
 use neotales_dbapi::{QueryOptions, RowLimit};
 use sha2::{Digest, Sha256};
-use vaelguard_core::{
+use vaelkeep_core::{
     ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, GrantScopeKind, Id, ROOT_UUID,
     StoreError, Timestamp, VaultAudit, VaultAuditInput, VaultCapability,
     parse_canonical_permissions,
@@ -24,13 +24,13 @@ use crate::params::{
 use crate::provider::DialectTx;
 
 /// Maximum group nesting depth (`8`).
-pub use vaelguard_core::{MAX_FOLDER_DEPTH, MAX_GROUP_DEPTH};
+pub use vaelkeep_core::{MAX_FOLDER_DEPTH, MAX_GROUP_DEPTH};
 
 /// Stable 64-bit PostgreSQL transaction advisory lock key for serializing `vault_audit` appends
 /// per `chain_scope` (including the all-zeroes global scope).
 fn pg_audit_lock_key(chain_scope: Id) -> i64 {
     let mut h = Sha256::new();
-    h.update(b"vaelguard:pg_audit_chain_lock:v1:");
+    h.update(b"vaelkeep:pg_audit_chain_lock:v1:");
     h.update(chain_scope.as_bytes());
     let digest = h.finalize();
     let mut bytes8 = [0u8; 8];
@@ -327,8 +327,8 @@ pub async fn append_audit_row(
 /// `(secret_type, revision)` rows are left untouched.
 #[allow(clippy::too_many_lines)]
 pub async fn seed_builtin_templates(tx: &mut DialectTx<'_>) -> Result<(), StoreError> {
-    let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
-    for manifest in vaelguard_core::builtin_templates() {
+    let now = vaelkeep_core::floor_micros(Timestamp::now_utc())?;
+    for manifest in vaelkeep_core::builtin_templates() {
         let exists = count_rows(
             tx,
             Select::from_table("vault_secret_template")

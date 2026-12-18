@@ -1,5 +1,5 @@
-//! Whole-file `VGDB1` container I/O, magic-byte sniffing, sidecar file locking, optimistic
-//! `generation` CAS, slot/hint header synchronization, and `Vgdb1Persister` implementation.
+//! Whole-file `VKDB1` container I/O, magic-byte sniffing, sidecar file locking, optimistic
+//! `generation` CAS, slot/hint header synchronization, and `Vkdb1Persister` implementation.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -7,40 +7,40 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use vaelguard_core::{
+use vaelkeep_core::{
     Id, KeyBytes, KeyStatus, StoreError, VaultLocalUnlockSlot, validate_local_factor_hint_json,
     validate_uuid_v7,
 };
-use vaelguard_seal::{
-    DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, KeyKind, MAX_VGDB1_HEADER_BYTES,
-    MAX_VGDB1_PLAINTEXT_BYTES, MAX_VGDB1_SLOTS, MIN_VGDB1_HEADER_BYTES, OpenLimits,
-    VGDB1_FIXED_HEADER_LEN, VGDB1_FLAG_FIPS_MODE, VGDB1_HEADER_MAC_LEN, VGDB1_SLOT_STATUS_ACTIVE,
-    VgEnvelope, Vgdb1CipherSuite, Vgdb1FactorHint, Vgdb1Header, Vgdb1KdfPolicy, Vgdb1SealParams,
-    Vgdb1UnlockSlot, is_sqlite3_magic, is_vgdb1_magic, seal_vgdb1_container, validate_slot_label,
-    verify_vgdb1_header_only,
+use vaelkeep_seal::{
+    DEFAULT_VKDB1_CHUNK_SIZE, FactorManifest, KeyKind, MAX_VKDB1_HEADER_BYTES,
+    MAX_VKDB1_PLAINTEXT_BYTES, MAX_VKDB1_SLOTS, MIN_VKDB1_HEADER_BYTES, OpenLimits,
+    VKDB1_FIXED_HEADER_LEN, VKDB1_FLAG_FIPS_MODE, VKDB1_HEADER_MAC_LEN, VKDB1_SLOT_STATUS_ACTIVE,
+    VkEnvelope, Vkdb1CipherSuite, Vkdb1FactorHint, Vkdb1Header, Vkdb1KdfPolicy, Vkdb1SealParams,
+    Vkdb1UnlockSlot, is_sqlite3_magic, is_vkdb1_magic, seal_vkdb1_container, validate_slot_label,
+    verify_vkdb1_header_only,
 };
-use vaelguard_store::sqlite::{RamSnapshot, Vgdb1Persister};
+use vaelkeep_store::sqlite::{RamSnapshot, Vkdb1Persister};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
 
-/// Maximum valid `VGDB1` container file size (`256 MiB` plaintext + `256 KiB` header + framing).
-pub const MAX_VGDB1_FILE_BYTES: u64 = MAX_VGDB1_PLAINTEXT_BYTES + 16 * 1024 * 1024;
+/// Maximum valid `VKDB1` container file size (`256 MiB` plaintext + `256 KiB` header + framing).
+pub const MAX_VKDB1_FILE_BYTES: u64 = MAX_VKDB1_PLAINTEXT_BYTES + 16 * 1024 * 1024;
 
 /// Detected vault database container format from magic-byte sniffing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetectedContainer {
-    /// Whole-file `VGDB1\0` encrypted container.
-    Vgdb1,
+    /// Whole-file `VKDB1\0` encrypted container.
+    Vkdb1,
     /// Legacy plaintext `SQLite format 3\0` database.
     PlainSqlite,
 }
 
-/// Validate a filesystem `.vgdb` path (rejects empty, `:memory:`, `file:`, NUL, non-UTF8, control chars).
+/// Validate a filesystem `.vkdb` path (rejects empty, `:memory:`, `file:`, NUL, non-UTF8, control chars).
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if the path is unsafe or invalid.
-pub fn validate_vgdb_file_path(path: &Path) -> Result<(), ClientError> {
+pub fn validate_vkdb_file_path(path: &Path) -> Result<(), ClientError> {
     let raw = path
         .to_str()
         .ok_or(ClientError::InvalidInput("vault path must be valid UTF-8"))?;
@@ -63,7 +63,7 @@ pub fn validate_vgdb_file_path(path: &Path) -> Result<(), ClientError> {
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if any symlink or non-directory ancestor is encountered.
-pub fn ensure_no_symlinks_on_vgdb_path(path: &Path) -> Result<(), ClientError> {
+pub fn ensure_no_symlinks_on_vkdb_path(path: &Path) -> Result<(), ClientError> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -108,9 +108,9 @@ fn parent_dir_of(path: &Path) -> Result<&Path, ClientError> {
 
 /// Ensure parent directory exists, creating missing directories with `0o700` permissions
 /// without ever `chmod`-ing an already-existing parent directory (such as `.` or `/tmp`).
-pub(crate) fn ensure_vgdb_parent_dir(path: &Path) -> Result<(), ClientError> {
+pub(crate) fn ensure_vkdb_parent_dir(path: &Path) -> Result<(), ClientError> {
     let parent = parent_dir_of(path)?;
-    ensure_no_symlinks_on_vgdb_path(path)?;
+    ensure_no_symlinks_on_vkdb_path(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -203,12 +203,12 @@ pub(crate) fn ensure_vgdb_parent_dir(path: &Path) -> Result<(), ClientError> {
     }
 }
 
-/// Canonical sidecar lockfile path `<parent>/.<name>.vgdb.lock`.
+/// Canonical sidecar lockfile path `<parent>/.<name>.vkdb.lock`.
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if `db_path` lacks a valid UTF-8 parent or file name.
 pub fn sidecar_lock_path(db_path: &Path) -> Result<PathBuf, ClientError> {
-    validate_vgdb_file_path(db_path)?;
+    validate_vkdb_file_path(db_path)?;
     let parent = parent_dir_of(db_path)?;
     let file_name =
         db_path
@@ -217,12 +217,12 @@ pub fn sidecar_lock_path(db_path: &Path) -> Result<PathBuf, ClientError> {
             .ok_or(ClientError::InvalidInput(
                 "invalid vault database file name",
             ))?;
-    let stem = file_name.strip_suffix(".vgdb").unwrap_or(file_name);
-    Ok(parent.join(format!(".{stem}.vgdb.lock")))
+    let stem = file_name.strip_suffix(".vkdb").unwrap_or(file_name);
+    Ok(parent.join(format!(".{stem}.vkdb.lock")))
 }
 
 fn open_sidecar_lockfile(lock_path: &Path) -> Result<File, ClientError> {
-    ensure_no_symlinks_on_vgdb_path(lock_path)?;
+    ensure_no_symlinks_on_vkdb_path(lock_path)?;
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -258,22 +258,22 @@ fn open_sidecar_lockfile(lock_path: &Path) -> Result<File, ClientError> {
     Ok(file)
 }
 
-/// Sniff container magic bytes (`"VGDB1\0"` vs `"SQLite format 3\0"`) using `O_NOFOLLOW`.
+/// Sniff container magic bytes (`"VKDB1\0"` vs `"SQLite format 3\0"`) using `O_NOFOLLOW`.
 ///
 /// # Errors
 /// Returns [`ClientError::NotFound`] if missing, [`ClientError::InvalidInput`] on symlink or
 /// unrecognized header, or [`ClientError::Io`] on I/O failure.
 pub fn sniff_container_format(path: &Path) -> Result<DetectedContainer, ClientError> {
-    validate_vgdb_file_path(path)?;
-    ensure_no_symlinks_on_vgdb_path(path)?;
+    validate_vkdb_file_path(path)?;
+    ensure_no_symlinks_on_vkdb_path(path)?;
     let mut file = crate::config::open_regular_nofollow_readonly(path)?;
     let mut buf = [0u8; 16];
     let n = file
         .read(&mut buf)
         .map_err(|_| ClientError::Io("failed reading vault magic header"))?;
     let prefix = &buf[..n];
-    if is_vgdb1_magic(prefix) {
-        Ok(DetectedContainer::Vgdb1)
+    if is_vkdb1_magic(prefix) {
+        Ok(DetectedContainer::Vkdb1)
     } else if is_sqlite3_magic(prefix) {
         Ok(DetectedContainer::PlainSqlite)
     } else {
@@ -283,13 +283,13 @@ pub fn sniff_container_format(path: &Path) -> Result<DetectedContainer, ClientEr
     }
 }
 
-/// Read and structurally decode an unverified `VGDB1` header under a shared sidecar lock.
+/// Read and structurally decode an unverified `VKDB1` header under a shared sidecar lock.
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, I/O, bounds, or header decode failure.
-pub fn read_vgdb1_header_unverified(path: &Path) -> Result<Vgdb1Header, ClientError> {
-    validate_vgdb_file_path(path)?;
-    ensure_no_symlinks_on_vgdb_path(path)?;
+pub fn read_vkdb1_header_unverified(path: &Path) -> Result<Vkdb1Header, ClientError> {
+    validate_vkdb_file_path(path)?;
+    ensure_no_symlinks_on_vkdb_path(path)?;
     let lock_path = sidecar_lock_path(path)?;
     let lock_file = open_sidecar_lockfile(&lock_path)?;
     lock_file
@@ -299,37 +299,37 @@ pub fn read_vgdb1_header_unverified(path: &Path) -> Result<Vgdb1Header, ClientEr
     let mut file = crate::config::open_regular_nofollow_readonly(path)?;
     let meta = file
         .metadata()
-        .map_err(|_| ClientError::Io("failed stating VGDB1 file"))?;
-    if meta.len() < MIN_VGDB1_HEADER_BYTES as u64 || meta.len() > MAX_VGDB1_FILE_BYTES {
-        return Err(ClientError::InvalidInput("VGDB1 file size out of bounds"));
+        .map_err(|_| ClientError::Io("failed stating VKDB1 file"))?;
+    if meta.len() < MIN_VKDB1_HEADER_BYTES as u64 || meta.len() > MAX_VKDB1_FILE_BYTES {
+        return Err(ClientError::InvalidInput("VKDB1 file size out of bounds"));
     }
 
-    let mut prefix = [0u8; VGDB1_FIXED_HEADER_LEN];
+    let mut prefix = [0u8; VKDB1_FIXED_HEADER_LEN];
     file.read_exact(&mut prefix)
-        .map_err(|_| ClientError::Io("failed reading VGDB1 fixed header"))?;
-    let summary = verify_vgdb1_header_only(&prefix)?;
+        .map_err(|_| ClientError::Io("failed reading VKDB1 fixed header"))?;
+    let summary = verify_vkdb1_header_only(&prefix)?;
     let header_len =
         usize::try_from(summary.header_len).map_err(|_| ClientError::InvalidInput("header_len"))?;
     let mut header_bytes = vec![0u8; header_len];
-    header_bytes[..VGDB1_FIXED_HEADER_LEN].copy_from_slice(&prefix);
-    file.read_exact(&mut header_bytes[VGDB1_FIXED_HEADER_LEN..])
-        .map_err(|_| ClientError::Io("failed reading VGDB1 slot header"))?;
+    header_bytes[..VKDB1_FIXED_HEADER_LEN].copy_from_slice(&prefix);
+    file.read_exact(&mut header_bytes[VKDB1_FIXED_HEADER_LEN..])
+        .map_err(|_| ClientError::Io("failed reading VKDB1 slot header"))?;
 
-    let header = Vgdb1Header::decode_unverified(&header_bytes)?;
+    let header = Vkdb1Header::decode_unverified(&header_bytes)?;
     drop(lock_file);
     Ok(header)
 }
 
-/// Read an entire `VGDB1` container file into a [`Zeroizing<Vec<u8>>`] buffer under a shared
+/// Read an entire `VKDB1` container file into a [`Zeroizing<Vec<u8>>`] buffer under a shared
 /// sidecar lock, verifying its unverified header bounds before returning.
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, I/O, bounds, or header decode failure.
-pub fn read_vgdb1_bytes_locked(
+pub fn read_vkdb1_bytes_locked(
     path: &Path,
-) -> Result<(Vgdb1Header, Zeroizing<Vec<u8>>), ClientError> {
-    validate_vgdb_file_path(path)?;
-    ensure_no_symlinks_on_vgdb_path(path)?;
+) -> Result<(Vkdb1Header, Zeroizing<Vec<u8>>), ClientError> {
+    validate_vkdb_file_path(path)?;
+    ensure_no_symlinks_on_vkdb_path(path)?;
     let lock_path = sidecar_lock_path(path)?;
     let lock_file = open_sidecar_lockfile(&lock_path)?;
     lock_file
@@ -339,43 +339,43 @@ pub fn read_vgdb1_bytes_locked(
     let mut file = crate::config::open_regular_nofollow_readonly(path)?;
     let meta = file
         .metadata()
-        .map_err(|_| ClientError::Io("failed stating VGDB1 file"))?;
-    if meta.len() < MIN_VGDB1_HEADER_BYTES as u64 || meta.len() > MAX_VGDB1_FILE_BYTES {
-        return Err(ClientError::InvalidInput("VGDB1 file size out of bounds"));
+        .map_err(|_| ClientError::Io("failed stating VKDB1 file"))?;
+    if meta.len() < MIN_VKDB1_HEADER_BYTES as u64 || meta.len() > MAX_VKDB1_FILE_BYTES {
+        return Err(ClientError::InvalidInput("VKDB1 file size out of bounds"));
     }
     let len_usize = usize::try_from(meta.len())
-        .map_err(|_| ClientError::InvalidInput("VGDB1 size overflow"))?;
+        .map_err(|_| ClientError::InvalidInput("VKDB1 size overflow"))?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(len_usize + 1));
     std::io::Read::by_ref(&mut file)
-        .take(MAX_VGDB1_FILE_BYTES + 1)
+        .take(MAX_VKDB1_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| ClientError::Io("failed reading VGDB1 container"))?;
-    if bytes.len() as u64 > MAX_VGDB1_FILE_BYTES {
+        .map_err(|_| ClientError::Io("failed reading VKDB1 container"))?;
+    if bytes.len() as u64 > MAX_VKDB1_FILE_BYTES {
         return Err(ClientError::InvalidInput(
-            "VGDB1 container exceeds max size",
+            "VKDB1 container exceeds max size",
         ));
     }
 
-    let header = Vgdb1Header::decode_unverified(&bytes)?;
+    let header = Vkdb1Header::decode_unverified(&bytes)?;
     drop(lock_file);
     Ok((header, bytes))
 }
 
 /// Convert SQLite `vault_local_unlock_slot` rows (plus in-memory factor hints supplied by the
-/// persister, since Mark 2 hints live only in the `VGDB1` header) into canonical `VGDB1` header
+/// persister, since Mark 2 hints live only in the `VKDB1` header) into canonical `VKDB1` header
 /// slots, verifying `db_id`, `1..=64` active slots, `<= 256 KiB` encoded header ceiling, and
 /// `FIPS_MODE` slot policies.
 ///
 /// # Errors
 /// Returns [`StoreError`] if `db_id`, slot count, header size, or slot/hint validation fails.
 #[allow(clippy::too_many_lines)]
-pub fn build_vgdb1_slots_from_rows(
+pub fn build_vkdb1_slots_from_rows(
     slots: &[VaultLocalUnlockSlot],
-    hints: &[(Id, Vgdb1FactorHint)],
+    hints: &[(Id, Vkdb1FactorHint)],
     expected_db_id: Option<[u8; 16]>,
     fips_mode: bool,
-    kdf_policy: Vgdb1KdfPolicy,
-) -> Result<([u8; 16], Vec<Vgdb1UnlockSlot>), StoreError> {
+    kdf_policy: Vkdb1KdfPolicy,
+) -> Result<([u8; 16], Vec<Vkdb1UnlockSlot>), StoreError> {
     let root_slot = slots
         .iter()
         .min_by_key(|s| (s.created_at, s.id))
@@ -395,30 +395,30 @@ pub fn build_vgdb1_slots_from_rows(
         .filter(|s| s.status == KeyStatus::Active && s.wrapped_local_mk.is_some())
         .collect();
     active_rows.sort_by_key(|s| (s.created_at, s.id));
-    if active_rows.is_empty() || active_rows.len() > MAX_VGDB1_SLOTS {
+    if active_rows.is_empty() || active_rows.len() > MAX_VKDB1_SLOTS {
         return Err(StoreError::Invalid);
     }
 
-    let limits = if fips_mode || kdf_policy == Vgdb1KdfPolicy::Fips {
+    let limits = if fips_mode || kdf_policy == Vkdb1KdfPolicy::Fips {
         OpenLimits::fips()
     } else {
         OpenLimits::standard()
     };
 
-    let mut total_header_bytes = VGDB1_FIXED_HEADER_LEN + VGDB1_HEADER_MAC_LEN;
+    let mut total_header_bytes = VKDB1_FIXED_HEADER_LEN + VKDB1_HEADER_MAC_LEN;
     let mut out_slots = Vec::with_capacity(active_rows.len());
 
     for row in active_rows {
         validate_slot_label(&row.slot_label).map_err(|_| StoreError::Invalid)?;
         let manifest =
             FactorManifest::decode(&row.factor_manifest, &limits).map_err(|e| match e {
-                vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+                vaelkeep_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
                 _ => StoreError::Invalid,
             })?;
         let wrapped_mk = row.wrapped_local_mk.as_deref().ok_or(StoreError::Corrupt)?;
-        let env_hdr = VgEnvelope::parse_header(wrapped_mk, KeyKind::SymmetricKey, &limits)
+        let env_hdr = VkEnvelope::parse_header(wrapped_mk, KeyKind::SymmetricKey, &limits)
             .map_err(|e| match e {
-                vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+                vaelkeep_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
                 _ => StoreError::Invalid,
             })?;
         if env_hdr.header_ext.slot_id != Some(row.id)
@@ -428,7 +428,7 @@ pub fn build_vgdb1_slots_from_rows(
             return Err(StoreError::Corrupt);
         }
 
-        let mut slot_hints: Vec<Vgdb1FactorHint> = hints
+        let mut slot_hints: Vec<Vkdb1FactorHint> = hints
             .iter()
             .filter(|(slot_id, _)| *slot_id == row.id)
             .map(|(_, h)| h.clone())
@@ -462,14 +462,14 @@ pub fn build_vgdb1_slots_from_rows(
         total_header_bytes = total_header_bytes
             .checked_add(slot_fixed_wire)
             .ok_or(StoreError::Invalid)?;
-        if total_header_bytes > MAX_VGDB1_HEADER_BYTES {
+        if total_header_bytes > MAX_VKDB1_HEADER_BYTES {
             return Err(StoreError::Invalid);
         }
 
-        out_slots.push(Vgdb1UnlockSlot {
+        out_slots.push(Vkdb1UnlockSlot {
             slot_id: row.id,
             mk_epoch: 1,
-            status: VGDB1_SLOT_STATUS_ACTIVE,
+            status: VKDB1_SLOT_STATUS_ACTIVE,
             slot_label: row.slot_label.clone(),
             factor_manifest: row.factor_manifest.clone(),
             wrapped_local_mk: wrapped_mk.to_vec(),
@@ -484,25 +484,25 @@ struct PersisterMutableState {
     local_mk: Option<KeyBytes>,
     loaded_generation: u64,
     /// Mark 2 factor hints (header-only; never persisted in SQLite tables).
-    hints: Vec<(Id, Vgdb1FactorHint)>,
+    hints: Vec<(Id, Vkdb1FactorHint)>,
 }
 
-/// Atomic whole-file `VGDB1` persister implementing [`Vgdb1Persister`] with sidecar locking and
+/// Atomic whole-file `VKDB1` persister implementing [`Vkdb1Persister`] with sidecar locking and
 /// optimistic `generation` CAS.
-pub struct Vgdb1DiskPersister {
+pub struct Vkdb1DiskPersister {
     path: PathBuf,
     lock_path: PathBuf,
     db_id: [u8; 16],
     flags: u32,
-    cipher_suite: Vgdb1CipherSuite,
-    kdf_policy: Vgdb1KdfPolicy,
+    cipher_suite: Vkdb1CipherSuite,
+    kdf_policy: Vkdb1KdfPolicy,
     chunk_size: u32,
     state: Mutex<PersisterMutableState>,
 }
 
-impl std::fmt::Debug for Vgdb1DiskPersister {
+impl std::fmt::Debug for Vkdb1DiskPersister {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Vgdb1DiskPersister")
+        f.debug_struct("Vkdb1DiskPersister")
             .field("path", &"[redacted]")
             .field("flags", &self.flags)
             .field("cipher_suite", &self.cipher_suite)
@@ -512,7 +512,7 @@ impl std::fmt::Debug for Vgdb1DiskPersister {
     }
 }
 
-impl Vgdb1DiskPersister {
+impl Vkdb1DiskPersister {
     /// Construct a persister for `path` with initial `loaded_generation` (`0` before first write on
     /// `init`, or `header.generation` after unlocking an existing file).
     ///
@@ -523,8 +523,8 @@ impl Vgdb1DiskPersister {
         path: PathBuf,
         db_id: [u8; 16],
         flags: u32,
-        cipher_suite: Vgdb1CipherSuite,
-        kdf_policy: Vgdb1KdfPolicy,
+        cipher_suite: Vkdb1CipherSuite,
+        kdf_policy: Vkdb1KdfPolicy,
         chunk_size: u32,
         local_mk: KeyBytes,
         loaded_generation: u64,
@@ -538,7 +538,7 @@ impl Vgdb1DiskPersister {
             cipher_suite,
             kdf_policy,
             chunk_size: if chunk_size == 0 {
-                DEFAULT_VGDB1_CHUNK_SIZE
+                DEFAULT_VKDB1_CHUNK_SIZE
             } else {
                 chunk_size
             },
@@ -550,21 +550,21 @@ impl Vgdb1DiskPersister {
         })
     }
 
-    /// Return `true` if `VGDB1_FLAG_FIPS_MODE` is set.
+    /// Return `true` if `VKDB1_FLAG_FIPS_MODE` is set.
     #[must_use]
     pub const fn fips_mode(&self) -> bool {
-        (self.flags & VGDB1_FLAG_FIPS_MODE) != 0
+        (self.flags & VKDB1_FLAG_FIPS_MODE) != 0
     }
 
     /// Borrow the container cipher suite.
     #[must_use]
-    pub const fn cipher_suite(&self) -> Vgdb1CipherSuite {
+    pub const fn cipher_suite(&self) -> Vkdb1CipherSuite {
         self.cipher_suite
     }
 
     /// Borrow the container KDF policy.
     #[must_use]
-    pub const fn kdf_policy(&self) -> Vgdb1KdfPolicy {
+    pub const fn kdf_policy(&self) -> Vkdb1KdfPolicy {
         self.kdf_policy
     }
 
@@ -584,7 +584,7 @@ impl Vgdb1DiskPersister {
     }
 
     /// Seed header factor hints from an existing container header (unlock path).
-    pub fn seed_hints_from_header(&self, header: &Vgdb1Header) {
+    pub fn seed_hints_from_header(&self, header: &Vkdb1Header) {
         let mut guard = self
             .state
             .lock()
@@ -597,11 +597,11 @@ impl Vgdb1DiskPersister {
         }
     }
 
-    /// Insert or replace one header factor hint (Mark 2 hints live only in the `VGDB1` header).
+    /// Insert or replace one header factor hint (Mark 2 hints live only in the `VKDB1` header).
     ///
     /// # Errors
     /// Returns [`ClientError::InvalidInput`] if the hint JSON is invalid for its kind.
-    pub fn upsert_hint(&self, slot_id: Id, hint: Vgdb1FactorHint) -> Result<(), ClientError> {
+    pub fn upsert_hint(&self, slot_id: Id, hint: Vkdb1FactorHint) -> Result<(), ClientError> {
         validate_local_factor_hint_json(hint.factor_kind, &hint.hint_json)
             .map_err(|_| ClientError::InvalidInput("invalid factor hint"))?;
         let mut guard = self
@@ -617,7 +617,7 @@ impl Vgdb1DiskPersister {
 
     /// Snapshot current header factor hints.
     #[must_use]
-    pub fn hints(&self) -> Vec<(Id, Vgdb1FactorHint)> {
+    pub fn hints(&self) -> Vec<(Id, Vkdb1FactorHint)> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -636,10 +636,10 @@ impl Vgdb1DiskPersister {
 }
 
 #[async_trait]
-impl Vgdb1Persister for Vgdb1DiskPersister {
+impl Vkdb1Persister for Vkdb1DiskPersister {
     fn validate_pre_commit(&self, slots: &[VaultLocalUnlockSlot]) -> Result<(), StoreError> {
         let hints = self.hints();
-        let _ = build_vgdb1_slots_from_rows(
+        let _ = build_vkdb1_slots_from_rows(
             slots,
             &hints,
             Some(self.db_id),
@@ -705,27 +705,27 @@ fn persist_snapshot_blocking(
     lock_path: &Path,
     db_id: [u8; 16],
     flags: u32,
-    cipher_suite: Vgdb1CipherSuite,
-    kdf_policy: Vgdb1KdfPolicy,
+    cipher_suite: Vkdb1CipherSuite,
+    kdf_policy: Vkdb1KdfPolicy,
     chunk_size: u32,
     mk: &KeyBytes,
     expected_gen: u64,
-    hints: &[(Id, Vgdb1FactorHint)],
+    hints: &[(Id, Vkdb1FactorHint)],
     snapshot: &RamSnapshot,
 ) -> Result<u64, StoreError> {
-    ensure_vgdb_parent_dir(path).map_err(|_| StoreError::Invalid)?;
+    ensure_vkdb_parent_dir(path).map_err(|_| StoreError::Invalid)?;
     let lock_file = open_sidecar_lockfile(lock_path).map_err(|_| StoreError::Store)?;
     lock_file.lock().map_err(|_| StoreError::Store)?;
 
-    ensure_no_symlinks_on_vgdb_path(path).map_err(|_| StoreError::Invalid)?;
+    ensure_no_symlinks_on_vkdb_path(path).map_err(|_| StoreError::Invalid)?;
 
     match crate::config::open_regular_nofollow_readonly(path) {
         Ok(mut existing) => {
-            let mut prefix = [0u8; VGDB1_FIXED_HEADER_LEN];
+            let mut prefix = [0u8; VKDB1_FIXED_HEADER_LEN];
             existing
                 .read_exact(&mut prefix)
                 .map_err(|_| StoreError::Corrupt)?;
-            let summary = verify_vgdb1_header_only(&prefix).map_err(|_| StoreError::Corrupt)?;
+            let summary = verify_vkdb1_header_only(&prefix).map_err(|_| StoreError::Corrupt)?;
             if summary.generation != expected_gen || summary.db_id != db_id {
                 return Err(StoreError::Conflict);
             }
@@ -737,11 +737,11 @@ fn persist_snapshot_blocking(
     }
 
     let next_gen = expected_gen.checked_add(1).ok_or(StoreError::Corrupt)?;
-    let fips_mode = (flags & VGDB1_FLAG_FIPS_MODE) != 0;
+    let fips_mode = (flags & VKDB1_FLAG_FIPS_MODE) != 0;
     let (_, unlock_slots) =
-        build_vgdb1_slots_from_rows(&snapshot.slots, hints, Some(db_id), fips_mode, kdf_policy)?;
+        build_vkdb1_slots_from_rows(&snapshot.slots, hints, Some(db_id), fips_mode, kdf_policy)?;
 
-    let params = Vgdb1SealParams {
+    let params = Vkdb1SealParams {
         flags,
         cipher_suite,
         kdf_policy,
@@ -751,11 +751,11 @@ fn persist_snapshot_blocking(
         unlock_slots,
     };
     let sealed = Zeroizing::new(
-        seal_vgdb1_container(&params, mk, &snapshot.sqlite_bytes).map_err(|e| match e {
-            vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
-            vaelguard_seal::SealError::InvalidInput
-            | vaelguard_seal::SealError::InvalidConfig
-            | vaelguard_seal::SealError::Oversized => StoreError::Invalid,
+        seal_vkdb1_container(&params, mk, &snapshot.sqlite_bytes).map_err(|e| match e {
+            vaelkeep_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+            vaelkeep_seal::SealError::InvalidInput
+            | vaelkeep_seal::SealError::InvalidConfig
+            | vaelkeep_seal::SealError::Oversized => StoreError::Invalid,
             _ => StoreError::Store,
         })?,
     );
@@ -779,8 +779,8 @@ fn write_bytes_atomic_0600_inner(
     bytes: &[u8],
     allow_overwrite: bool,
 ) -> Result<(), ClientError> {
-    validate_vgdb_file_path(dest_path)?;
-    ensure_vgdb_parent_dir(dest_path)?;
+    validate_vkdb_file_path(dest_path)?;
+    ensure_vkdb_parent_dir(dest_path)?;
     let parent = parent_dir_of(dest_path)?;
     let file_name = dest_path
         .file_name()
@@ -807,11 +807,11 @@ fn write_bytes_atomic_0600_inner(
         }
         let mut f = opts
             .open(&tmp_path)
-            .map_err(|_| ClientError::Io("failed creating temp VGDB1 file"))?;
+            .map_err(|_| ClientError::Io("failed creating temp VKDB1 file"))?;
         f.write_all(bytes)
-            .map_err(|_| ClientError::Io("failed writing temp VGDB1 file"))?;
+            .map_err(|_| ClientError::Io("failed writing temp VKDB1 file"))?;
         f.sync_all()
-            .map_err(|_| ClientError::Io("failed syncing temp VGDB1 file"))?;
+            .map_err(|_| ClientError::Io("failed syncing temp VKDB1 file"))?;
         Ok(())
     })();
 
@@ -820,7 +820,7 @@ fn write_bytes_atomic_0600_inner(
         return Err(e);
     }
 
-    if let Err(e) = ensure_no_symlinks_on_vgdb_path(dest_path) {
+    if let Err(e) = ensure_no_symlinks_on_vkdb_path(dest_path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -828,7 +828,7 @@ fn write_bytes_atomic_0600_inner(
     if allow_overwrite {
         if std::fs::rename(&tmp_path, dest_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(ClientError::Io("failed renaming temp VGDB1 file"));
+            return Err(ClientError::Io("failed renaming temp VKDB1 file"));
         }
     } else {
         match std::fs::hard_link(&tmp_path, dest_path) {
@@ -852,7 +852,7 @@ fn write_bytes_atomic_0600_inner(
                     Err(me) if me.kind() == std::io::ErrorKind::NotFound => {
                         if std::fs::rename(&tmp_path, dest_path).is_err() {
                             let _ = std::fs::remove_file(&tmp_path);
-                            return Err(ClientError::Io("failed renaming temp VGDB1 file"));
+                            return Err(ClientError::Io("failed renaming temp VKDB1 file"));
                         }
                     }
                     Err(_) => {
@@ -863,7 +863,7 @@ fn write_bytes_atomic_0600_inner(
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(ClientError::Io("failed linking temp VGDB1 file"));
+                return Err(ClientError::Io("failed linking temp VKDB1 file"));
             }
         }
     }
@@ -872,7 +872,7 @@ fn write_bytes_atomic_0600_inner(
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| ClientError::Io("failed enforcing 0600 on VGDB1 file"))?;
+            .map_err(|_| ClientError::Io("failed enforcing 0600 on VKDB1 file"))?;
         if let Ok(dir) = File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -902,21 +902,21 @@ pub(crate) fn remove_sqlite_wal_shm_sidecars(db_path: &Path) {
     }
 }
 
-/// Seal and atomically write a standalone `VGDB1` container (used for `backup_to` and
-/// `seal_plaintext_vgdb`) under an exclusive sidecar lock on `dest_path`.
+/// Seal and atomically write a standalone `VKDB1` container (used for `backup_to` and
+/// `seal_plaintext_vkdb`) under an exclusive sidecar lock on `dest_path`.
 ///
 /// # Errors
 /// Returns [`ClientError`] on lock, path, sealing, or I/O failure.
-pub fn write_sealed_vgdb1_locked(
+pub fn write_sealed_vkdb1_locked(
     dest_path: &Path,
-    params: &Vgdb1SealParams,
+    params: &Vkdb1SealParams,
     local_mk: &KeyBytes,
     sqlite_bytes: &[u8],
     cleanup_wal_shm: bool,
     allow_overwrite: bool,
 ) -> Result<(), ClientError> {
-    validate_vgdb_file_path(dest_path)?;
-    ensure_vgdb_parent_dir(dest_path)?;
+    validate_vkdb_file_path(dest_path)?;
+    ensure_vkdb_parent_dir(dest_path)?;
     let lock_path = sidecar_lock_path(dest_path)?;
     let lock_file = open_sidecar_lockfile(&lock_path)?;
     lock_file
@@ -937,7 +937,7 @@ pub fn write_sealed_vgdb1_locked(
         }
     }
 
-    let sealed = Zeroizing::new(seal_vgdb1_container(params, local_mk, sqlite_bytes)?);
+    let sealed = Zeroizing::new(seal_vkdb1_container(params, local_mk, sqlite_bytes)?);
     write_bytes_atomic_0600_inner(dest_path, &sealed, allow_overwrite)?;
     if cleanup_wal_shm {
         remove_sqlite_wal_shm_sidecars(dest_path);

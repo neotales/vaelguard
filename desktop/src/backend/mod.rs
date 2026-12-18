@@ -1,10 +1,10 @@
 //! Unified async-backed desktop controller (`DesktopBackend`) bridging Rune UI state
-//! to [`vaelguard_client::LocalVaultClient`] (Mark 2 single-vault `local_sqlite`),
-//! [`vaelguard_daemon::DaemonClient`], [`vaelguard_client::RemoteClient`]
-//! (multi-vault `remote_server`), and [`vaelguard_client::sync_vault`].
+//! to [`vaelkeep_client::LocalVaultClient`] (Mark 2 single-vault `local_sqlite`),
+//! [`vaelkeep_daemon::DaemonClient`], [`vaelkeep_client::RemoteClient`]
+//! (multi-vault `remote_server`), and [`vaelkeep_client::sync_vault`].
 //!
 //! All decrypted secret payloads, passphrases, OTP codes, generated secrets,
-//! passkey private keys, `vgc_*` tokens, API keys, and member-share tokens are
+//! passkey private keys, `vkc_*` tokens, API keys, and member-share tokens are
 //! stored strictly in zeroizing, `Debug`-redacted types ([`SecretBytes`],
 //! [`SecretText`], [`KeyBytes`]) and never in bare `String`s.
 
@@ -27,31 +27,31 @@ use ed25519_dalek::SigningKey;
 use p256::SecretKey as P256SecretKey;
 use zeroize::Zeroizing;
 
-use vaelguard_client::{
+use vaelkeep_client::{
     ClientError, ClipboardBackend, ClipboardDigestMode, DbProfile, DetectedContainer,
     Fido2PrfProvider, InMemoryClipboard, LocalVaultClient, MemberShareSummaryDto, MergeReport,
-    OsKeyringProvider, RemoteClient, RemoteSshIdentity, SyncReport, TimedClipboard,
-    VaelguardConfig, YubiKeyProvider, default_config_path, load_config,
-    read_vgdb1_header_unverified, save_config, sniff_container_format, validate_config_path,
+    OsKeyringProvider, RemoteClient, RemoteSshIdentity, SyncReport, TimedClipboard, VaelkeepConfig,
+    YubiKeyProvider, default_config_path, load_config, read_vkdb1_header_unverified, save_config,
+    sniff_container_format, validate_config_path,
 };
-use vaelguard_core::api::{
+use vaelkeep_core::api::{
     ApiKeyMetaDto, AttachmentMetaDto, AuditEntryDto, CapabilitiesDto, CertSummaryDto,
     CreateVaultDto, GroupDto, KeySummaryDto, MeDto, MemberDto, MemberShareRedeemResponseDto,
     RoleDto, SecretDetailDto, SecretSummaryDto, SecretTagDto, SecretVersionSummaryDto,
     SystemStatusDto, TemplateDto, UpdateVaultDto, VaultDto,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, Base64Bytes, EncryptionMode, GrantEffect, Id, InstanceFlavor, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, SshKeyAlg,
     SshPrivateKey, StoreFormat, Timestamp, VaultAgentPolicy, VaultAgentToken, VaultAttachmentMeta,
     VaultCertMeta, VaultGroup, VaultIcon, VaultIconKind, VaultKeyMeta, VaultKind,
     VaultLocalUnlockSlot, VaultSecret, format_rfc3339_micros, parse_rfc3339_micros,
 };
-use vaelguard_daemon::{
+use vaelkeep_daemon::{
     AgentPolicyDto, DaemonClient, DaemonError, DaemonRequest, DaemonResponse, PingStatus,
     SshAgentStatus, UnlockedDbDto,
 };
-use vaelguard_seal::{BreachResult, GeneratedSecret, TotpCode, Vgdb1CipherSuite};
+use vaelkeep_seal::{BreachResult, GeneratedSecret, TotpCode, Vkdb1CipherSuite};
 
 use filters::SearchMetadata;
 pub use filters::{EntryFilterChip, EntrySort, GroupScope, HealthFilter};
@@ -61,7 +61,7 @@ pub use reveal::{
     format_public_key_bytes,
 };
 
-/// Maximum permitted `.vgdb` source file size (`256 MiB`) for `merge_vgdb_file`.
+/// Maximum permitted `.vkdb` source file size (`256 MiB`) for `merge_vkdb_file`.
 pub(crate) const MAX_MERGE_VGDB_BYTES: usize = 256 * 1024 * 1024;
 /// Fixed zeroizing chunk size (`8 KiB`) used when reading bounded secret files.
 const READ_CHUNK_BYTES: usize = 8192;
@@ -69,10 +69,10 @@ const READ_CHUNK_BYTES: usize = 8192;
 /// Active backend target mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendMode {
-    /// Local-first single-vault `.vgdb` SQLite mode (direct or via shared `vaelguard-daemon`).
+    /// Local-first single-vault `.vkdb` SQLite mode (direct or via shared `vaelkeep-daemon`).
     #[default]
     Local,
-    /// Remote multi-vault `vaelguard-server` HTTP mode.
+    /// Remote multi-vault `vaelkeep-server` HTTP mode.
     Remote,
 }
 
@@ -104,13 +104,13 @@ impl fmt::Debug for CreatedApiKey {
     }
 }
 
-/// Newly minted local `vgc_*` agent bearer token (shown once until dismissed/locked).
+/// Newly minted local `vkc_*` agent bearer token (shown once until dismissed/locked).
 pub struct IssuedAgentToken {
     /// Token UUID.
     pub token_id: Id,
-    /// Public 16-char `vgc_*` lookup prefix.
+    /// Public 16-char `vkc_*` lookup prefix.
     pub token_prefix: String,
-    /// Raw `vgc_*` secret token wrapped in zeroizing [`SecretText`].
+    /// Raw `vkc_*` secret token wrapped in zeroizing [`SecretText`].
     pub raw_token: SecretText,
 }
 
@@ -171,7 +171,7 @@ pub struct AgentPolicySummary {
     pub tag_value: Option<String>,
     /// Allowed fields.
     pub allowed_fields: Vec<String>,
-    /// `UseSecret` capability (`vg x`).
+    /// `UseSecret` capability (`vk x`).
     pub can_use: bool,
     /// `ReadMeta` capability.
     pub can_read_meta: bool,
@@ -242,7 +242,7 @@ pub struct AgentTokenSummary {
     pub id: Id,
     /// Human-readable label.
     pub label: String,
-    /// Public `vgc_*` lookup prefix.
+    /// Public `vkc_*` lookup prefix.
     pub token_prefix: String,
     /// Bound policy IDs.
     pub policy_ids: Vec<Id>,
@@ -295,8 +295,8 @@ pub struct VaultSummary {
     pub row_version: u64,
 }
 
-impl From<vaelguard_core::Vault> for VaultSummary {
-    fn from(v: vaelguard_core::Vault) -> Self {
+impl From<vaelkeep_core::Vault> for VaultSummary {
+    fn from(v: vaelkeep_core::Vault) -> Self {
         Self {
             id: v.id,
             slug: v.slug.as_str().to_owned(),
@@ -343,7 +343,7 @@ pub struct AuditSummary {
 }
 
 impl AuditSummary {
-    pub(crate) fn from_local(a: vaelguard_core::VaultAudit) -> Result<Self, ClientError> {
+    pub(crate) fn from_local(a: vaelkeep_core::VaultAudit) -> Result<Self, ClientError> {
         Ok(Self {
             chain_seq: a.chain_seq,
             action: a.action,
@@ -448,15 +448,15 @@ pub fn generate_passkey_body(
     })
 }
 
-/// Non-secret container header inspection summary for a `.vgdb` or SQLite database path.
+/// Non-secret container header inspection summary for a `.vkdb` or SQLite database path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerProbe {
-    /// `true` when the file carries a valid `VGDB1\0` whole-file encrypted container header.
-    pub is_vgdb1: bool,
-    /// `true` when the `VGDB1` container header has `FLAG_FIPS_MODE` set.
+    /// `true` when the file carries a valid `VKDB1\0` whole-file encrypted container header.
+    pub is_vkdb1: bool,
+    /// `true` when the `VKDB1` container header has `FLAG_FIPS_MODE` set.
     pub fips_mode: bool,
-    /// `VGDB1` chunk cipher suite when `is_vgdb1 == true`.
-    pub cipher_suite: Option<Vgdb1CipherSuite>,
+    /// `VKDB1` chunk cipher suite when `is_vkdb1 == true`.
+    pub cipher_suite: Option<Vkdb1CipherSuite>,
 }
 
 fn push_ssh_wire_bytes(buf: &mut Vec<u8>, slice: &[u8]) {
@@ -767,7 +767,7 @@ pub(crate) fn attachment_meta_from_local(m: &VaultAttachmentMeta) -> AttachmentM
     }
 }
 
-pub(crate) fn icon_from_meta(vault_id: Id, meta: &vaelguard_client::IconMetaDto) -> VaultIcon {
+pub(crate) fn icon_from_meta(vault_id: Id, meta: &vaelkeep_client::IconMetaDto) -> VaultIcon {
     let kind = if meta.kind == "built_in" {
         VaultIconKind::BuiltIn
     } else {
@@ -803,13 +803,13 @@ pub(crate) fn icon_from_meta(vault_id: Id, meta: &vaelguard_client::IconMetaDto)
     }
 }
 
-/// Unified desktop controller bridging the singleton local `.vgdb`, shared
-/// `vaelguard-daemon`, remote `vaelguard-server`, `age`/`VGA2` export/import,
-/// `.vgdb` merge, and Agent Policies.
+/// Unified desktop controller bridging the singleton local `.vkdb`, shared
+/// `vaelkeep-daemon`, remote `vaelkeep-server`, `age`/`VKA2` export/import,
+/// `.vkdb` merge, and Agent Policies.
 pub struct DesktopBackend {
     pub(crate) mode: BackendMode,
     pub(crate) config_path: Option<PathBuf>,
-    pub(crate) config: VaelguardConfig,
+    pub(crate) config: VaelkeepConfig,
     pub(crate) active_db_alias: Option<String>,
     pub(crate) local: Option<LocalVaultClient>,
     pub(crate) local_db_path: Option<PathBuf>,
@@ -824,7 +824,7 @@ pub struct DesktopBackend {
     pub(crate) fido2_provider: Option<Arc<dyn Fido2PrfProvider>>,
     pub(crate) keyring_provider: Option<Arc<dyn OsKeyringProvider>>,
     pub(crate) remote: Option<RemoteClient>,
-    pub(crate) remote_auth_mode: Option<vaelguard_client::AuthModeDto>,
+    pub(crate) remote_auth_mode: Option<vaelkeep_client::AuthModeDto>,
     pub(crate) remote_me: Option<MeDto>,
     pub(crate) remote_status: Option<SystemStatusDto>,
     pub(crate) capabilities: Option<CapabilitiesDto>,
@@ -860,8 +860,8 @@ pub struct DesktopBackend {
     pub(crate) selected_versions: Vec<SecretVersionSummaryDto>,
     pub(crate) revealed: Option<RevealedSecret>,
     pub(crate) inspected_version: Option<RevealedSecret>,
-    pub(crate) revealed_cert: Option<vaelguard_core::api::CertDetailDto>,
-    pub(crate) revealed_key: Option<vaelguard_core::api::KeyDetailDto>,
+    pub(crate) revealed_cert: Option<vaelkeep_core::api::CertDetailDto>,
+    pub(crate) revealed_key: Option<vaelkeep_core::api::KeyDetailDto>,
     pub(crate) totp_code: Option<TotpCode>,
     pub(crate) totp_expires_at: Option<u64>,
     pub(crate) totp_ttl_label: String,
@@ -899,7 +899,7 @@ impl fmt::Debug for DesktopBackend {
             .field("active_db_alias", &self.active_db_alias)
             .field("local_unlocked", &self.is_local_unlocked())
             .field("fips_mode", &self.is_fips_mode())
-            .field("is_vgdb1", &self.is_vgdb1_container())
+            .field("is_vkdb1", &self.is_vkdb1_container())
             .field("daemon_connected", &self.is_daemon_connected())
             .field("remote_connected", &self.is_remote_connected())
             .field("vault_count", &self.vaults.len())
@@ -1052,7 +1052,7 @@ impl DesktopBackend {
         }
     }
 
-    /// Return `true` when operating against a remote `vaelguard-server`.
+    /// Return `true` when operating against a remote `vaelkeep-server`.
     #[must_use]
     pub const fn is_remote_mode(&self) -> bool {
         matches!(self.mode, BackendMode::Remote)
@@ -1070,13 +1070,13 @@ impl DesktopBackend {
         self.keyring_provider = keyring;
     }
 
-    /// Path of the currently open or selected local `.vgdb` / SQLite file, if any.
+    /// Path of the currently open or selected local `.vkdb` / SQLite file, if any.
     #[must_use]
     pub fn local_db_path(&self) -> Option<&Path> {
         self.local_db_path.as_deref()
     }
 
-    /// Inspect an on-disk `.vgdb` / SQLite container header without deriving `local_mk`.
+    /// Inspect an on-disk `.vkdb` / SQLite container header without deriving `local_mk`.
     ///
     /// # Errors
     /// Returns [`ClientError`] if the file is missing, symlinked, or malformed.
@@ -1084,21 +1084,21 @@ impl DesktopBackend {
         let path_ref = path.as_ref();
         if path_ref == Path::new(":memory:") {
             return Ok(ContainerProbe {
-                is_vgdb1: false,
+                is_vkdb1: false,
                 fips_mode: false,
                 cipher_suite: None,
             });
         }
         match sniff_container_format(path_ref)? {
             DetectedContainer::PlainSqlite => Ok(ContainerProbe {
-                is_vgdb1: false,
+                is_vkdb1: false,
                 fips_mode: false,
                 cipher_suite: None,
             }),
-            DetectedContainer::Vgdb1 => {
-                let header = read_vgdb1_header_unverified(path_ref)?;
+            DetectedContainer::Vkdb1 => {
+                let header = read_vkdb1_header_unverified(path_ref)?;
                 Ok(ContainerProbe {
-                    is_vgdb1: true,
+                    is_vkdb1: true,
                     fips_mode: header.fips_mode(),
                     cipher_suite: Some(header.cipher_suite),
                 })
@@ -1129,7 +1129,7 @@ impl DesktopBackend {
         ping.dbs.iter().find(|d| d.path == *path || d.path == canon)
     }
 
-    /// Returns `true` if any active local `.vgdb` or connected daemon session enforces strict
+    /// Returns `true` if any active local `.vkdb` or connected daemon session enforces strict
     /// `FIPS_MODE`, regardless of the currently selected UI `BackendMode`.
     #[must_use]
     pub fn has_active_fips_session(&self) -> bool {
@@ -1149,41 +1149,41 @@ impl DesktopBackend {
         false
     }
 
-    /// Returns `true` if any active local `.vgdb` or connected daemon session uses the `VGDB1`
+    /// Returns `true` if any active local `.vkdb` or connected daemon session uses the `VKDB1`
     /// whole-file encrypted container format, regardless of `self.mode`.
     #[must_use]
-    pub fn has_active_vgdb1_container(&self) -> bool {
+    pub fn has_active_vkdb1_container(&self) -> bool {
         if let Some(ref local) = self.local
             && !local.is_locked()
         {
-            return local.is_vgdb1_container();
+            return local.is_vkdb1_container();
         }
         if let Some(db) = self.active_daemon_db() {
-            return db.is_vgdb1;
+            return db.is_vkdb1;
         }
         false
     }
 
-    /// Returns `true` if the active local `.vgdb` or connected daemon DB enforces strict `FIPS_MODE`.
+    /// Returns `true` if the active local `.vkdb` or connected daemon DB enforces strict `FIPS_MODE`.
     #[must_use]
     pub fn is_fips_mode(&self) -> bool {
         self.mode == BackendMode::Local && self.has_active_fips_session()
     }
 
-    /// Returns `true` if the active local `.vgdb` or connected daemon DB uses the `VGDB1`
+    /// Returns `true` if the active local `.vkdb` or connected daemon DB uses the `VKDB1`
     /// whole-file encrypted container format.
     #[must_use]
-    pub fn is_vgdb1_container(&self) -> bool {
-        self.mode == BackendMode::Local && self.has_active_vgdb1_container()
+    pub fn is_vkdb1_container(&self) -> bool {
+        self.mode == BackendMode::Local && self.has_active_vkdb1_container()
     }
 
-    /// Returns `true` when a direct local legacy plaintext SQLite `.vgdb` file is currently open
-    /// and eligible for upgrading to `VGDB1`.
+    /// Returns `true` when a direct local legacy plaintext SQLite `.vkdb` file is currently open
+    /// and eligible for upgrading to `VKDB1`.
     #[must_use]
     pub fn is_legacy_plaintext_open(&self) -> bool {
         self.mode == BackendMode::Local
             && self.has_direct_local_client()
-            && !self.is_vgdb1_container()
+            && !self.is_vkdb1_container()
             && self
                 .local_db_path
                 .as_deref()
@@ -1243,7 +1243,7 @@ impl DesktopBackend {
         self.local_clipboard.clear_now().await
     }
 
-    /// Returns `true` if a local `.vgdb` vault is open and unlocked (directly or via shared daemon).
+    /// Returns `true` if a local `.vkdb` vault is open and unlocked (directly or via shared daemon).
     #[must_use]
     pub fn is_local_unlocked(&self) -> bool {
         self.local.as_ref().is_some_and(|c| !c.is_locked())
@@ -1262,13 +1262,13 @@ impl DesktopBackend {
         self.local.as_ref().map(LocalVaultClient::vault_id)
     }
 
-    /// Returns `true` if connected to a local `vaelguard-daemon`.
+    /// Returns `true` if connected to a local `vaelkeep-daemon`.
     #[must_use]
     pub const fn is_daemon_connected(&self) -> bool {
         self.daemon.is_some()
     }
 
-    /// Returns `true` if an unlocked database session is held via the connected `vaelguard-daemon`.
+    /// Returns `true` if an unlocked database session is held via the connected `vaelkeep-daemon`.
     #[must_use]
     pub fn is_daemon_unlocked(&self) -> bool {
         self.use_daemon && self.daemon.is_some() && self.daemon_unlocked
@@ -1285,7 +1285,7 @@ impl DesktopBackend {
         self.use_daemon = enabled;
     }
 
-    /// Most recent `PingStatus` from `vaelguard-daemon`.
+    /// Most recent `PingStatus` from `vaelkeep-daemon`.
     #[must_use]
     pub const fn daemon_ping(&self) -> Option<&PingStatus> {
         self.daemon_ping.as_ref()
@@ -1470,14 +1470,14 @@ impl DesktopBackend {
 
     /// Currently revealed top-level certificate, if any (public material only).
     #[must_use]
-    pub const fn revealed_cert(&self) -> Option<&vaelguard_core::api::CertDetailDto> {
+    pub const fn revealed_cert(&self) -> Option<&vaelkeep_core::api::CertDetailDto> {
         self.revealed_cert.as_ref()
     }
 
     /// Currently revealed top-level key detail, if any (private material is
     /// zeroizing/redacted; revoked keys never reach this state).
     #[must_use]
-    pub const fn revealed_key(&self) -> Option<&vaelguard_core::api::KeyDetailDto> {
+    pub const fn revealed_key(&self) -> Option<&vaelkeep_core::api::KeyDetailDto> {
         self.revealed_key.as_ref()
     }
 
@@ -1631,7 +1631,7 @@ impl DesktopBackend {
         &self.agent_tokens
     }
 
-    /// One-time newly minted `vgc_*` agent token (shown once until dismissed/locked).
+    /// One-time newly minted `vkc_*` agent token (shown once until dismissed/locked).
     #[must_use]
     pub const fn last_issued_agent_token(&self) -> Option<&IssuedAgentToken> {
         self.last_issued_agent_token.as_ref()
@@ -1645,7 +1645,7 @@ impl DesktopBackend {
 
     /// Server authentication capabilities discovered at connection time.
     #[must_use]
-    pub const fn remote_auth_mode(&self) -> Option<&vaelguard_client::AuthModeDto> {
+    pub const fn remote_auth_mode(&self) -> Option<&vaelkeep_client::AuthModeDto> {
         self.remote_auth_mode.as_ref()
     }
 
@@ -1697,7 +1697,7 @@ impl DesktopBackend {
         self.last_sync_report.as_ref()
     }
 
-    /// Most recent `.age` import or `.vgdb` merge report.
+    /// Most recent `.age` import or `.vkdb` merge report.
     #[must_use]
     pub const fn last_merge_report(&self) -> Option<&MergeReport> {
         self.last_merge_report.as_ref()
@@ -1752,7 +1752,7 @@ impl DesktopBackend {
         self.breach_result = None;
     }
 
-    /// Clear the one-time newly issued `vgc_*` agent token from memory.
+    /// Clear the one-time newly issued `vkc_*` agent token from memory.
     pub fn clear_issued_agent_token(&mut self) {
         self.last_issued_agent_token = None;
     }
@@ -1836,7 +1836,7 @@ impl DesktopBackend {
         self.ssh_agent_status = None;
     }
 
-    /// Lock the active database session in the shared `vaelguard-daemon` (if connected) and
+    /// Lock the active database session in the shared `vaelkeep-daemon` (if connected) and
     /// clear the daemon clipboard before locking local state.
     ///
     /// # Errors
@@ -2155,7 +2155,7 @@ impl DesktopBackend {
             return Err(ClientError::VaultLocked);
         }
         let response = remote
-            .search(&vaelguard_client::RemoteSearchQuery {
+            .search(&vaelkeep_client::RemoteSearchQuery {
                 query: self.search_query.clone(),
                 limit: Some(200),
                 ..Default::default()
@@ -2813,7 +2813,7 @@ impl DesktopBackend {
     pub fn load_config_from(
         &mut self,
         path: impl AsRef<Path>,
-    ) -> Result<&VaelguardConfig, ClientError> {
+    ) -> Result<&VaelkeepConfig, ClientError> {
         let p = path.as_ref();
         validate_config_path(p)?;
         let cfg = load_config(p)?;
@@ -2829,25 +2829,25 @@ impl DesktopBackend {
         Ok(&self.config)
     }
 
-    /// Borrow the loaded non-secret [`VaelguardConfig`].
+    /// Borrow the loaded non-secret [`VaelkeepConfig`].
     #[must_use]
-    pub const fn config(&self) -> &VaelguardConfig {
+    pub const fn config(&self) -> &VaelkeepConfig {
         &self.config
     }
 
-    /// Borrow configured `.vgdb` database profiles keyed by alias.
+    /// Borrow configured `.vkdb` database profiles keyed by alias.
     #[must_use]
     pub fn db_profiles(&self) -> &BTreeMap<String, DbProfile> {
         &self.config.databases
     }
 
-    /// Currently active `.vgdb` profile alias, if any.
+    /// Currently active `.vkdb` profile alias, if any.
     #[must_use]
     pub fn active_db_alias(&self) -> Option<&str> {
         self.active_db_alias.as_deref()
     }
 
-    /// Persist current [`VaelguardConfig`] to `config_path` (creating `0700` dir / `0600` file).
+    /// Persist current [`VaelkeepConfig`] to `config_path` (creating `0700` dir / `0600` file).
     ///
     /// # Errors
     /// Returns [`ClientError`] if no config path is resolvable or saving fails.

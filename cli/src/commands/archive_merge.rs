@@ -1,19 +1,19 @@
-//! Encrypted `age` archive export/import (`VGA2`) and `.vgdb` merge (`merge`).
+//! Encrypted `age` archive export/import (`VKA2`) and `.vkdb` merge (`merge`).
 
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelguard::error::CliError;
-use vaelguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
-use vaelguard_client::{
+use vaelkeep::error::CliError;
+use vaelkeep::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
+use vaelkeep_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, LocalVaultClient, MAX_ARCHIVE_BYTES,
-    MergeReport, MergeStrategy, export_vault_age, import_vault_age, merge_vgdb_with_options,
+    MergeReport, MergeStrategy, export_vault_age, import_vault_age, merge_vkdb_with_options,
     validate_config_path,
 };
-use vaelguard_core::SecretText;
-use vaelguard_seal::MAX_LOCAL_FACTORS;
+use vaelkeep_core::SecretText;
+use vaelkeep_seal::MAX_LOCAL_FACTORS;
 
 use crate::commands::{SlotOverride, ensure_local_only, local_vault_slug, open_local};
 use crate::factors::{
@@ -78,7 +78,7 @@ impl From<MergeReport> for MergeReportOut {
     }
 }
 
-/// Handle `vaelguard export <out.age>` / `vaelguard archive export <out.age>`.
+/// Handle `vaelkeep export <out.age>` / `vaelkeep archive export <out.age>`.
 pub async fn handle_export(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -162,7 +162,7 @@ pub async fn handle_export(
     })
 }
 
-/// Handle `vaelguard import <in.age>` / `vaelguard archive import <in.age>`.
+/// Handle `vaelkeep import <in.age>` / `vaelkeep archive import <in.age>`.
 pub async fn handle_import(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -245,7 +245,7 @@ pub async fn handle_import(
     emit_merge_report(json, report)
 }
 
-/// Handle `vaelguard merge <other.vgdb>` and `vaelguard db merge <other.vgdb>`.
+/// Handle `vaelkeep merge <other.vkdb>` and `vaelkeep db merge <other.vkdb>`.
 pub async fn handle_merge(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -254,9 +254,9 @@ pub async fn handle_merge(
     ensure_local_only(root, "merge")?;
     let other_path = args
         .get_one::<PathBuf>("other")
-        .ok_or_else(|| CliError::InvalidArgs("other .vgdb path is required".to_owned()))?;
+        .ok_or_else(|| CliError::InvalidArgs("other .vkdb path is required".to_owned()))?;
     validate_config_path(other_path)?;
-    ensure_bounded_regular_file(other_path, MAX_MERGE_VGDB_BYTES, "merge source .vgdb")?;
+    ensure_bounded_regular_file(other_path, MAX_MERGE_VGDB_BYTES, "merge source .vkdb")?;
     let strategy = parse_merge_strategy(
         args.get_one::<String>("strategy")
             .map_or("keep-both", String::as_str),
@@ -270,7 +270,7 @@ pub async fn handle_merge(
     )
     .await?;
 
-    let other_factors = collect_other_vgdb_factors(args)?;
+    let other_factors = collect_other_vkdb_factors(args)?;
     let other_inputs: Vec<_> = other_factors.iter().map(OwnedFactor::as_input).collect();
     let litestream = root.get_flag("litestream");
     let require_fips = root.get_flag("fips") || dst.is_fips_mode();
@@ -283,11 +283,11 @@ pub async fn handle_merge(
     )
     .await?;
 
-    let report = merge_vgdb_with_options(&dst, &src, strategy, require_fips).await?;
+    let report = merge_vkdb_with_options(&dst, &src, strategy, require_fips).await?;
     emit_merge_report(json, report)
 }
 
-fn collect_other_vgdb_factors(args: &ArgMatches) -> Result<Vec<OwnedFactor>, CliError> {
+fn collect_other_vkdb_factors(args: &ArgMatches) -> Result<Vec<OwnedFactor>, CliError> {
     let mut factors = Vec::new();
     if let Some(var) = args.get_one::<String>("other-password-env") {
         factors.push(OwnedFactor::Password(read_env_secret_bytes(var)?));
@@ -306,11 +306,11 @@ fn collect_other_vgdb_factors(args: &ArgMatches) -> Result<Vec<OwnedFactor>, Cli
     if factors.is_empty() {
         if std::io::stdin().is_terminal() {
             factors.push(OwnedFactor::Password(prompt_secret_bytes(
-                "Source .vgdb password: ",
+                "Source .vkdb password: ",
             )?));
         } else {
             return Err(CliError::InvalidArgs(
-                "source .vgdb unlock factor required (--other-password-env, --other-keyfile, or --other-recovery-key-env)".to_owned(),
+                "source .vkdb unlock factor required (--other-password-env, --other-keyfile, or --other-recovery-key-env)".to_owned(),
             ));
         }
     }

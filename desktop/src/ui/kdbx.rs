@@ -4,7 +4,7 @@ use crate::state::DesktopApp;
 use rune::{El, col, row, text};
 use rune_kit::{ButtonVariant, Field, Kit};
 use std::{path::PathBuf, sync::Arc};
-use vaelguard_core::SecretBytes;
+use vaelkeep_core::SecretBytes;
 
 pub(crate) fn transfer_panel(s: &DesktopApp, k: &Kit) -> El {
     let blocked = s.backend.has_active_fips_session()
@@ -62,7 +62,7 @@ impl DesktopApp {
                     .backend
                     .import_kdbx(&path, password, keyfile.as_deref())
                     .await?;
-                Ok::<_, vaelguard_client::ClientError>(format!("Imported {count} KeePass entries."))
+                Ok::<_, vaelkeep_client::ClientError>(format!("Imported {count} KeePass entries."))
             }
         });
         match result {

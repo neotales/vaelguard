@@ -20,14 +20,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use vaelguard_access::{AccessCapability as Cap, AccessKind, AccessRequest, Effect, EmptyPolicy};
-use vaelguard_core::{AuditOutcome, Id, StoreError, Timestamp, api::WireSecretText};
-use vaelguard_pki::{
+use vaelkeep_access::{AccessCapability as Cap, AccessKind, AccessRequest, Effect, EmptyPolicy};
+use vaelkeep_core::{AuditOutcome, Id, StoreError, Timestamp, api::WireSecretText};
+use vaelkeep_pki::{
     CaSpec, IssueRequest, PkiError, PkiRolePolicy, RevokedEntry, SshSignRequest,
     build_crl_with_fips, build_ssh_krl, create_intermediate_ca, create_root_ca, create_ssh_ca,
     crl_to_pem, issue_leaf_cert, open_ca_key, seal_ca_key, sign_csr,
 };
-use vaelguard_store::ext::pki::{PkiCa, PkiCert, PkiCrl, PkiRole, SshCa, SshCert, SshRole};
+use vaelkeep_store::ext::pki::{PkiCa, PkiCert, PkiCrl, PkiRole, SshCa, SshCert, SshRole};
 use zeroize::Zeroizing;
 
 type ApiResult = Result<Response, Response>;
@@ -199,7 +199,7 @@ async fn active_ca(s: &VaultServerState, scope: Id, id: Id) -> Result<PkiCa, Res
     }
     Ok(ca)
 }
-async fn ca_key(s: &VaultServerState, ca: &PkiCa) -> Result<vaelguard_pki::KeyBytes, Response> {
+async fn ca_key(s: &VaultServerState, ca: &PkiCa) -> Result<vaelkeep_pki::KeyBytes, Response> {
     let (kid, kek) = s.require_unlocked_kek().await?;
     if kid != ca.kek_id {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "pki_unavailable"));
@@ -208,7 +208,7 @@ async fn ca_key(s: &VaultServerState, ca: &PkiCa) -> Result<vaelguard_pki::KeyBy
 }
 fn build_crl(
     ca: &PkiCa,
-    key: &vaelguard_pki::KeyBytes,
+    key: &vaelkeep_pki::KeyBytes,
     seq: u64,
     now: Timestamp,
     revoked: &[PkiCert],
@@ -308,7 +308,7 @@ async fn create_ca(
     )
     .map_err(crypto_error)?;
     let meta =
-        vaelguard_seal::parse_cert_metadata(&generated.certificate_der, None).map_err(|_| bad())?;
+        vaelkeep_seal::parse_cert_metadata(&generated.certificate_der, None).map_err(|_| bad())?;
     let now = now_micros()?;
     let ca = PkiCa {
         id,
@@ -564,7 +564,7 @@ async fn issue_inner(
     }
     .map_err(crypto_error)?;
     let meta =
-        vaelguard_seal::parse_cert_metadata(&generated.certificate_der, None).map_err(|_| bad())?;
+        vaelkeep_seal::parse_cert_metadata(&generated.certificate_der, None).map_err(|_| bad())?;
     let now = now_micros()?;
     let cert = PkiCert {
         id: Id::now_v7(),

@@ -4,6 +4,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = vaelguard_server::parse_quorum_share(text);
+        let _ = vaelkeep_server::parse_quorum_share(text);
     }
 });

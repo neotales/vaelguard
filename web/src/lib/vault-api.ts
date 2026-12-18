@@ -1,6 +1,6 @@
 /**
  * Typed HTTP client for the Mark 2 `/api/v1/**` routes served by
- * `vaelguard-server`.
+ * `vaelkeep-server`.
  *
  * Every route, method, and DTO field below mirrors
  * `server/src/vault_api/mod.rs` (and its per-module routers) plus
@@ -1211,12 +1211,12 @@ export type SearchResponseDto = {
 	incomplete?: boolean;
 };
 
-export type VgResolveRequest = {
+export type VkResolveRequest = {
 	uri: string;
 };
 
 /** Wire resolve response: exactly one of `value_bytes` / `value_text` / `attachment` is set. */
-export type VgResolveResponse = {
+export type VkResolveResponse = {
 	uri: string;
 	canonical_target: string;
 	secret_id?: string;
@@ -1228,11 +1228,11 @@ export type VgResolveResponse = {
 };
 
 /** Buffered resolve result: wipe `value` when done. Attachments carry metadata only. */
-export type ResolvedVgUri = Omit<VgResolveResponse, 'value_bytes' | 'value_text'> & {
+export type ResolvedVkUri = Omit<VkResolveResponse, 'value_bytes' | 'value_text'> & {
 	value: SecretBuffer | null;
 };
 
-export function wrapVgResolveResponse(dto: VgResolveResponse): ResolvedVgUri {
+export function wrapVkResolveResponse(dto: VkResolveResponse): ResolvedVkUri {
 	let value: SecretBuffer | null = null;
 	if (dto.value_bytes !== undefined) {
 		value = SecretBuffer.fromBase64(dto.value_bytes);
@@ -1241,13 +1241,13 @@ export function wrapVgResolveResponse(dto: VgResolveResponse): ResolvedVgUri {
 		value = SecretBuffer.fromUtf8(dto.value_text);
 		dto.value_text = '';
 	}
-	const rest: VgResolveResponse = { ...dto };
+	const rest: VkResolveResponse = { ...dto };
 	delete rest.value_bytes;
 	delete rest.value_text;
 	return { ...rest, value };
 }
 
-export function wipeResolvedVgUri(resolved: ResolvedVgUri): void {
+export function wipeResolvedVkUri(resolved: ResolvedVkUri): void {
 	resolved.value?.wipe();
 }
 
@@ -1412,7 +1412,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 	provide_kek_hex_or_passphrase: 'Provide either a passphrase or a 64-hex KEK.',
 	invalid_slug: 'Slug must be 1-64 lowercase letters, digits, or hyphens.',
 	invalid_path: 'Path must be 1-1024 bytes without empty, dot, or parent segments.',
-	invalid_uri: 'The vg address was malformed.',
+	invalid_uri: 'The vk address was malformed.',
 	invalid_field_key: 'The field key is not valid for this secret.',
 	invalid_field_value: 'A field value is not valid for this type.',
 	invalid_address: 'The address is not valid.',
@@ -2522,18 +2522,18 @@ export async function redeemMemberShare(
 // ---------------------------------------------------------------------------
 
 /**
- * Resolve a canonical `vg://` URI via `POST /api/v1/vg/resolve`. The full URI
+ * Resolve a canonical `vk://` URI via `POST /api/v1/vk/resolve`. The full URI
  * travels in the redacted JSON body (HTTP URLs strip fragments), and the
  * resolved value is returned in a wipeable buffer.
  */
-export async function resolveVgUri(uri: string): Promise<ResolvedVgUri> {
-	const dto = await requestJson<VgResolveResponse>(
+export async function resolveVkUri(uri: string): Promise<ResolvedVkUri> {
+	const dto = await requestJson<VkResolveResponse>(
 		'POST',
-		'/api/v1/vg/resolve',
-		{ uri } satisfies VgResolveRequest,
+		'/api/v1/vk/resolve',
+		{ uri } satisfies VkResolveRequest,
 		{ noStore: true }
 	);
-	return wrapVgResolveResponse(dto);
+	return wrapVkResolveResponse(dto);
 }
 
 export async function globalSearch(opts: SearchQueryDto = {}): Promise<SearchResponseDto> {
@@ -2804,7 +2804,7 @@ export async function exportKdbx(body: KdbxExportRequestDto): Promise<Blob> {
 	return response.blob();
 }
 
-/** Wire create-wrap response; `token` is a one-time `vgw_` bearer token. */
+/** Wire create-wrap response; `token` is a one-time `vkw_` bearer token. */
 export type WrappedCreatedDto = {
 	token: string;
 	wrap_id: string;

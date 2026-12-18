@@ -5,14 +5,14 @@
 
 use std::collections::HashMap;
 
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, CreateSecretRequest, EncryptionMode, GrantEffect, GrantPrincipalKind,
     GrantScopeKind, Id, KeyBytes, KeyEpochLayer, PathSegment, SecretAddressWrite, SecretBytes,
     SecretText, StoreError, Timestamp, Vault, VaultAuditInput, VaultCapability, VaultGrant,
-    VaultKeyEpoch, VaultKind, VaultSecret, VaultSecretTag, VaultSlug, VaultStore, Vgpm2Codec,
-    Vgpm2Payload, floor_micros, slot_for_optional, validate_plaintext_url,
+    VaultKeyEpoch, VaultKind, VaultSecret, VaultSecretTag, VaultSlug, VaultStore, Vkpm2Codec,
+    Vkpm2Payload, floor_micros, slot_for_optional, validate_plaintext_url,
 };
-use vaelguard_seal::ContextAad;
+use vaelkeep_seal::ContextAad;
 
 use crate::vault_state::VaultServerState;
 
@@ -22,7 +22,7 @@ use super::vaults::{make_server_kek_slot, random_32};
 const BOOTSTRAP_ACTION: &str = "vault.bootstrap_personal";
 const SAMPLE_LEAF: &str = "Sample Login";
 const SAMPLE_NOTES: &str =
-    "Welcome to Vaelguard. This is a sample login entry \u{2014} edit or delete it anytime.";
+    "Welcome to Vaelkeep. This is a sample login entry \u{2014} edit or delete it anytime.";
 const SAMPLE_PASSWORD: &[u8] = b"sample-password-replace-me";
 const AUDIT_PAGE: usize = 4096;
 
@@ -228,7 +228,7 @@ async fn create_sample_login(
         .map_err(|_| StoreError::Store)?;
     let value_plain = SecretBytes::from_slice(SAMPLE_PASSWORD);
     let encoded_value =
-        Vgpm2Codec::encode(&Vgpm2Payload::Value(value_plain)).map_err(|_| StoreError::Invalid)?;
+        Vkpm2Codec::encode(&Vkpm2Payload::Value(value_plain)).map_err(|_| StoreError::Invalid)?;
     let value_seal_id = Id::now_v7();
     let value_aad = ContextAad::secret_value(
         state.scope_id,
@@ -244,7 +244,7 @@ async fn create_sample_login(
 
     let notes = SecretText::new(SAMPLE_NOTES);
     let encoded_notes =
-        Vgpm2Codec::encode(&Vgpm2Payload::Notes(notes)).map_err(|_| StoreError::Invalid)?;
+        Vkpm2Codec::encode(&Vkpm2Payload::Notes(notes)).map_err(|_| StoreError::Invalid)?;
     let notes_seal_id = Id::now_v7();
     let notes_aad = ContextAad::secret_notes(
         state.scope_id,

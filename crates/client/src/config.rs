@@ -1,6 +1,6 @@
-//! Non-secret XDG configuration (`config.json`) and multi-`.vgdb` profile management.
+//! Non-secret XDG configuration (`config.json`) and multi-`.vkdb` profile management.
 //!
-//! Never persists passphrases, keyfiles, recovery keys, `local_mk`, DEKs, or `vgc_*` tokens.
+//! Never persists passphrases, keyfiles, recovery keys, `local_mk`, DEKs, or `vkc_*` tokens.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vaelguard_core::VaultSlug;
+use vaelkeep_core::VaultSlug;
 
 use crate::error::ClientError;
 
@@ -26,7 +26,7 @@ pub const MIN_IDLE_LOCK_SECS: u64 = 30;
 pub const DEFAULT_IDLE_LOCK_SECS: u64 = 900;
 /// Maximum daemon idle auto-lock timeout in seconds (`86_400`).
 pub const MAX_IDLE_LOCK_SECS: u64 = 86_400;
-/// Maximum number of configured `.vgdb` profiles (`256`).
+/// Maximum number of configured `.vkdb` profiles (`256`).
 pub const MAX_DB_PROFILES: usize = 256;
 /// Maximum UTF-8 byte length of a configured filesystem path (`4096`).
 const MAX_CONFIG_PATH_BYTES: usize = 4096;
@@ -39,11 +39,11 @@ const fn default_idle_lock_secs() -> u64 {
     DEFAULT_IDLE_LOCK_SECS
 }
 
-/// Non-secret metadata for a named `.vgdb` database profile in `config.json`.
+/// Non-secret metadata for a named `.vkdb` database profile in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbProfile {
-    /// Filesystem path to the `.vgdb` SQLite database.
+    /// Filesystem path to the `.vkdb` SQLite database.
     pub path: PathBuf,
     /// Optional default vault slug inside this database.
     #[serde(default)]
@@ -56,8 +56,8 @@ pub struct DbProfile {
 /// Non-secret client & local daemon configuration (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct VaelguardConfig {
-    /// Named `.vgdb` profiles keyed by validated alias slug (`1..=64` `[a-z0-9-]`).
+pub struct VaelkeepConfig {
+    /// Named `.vkdb` profiles keyed by validated alias slug (`1..=64` `[a-z0-9-]`).
     pub databases: BTreeMap<String, DbProfile>,
     /// Currently selected database profile alias.
     pub active_db: Option<String>,
@@ -73,7 +73,7 @@ pub struct VaelguardConfig {
     pub idle_lock_secs: u64,
 }
 
-impl Default for VaelguardConfig {
+impl Default for VaelkeepConfig {
     fn default() -> Self {
         Self {
             databases: BTreeMap::new(),
@@ -110,11 +110,11 @@ pub fn validate_config_path(path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// Validate all structural and safety bounds of a [`VaelguardConfig`].
+/// Validate all structural and safety bounds of a [`VaelkeepConfig`].
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if any alias, vault slug, path, or timeout bound is invalid.
-pub fn validate_config(cfg: &VaelguardConfig) -> Result<(), ClientError> {
+pub fn validate_config(cfg: &VaelkeepConfig) -> Result<(), ClientError> {
     if cfg.databases.len() > MAX_DB_PROFILES {
         return Err(ClientError::InvalidInput("too many database profiles"));
     }
@@ -154,7 +154,7 @@ pub fn validate_config(cfg: &VaelguardConfig) -> Result<(), ClientError> {
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] or [`ClientError::Decode`] on malformed or unsafe input.
-pub fn parse_config_json(bytes: &[u8]) -> Result<VaelguardConfig, ClientError> {
+pub fn parse_config_json(bytes: &[u8]) -> Result<VaelkeepConfig, ClientError> {
     if bytes.is_empty() || bytes.len() > MAX_CONFIG_BYTES {
         return Err(ClientError::InvalidInput(
             "config payload empty or oversized",
@@ -168,19 +168,19 @@ pub fn parse_config_json(bytes: &[u8]) -> Result<VaelguardConfig, ClientError> {
             "config contains disallowed control or NUL byte",
         ));
     }
-    let cfg: VaelguardConfig = serde_json::from_slice(bytes).map_err(|_| ClientError::Decode)?;
+    let cfg: VaelkeepConfig = serde_json::from_slice(bytes).map_err(|_| ClientError::Decode)?;
     validate_config(&cfg)?;
     Ok(cfg)
 }
 
-/// Resolve the default Vaelguard configuration file path:
-/// `$VAELGUARD_CONFIG_DIR/config.json` if `VAELGUARD_CONFIG_DIR` is set and non-empty,
-/// otherwise `<XDG_CONFIG_HOME>/vaelguard/config.json`.
+/// Resolve the default Vaelkeep configuration file path:
+/// `$VAELKEEP_CONFIG_DIR/config.json` if `VAELKEEP_CONFIG_DIR` is set and non-empty,
+/// otherwise `<XDG_CONFIG_HOME>/vaelkeep/config.json`.
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if the directory cannot be resolved or fails path safety checks.
 pub fn default_config_path() -> Result<PathBuf, ClientError> {
-    if let Some(override_dir) = std::env::var_os("VAELGUARD_CONFIG_DIR")
+    if let Some(override_dir) = std::env::var_os("VAELKEEP_CONFIG_DIR")
         && !override_dir.is_empty()
     {
         let dir = PathBuf::from(override_dir);
@@ -190,41 +190,41 @@ pub fn default_config_path() -> Result<PathBuf, ClientError> {
     let dirs = directories::BaseDirs::new().ok_or(ClientError::Unavailable(
         "cannot resolve user config directory",
     ))?;
-    let path = dirs.config_dir().join("vaelguard").join("config.json");
+    let path = dirs.config_dir().join("vaelkeep").join("config.json");
     validate_config_path(&path)?;
     Ok(path)
 }
 
-/// Resolve the default Vaelguard `.vgdb` database file path:
-/// `$VAELGUARD_DATA_DIR/default.vgdb` if `VAELGUARD_DATA_DIR` is set and non-empty,
-/// otherwise `<XDG_DATA_HOME>/vaelguard/default.vgdb`.
+/// Resolve the default Vaelkeep `.vkdb` database file path:
+/// `$VAELKEEP_DATA_DIR/default.vkdb` if `VAELKEEP_DATA_DIR` is set and non-empty,
+/// otherwise `<XDG_DATA_HOME>/vaelkeep/default.vkdb`.
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if the directory cannot be resolved or fails path safety checks.
-pub fn default_vgdb_path() -> Result<PathBuf, ClientError> {
-    if let Some(override_dir) = std::env::var_os("VAELGUARD_DATA_DIR")
+pub fn default_vkdb_path() -> Result<PathBuf, ClientError> {
+    if let Some(override_dir) = std::env::var_os("VAELKEEP_DATA_DIR")
         && !override_dir.is_empty()
     {
         let dir = PathBuf::from(override_dir);
         validate_config_path(&dir)?;
-        return Ok(dir.join("default.vgdb"));
+        return Ok(dir.join("default.vkdb"));
     }
     let dirs = directories::BaseDirs::new().ok_or(ClientError::Unavailable(
         "cannot resolve user data directory",
     ))?;
-    let path = dirs.data_local_dir().join("vaelguard").join("default.vgdb");
+    let path = dirs.data_local_dir().join("vaelkeep").join("default.vkdb");
     validate_config_path(&path)?;
     Ok(path)
 }
 
-/// Load and validate `config.json` from `path` (returning [`VaelguardConfig::default()`] if the
+/// Load and validate `config.json` from `path` (returning [`VaelkeepConfig::default()`] if the
 /// file does not exist).
 ///
 /// Enforces symlink rejection, owner/regular-file checks on Unix, and the `64 KiB` ceiling.
 ///
 /// # Errors
 /// Returns [`ClientError`] on invalid path, symlink, I/O error, or malformed config JSON.
-pub fn load_config(path: &Path) -> Result<VaelguardConfig, ClientError> {
+pub fn load_config(path: &Path) -> Result<VaelkeepConfig, ClientError> {
     validate_config_path(path)?;
     match open_regular_nofollow_readonly(path) {
         Ok(mut file) => {
@@ -244,7 +244,7 @@ pub fn load_config(path: &Path) -> Result<VaelguardConfig, ClientError> {
             }
             parse_config_json(&buf)
         }
-        Err(ClientError::NotFound) => Ok(VaelguardConfig::default()),
+        Err(ClientError::NotFound) => Ok(VaelkeepConfig::default()),
         Err(e) => Err(e),
     }
 }
@@ -253,7 +253,7 @@ pub fn load_config(path: &Path) -> Result<VaelguardConfig, ClientError> {
 ///
 /// # Errors
 /// Returns [`ClientError`] on validation failure, symlinked parent/target, or I/O error.
-pub fn save_config(path: &Path, cfg: &VaelguardConfig) -> Result<(), ClientError> {
+pub fn save_config(path: &Path, cfg: &VaelkeepConfig) -> Result<(), ClientError> {
     validate_config_path(path)?;
     validate_config(cfg)?;
     let encoded = serde_json::to_vec_pretty(cfg)

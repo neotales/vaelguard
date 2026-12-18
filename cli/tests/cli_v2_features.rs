@@ -6,10 +6,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Output};
-use vaelguard_client::RemoteClient;
-use vaelguard_core::api::CreateApiKeyRequestDto;
-use vaelguard_core::{KeyBytes, SecretText};
-use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings};
+use vaelkeep_client::RemoteClient;
+use vaelkeep_core::api::CreateApiKeyRequestDto;
+use vaelkeep_core::{KeyBytes, SecretText};
+use vaelkeep_server::{ExternalBackendSettings, ServerConfig, Settings};
 
 const PASSWORD: &str = "cli-fixture-password-2026!";
 
@@ -26,11 +26,11 @@ fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
 }
 
 fn command(home: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_vaelguard"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_vaelkeep"));
     c.args(args)
-        .env("VAELGUARD_CONFIG_DIR", home.join("config"))
-        .env("VAELGUARD_DATA_DIR", home.join("data"))
-        .env("VAELGUARD_RUNTIME_DIR", home.join("runtime"))
+        .env("VAELKEEP_CONFIG_DIR", home.join("config"))
+        .env("VAELKEEP_DATA_DIR", home.join("data"))
+        .env("VAELKEEP_RUNTIME_DIR", home.join("runtime"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_RUNTIME_DIR", home.join("runtime"))
@@ -39,12 +39,12 @@ fn command(home: &Path, args: &[&str]) -> Command {
         .env("KDBX_PASSWORD", "kdbx-fixture-password")
         .env("CLI_VALUE", "fixture-secret-not-metadata");
     for name in [
-        "VAELGUARD_SERVER",
-        "VAELGUARD_LOCAL_DB",
-        "VAELGUARD_VAULT",
-        "VAELGUARD_API_KEY",
-        "VAELGUARD_ACCESS_TOKEN",
-        "VAELGUARD_FIPS",
+        "VAELKEEP_SERVER",
+        "VAELKEEP_LOCAL_DB",
+        "VAELKEEP_VAULT",
+        "VAELKEEP_API_KEY",
+        "VAELKEEP_ACCESS_TOKEN",
+        "VAELKEEP_FIPS",
     ] {
         c.env_remove(name);
     }
@@ -81,7 +81,7 @@ fn write_json(dir: &Path, name: &str, value: &Value) -> String {
 
 #[test]
 fn completions_and_aliases_cover_new_commands() {
-    vaelguard::cli::build_cli().debug_assert();
+    vaelkeep::cli::build_cli().debug_assert();
     let dir = canonical_tempdir().unwrap();
     for shell in ["bash", "sh", "zsh", "fish", "nushell", "pwsh", "powershell"] {
         let script = String::from_utf8(run(dir.path(), &["shell", "completion", shell])).unwrap();
@@ -106,8 +106,8 @@ fn completions_and_aliases_cover_new_commands() {
     assert!(sh.contains("does not support"));
     for alias in ["find", "q"] {
         assert_eq!(
-            vaelguard::cli::build_cli()
-                .try_get_matches_from(["vg", alias, "--q", "hello"])
+            vaelkeep::cli::build_cli()
+                .try_get_matches_from(["vk", alias, "--q", "hello"])
                 .unwrap()
                 .subcommand_name(),
             Some("search")
@@ -115,16 +115,16 @@ fn completions_and_aliases_cover_new_commands() {
     }
     for alias in ["ap", "policies"] {
         assert_eq!(
-            vaelguard::cli::build_cli()
-                .try_get_matches_from(["vg", alias, "ls"])
+            vaelkeep::cli::build_cli()
+                .try_get_matches_from(["vk", alias, "ls"])
                 .unwrap()
                 .subcommand_name(),
             Some("access-policy")
         );
     }
     assert!(
-        vaelguard::cli::build_cli()
-            .try_get_matches_from(["vg", "--access-token", "raw"])
+        vaelkeep::cli::build_cli()
+            .try_get_matches_from(["vk", "--access-token", "raw"])
             .is_err()
     );
 }
@@ -132,8 +132,8 @@ fn completions_and_aliases_cover_new_commands() {
 #[test]
 fn local_search_and_kdbx_roundtrip_and_non_clobber() {
     let dir = canonical_tempdir().unwrap();
-    let source = dir.path().join("source.vgdb");
-    let target = dir.path().join("target.vgdb");
+    let source = dir.path().join("source.vkdb");
+    let target = dir.path().join("target.vkdb");
     let source = source.to_str().unwrap();
     let target = target.to_str().unwrap();
     run(
@@ -344,7 +344,7 @@ impl Server {
             allow_writes: true,
             ..Default::default()
         });
-        let router = vaelguard_server::app_with(
+        let router = vaelkeep_server::app_with(
             Settings::new(home.path().join("server.sqlite"))
                 .with_key([61; 32])
                 .with_admin("owner@cli.test", PASSWORD)
@@ -390,7 +390,7 @@ impl Server {
             self.home.path(),
             &[&["--server", self.url.as_str()], args].concat(),
         )
-        .env("VAELGUARD_API_KEY", key.as_str())
+        .env("VAELKEEP_API_KEY", key.as_str())
         .output()
         .unwrap()
     }
@@ -705,10 +705,10 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
     let csr = params.serialize_request(&subject).unwrap().pem().unwrap();
     let csr_file = s.home.path().join("subject.csr");
     std::fs::write(&csr_file, &csr).unwrap();
-    let identity = vaelguard::pki_input::csr_identity(csr.as_bytes()).unwrap();
+    let identity = vaelkeep::pki_input::csr_identity(csr.as_bytes()).unwrap();
     assert_eq!(identity.common_name, "csr.example.test");
     assert_eq!(identity.sans, vec!["csr.example.test"]);
-    assert!(vaelguard::pki_input::csr_identity(b"invalid CSR").is_err());
+    assert!(vaelkeep::pki_input::csr_identity(b"invalid CSR").is_err());
     let signed_csr = s.json(&[
         "pki",
         "sign-csr",
@@ -933,7 +933,7 @@ fn accidental_credentials_are_not_echoed_in_errors() {
 fn script_and_process_commands_keep_json_output() {
     let dir = canonical_tempdir().unwrap();
     let hook = run_json(dir.path(), &["shell", "hook", "bash"]);
-    assert!(hook["script"].as_str().unwrap().contains("_vaelguard_hook"));
+    assert!(hook["script"].as_str().unwrap().contains("_vaelkeep_hook"));
     let empty = run_json(dir.path(), &["shell", "export", "bash"]);
     assert!(empty["set"].is_object());
     assert!(empty["unset"].is_array());

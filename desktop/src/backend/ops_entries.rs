@@ -1,20 +1,20 @@
 //! Mark 2 secret CRUD: Tree (`group_id` + `leaf_key`) and Flat K/V
 //! (`key` + `create_missing_groups`) addressing, unified custom fields,
 //! strict `key=value` tags, attachments, versions, TOTP/HOTP, passkeys,
-//! template management, and `vg://` resolution. Local mode operates
+//! template management, and `vk://` resolution. Local mode operates
 //! strictly on the singleton vault; Remote keeps multi-vault CRUD.
 
-use vaelguard_client::ClientError;
-use vaelguard_core::api::{
+use vaelkeep_client::ClientError;
+use vaelkeep_core::api::{
     AttachmentMetaDto, CreateSecretDto, RevealSecretRequestDto, SecretFieldDto, SecretTagDto,
     SecretVersionSummaryDto, TemplateDto, UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldTypeHint, Id, PatchField, SecretAddressWrite, SecretBytes, SecretText, VaultSecretTag,
-    VgUri, format_rfc3339_micros,
+    VkUri, format_rfc3339_micros,
 };
-use vaelguard_daemon::{DaemonRequest, DaemonResponse, SecretWriteInput};
-use vaelguard_seal::{OtpAuthUri, OtpKind, TotpCode};
+use vaelkeep_daemon::{DaemonRequest, DaemonResponse, SecretWriteInput};
+use vaelkeep_seal::{OtpAuthUri, OtpKind, TotpCode};
 
 use super::{
     BackendMode, DesktopBackend, PasskeyAlg, PasskeyBody, RevealedSecret, VaultSummary,
@@ -26,7 +26,7 @@ fn tag_dtos_to_pairs(tags: &[SecretTagDto]) -> Vec<String> {
 }
 
 fn version_summary_from_meta(
-    m: &vaelguard_core::VaultSecretVersionMeta,
+    m: &vaelkeep_core::VaultSecretVersionMeta,
 ) -> Result<SecretVersionSummaryDto, ClientError> {
     Ok(SecretVersionSummaryDto {
         secret_id: m.id,
@@ -44,13 +44,13 @@ fn version_summary_from_meta(
     })
 }
 
-fn field_dto_from_local_row(f: &vaelguard_core::VaultSecretField) -> SecretFieldDto {
+fn field_dto_from_local_row(f: &vaelkeep_core::VaultSecretField) -> SecretFieldDto {
     SecretFieldDto {
         field_id: Some(f.field_id),
         name: f.field_key.as_str().to_owned(),
         label: f.label.clone(),
         type_hint: f.type_hint,
-        encrypted: f.storage == vaelguard_core::FieldStorage::Sealed,
+        encrypted: f.storage == vaelkeep_core::FieldStorage::Sealed,
         sort_order: f.sort_order,
         // Detail projections never carry values.
         value: None,
@@ -116,7 +116,7 @@ impl DesktopBackend {
         format!("{key} (overflow)")
     }
 
-    async fn local_groups_raw(&self) -> Result<Vec<vaelguard_core::VaultGroup>, ClientError> {
+    async fn local_groups_raw(&self) -> Result<Vec<vaelkeep_core::VaultGroup>, ClientError> {
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         if self.mode == BackendMode::Local
             && let Some(vault_id) = self.selected_vault_id
@@ -203,7 +203,7 @@ impl DesktopBackend {
                         .iter()
                         .map(version_summary_from_meta)
                         .collect::<Result<Vec<_>, _>>()?;
-                    self.selected_detail = Some(vaelguard_core::api::SecretDetailDto {
+                    self.selected_detail = Some(vaelkeep_core::api::SecretDetailDto {
                         secret: summary,
                         fields,
                         attachments: self.selected_attachments.clone(),
@@ -236,7 +236,7 @@ impl DesktopBackend {
     pub async fn create_secret(
         &mut self,
         dto: CreateSecretDto,
-    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::SecretSummaryDto, ClientError> {
         let created = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -293,7 +293,7 @@ impl DesktopBackend {
         notes: Option<SecretText>,
         fields: Vec<SecretFieldDto>,
         tags: Vec<SecretTagDto>,
-    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::SecretSummaryDto, ClientError> {
         self.create_secret(CreateSecretDto {
             key: Some(key.to_owned()),
             create_missing_groups: true,
@@ -321,7 +321,7 @@ impl DesktopBackend {
         notes: Option<SecretText>,
         fields: Vec<SecretFieldDto>,
         tags: Vec<SecretTagDto>,
-    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::SecretSummaryDto, ClientError> {
         self.create_secret(CreateSecretDto {
             group_id,
             leaf_key: Some(leaf_key.to_owned()),
@@ -343,7 +343,7 @@ impl DesktopBackend {
         &mut self,
         secret_id: Id,
         dto: UpdateSecretDto,
-    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::SecretSummaryDto, ClientError> {
         let was_selected = self
             .selected_detail
             .as_ref()
@@ -459,7 +459,7 @@ impl DesktopBackend {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
                     let ts = match &expires_at {
                         Some(raw) => Some(
-                            vaelguard_core::parse_rfc3339_micros(raw)
+                            vaelkeep_core::parse_rfc3339_micros(raw)
                                 .map_err(|_| ClientError::InvalidInput("invalid expires_at"))?,
                         ),
                         None => None,
@@ -467,7 +467,7 @@ impl DesktopBackend {
                     local
                         .update_secret_metadata(
                             secret_id,
-                            vaelguard_client::LocalSecretMetadataPatch {
+                            vaelkeep_client::LocalSecretMetadataPatch {
                                 expires_at: match ts {
                                     Some(v) => PatchField::Set(v),
                                     None => PatchField::Clear,
@@ -509,7 +509,7 @@ impl DesktopBackend {
         &mut self,
         secret_id: Id,
         address: SecretAddressWrite,
-    ) -> Result<vaelguard_core::api::SecretSummaryDto, ClientError> {
+    ) -> Result<vaelkeep_core::api::SecretSummaryDto, ClientError> {
         let expected = self.current_row_version(secret_id).await?;
         let mut dto = UpdateSecretDto {
             expected_row_version: expected,
@@ -790,7 +790,7 @@ impl DesktopBackend {
                 local
                     .update_secret_metadata(
                         secret_id,
-                        vaelguard_client::LocalSecretMetadataPatch {
+                        vaelkeep_client::LocalSecretMetadataPatch {
                             icon_id: match icon_id {
                                 Some(i) => PatchField::Set(i.to_owned()),
                                 None => PatchField::Clear,
@@ -1146,8 +1146,8 @@ impl DesktopBackend {
         rp_name: &str,
         user_name: &str,
         alg: PasskeyAlg,
-    ) -> Result<(vaelguard_core::api::SecretSummaryDto, PasskeyBody), ClientError> {
-        vaelguard_core::validate_rp_id(rp_id)
+    ) -> Result<(vaelkeep_core::api::SecretSummaryDto, PasskeyBody), ClientError> {
+        vaelkeep_core::validate_rp_id(rp_id)
             .map_err(|_| ClientError::InvalidInput("invalid rp_id"))?;
         let body = super::generate_passkey_body(rp_id, rp_name, user_name, alg)?;
         let field_text = body.to_field_text();
@@ -1183,8 +1183,8 @@ impl DesktopBackend {
     pub async fn list_passkey_secrets_by_rp(
         &mut self,
         rp_id: &str,
-    ) -> Result<Vec<vaelguard_core::api::SecretSummaryDto>, ClientError> {
-        vaelguard_core::validate_rp_id(rp_id)
+    ) -> Result<Vec<vaelkeep_core::api::SecretSummaryDto>, ClientError> {
+        vaelkeep_core::validate_rp_id(rp_id)
             .map_err(|_| ClientError::InvalidInput("invalid rp_id"))?;
         match self.mode {
             BackendMode::Local => {
@@ -1431,26 +1431,26 @@ impl DesktopBackend {
         self.refresh_secrets().await
     }
 
-    /// Resolve a `vg://` URI to zeroizing bytes (primary value or canonical field).
+    /// Resolve a `vk://` URI to zeroizing bytes (primary value or canonical field).
     ///
     /// # Errors
     /// Returns [`ClientError`] on parse failure, slug mismatch, mount authority
     /// (Local), missing/denied target, or lock.
-    pub async fn resolve_vg_uri(&mut self, uri: &str) -> Result<SecretBytes, ClientError> {
-        let parsed = VgUri::parse(uri)?;
+    pub async fn resolve_vk_uri(&mut self, uri: &str) -> Result<SecretBytes, ClientError> {
+        let parsed = VkUri::parse(uri)?;
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     return Err(ClientError::Unsupported(
-                        "vg:// resolution requires a direct local client",
+                        "vk:// resolution requires a direct local client",
                     ));
                 }
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local.resolve_vg_uri(&parsed).await
+                local.resolve_vk_uri(&parsed).await
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                remote.resolve_vg_uri(&parsed).await
+                remote.resolve_vk_uri(&parsed).await
             }
         }
     }
@@ -1527,7 +1527,7 @@ fn totp_code_from_value(
         if uri.kind != OtpKind::Totp {
             return Err(ClientError::InvalidInput("field is not a totp uri"));
         }
-        return vaelguard_seal::compute_totp_fips(
+        return vaelkeep_seal::compute_totp_fips(
             uri.alg,
             &uri.secret,
             unix_secs,

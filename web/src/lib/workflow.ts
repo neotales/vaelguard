@@ -106,7 +106,7 @@ export function jitTemplate(kind: string) {
 		aws_sts: {
 			region: 'us-east-1',
 			role_arn: 'arn:aws:iam::123456789012:role/reader',
-			session_name: 'vaelguard',
+			session_name: 'vaelkeep',
 			session_policy: null
 		},
 		gcp_iam: {

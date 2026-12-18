@@ -1,4 +1,4 @@
-//! End-to-end integration tests invoking the compiled `vaelguard` CLI binary.
+//! End-to-end integration tests invoking the compiled `vaelkeep` CLI binary.
 
 #![allow(
     missing_docs,
@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use tokio::net::TcpListener;
-use vaelguard_server::{KEY_LEN, Settings, app_with};
+use vaelkeep_server::{KEY_LEN, Settings, app_with};
 
 fn build_probe(dir: &std::path::Path) -> std::path::PathBuf {
     let output = dir.join(if cfg!(windows) {
@@ -34,17 +34,17 @@ fn build_probe(dir: &std::path::Path) -> std::path::PathBuf {
     output
 }
 
-fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelguard")
+fn vk_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vaelkeep")
 }
 
 fn run_cli(args: &[&str], envs: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> Output {
-    let mut cmd = Command::new(vg_bin());
+    let mut cmd = Command::new(vk_bin());
     cmd.args(args);
-    cmd.env_remove("VAELGUARD_SERVER");
-    cmd.env_remove("VAELGUARD_API_KEY");
-    cmd.env_remove("VAELGUARD_LOCAL_DB");
-    cmd.env_remove("VAELGUARD_VAULT");
+    cmd.env_remove("VAELKEEP_SERVER");
+    cmd.env_remove("VAELKEEP_API_KEY");
+    cmd.env_remove("VAELKEEP_LOCAL_DB");
+    cmd.env_remove("VAELKEEP_VAULT");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -52,16 +52,16 @@ fn run_cli(args: &[&str], envs: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> 
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn vaelguard");
+        let mut child = cmd.spawn().expect("spawn vaelkeep");
         child
             .stdin
             .as_mut()
             .expect("stdin")
             .write_all(input)
             .expect("write stdin");
-        child.wait_with_output().expect("wait vaelguard")
+        child.wait_with_output().expect("wait vaelkeep")
     } else {
-        cmd.output().expect("run vaelguard")
+        cmd.output().expect("run vaelkeep")
     }
 }
 
@@ -129,8 +129,8 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let recovery_hex = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 
     let auth_envs = [
-        ("VAELGUARD_TEST_PASS", pw),
-        ("VAELGUARD_API_KEY", "should-be-scrubbed-in-child"),
+        ("VAELKEEP_TEST_PASS", pw),
+        ("VAELKEEP_API_KEY", "should-be-scrubbed-in-child"),
     ];
 
     // 1. local init with 2FA (password + keyfile)
@@ -143,7 +143,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--label",
             "yubikey+pw",
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "--json",
@@ -163,7 +163,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             bad_kf.to_str().unwrap(),
             "vault",
@@ -181,7 +181,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             typo_db.to_str().unwrap(),
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -203,7 +203,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -223,7 +223,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -237,7 +237,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert!(
         !out.status.success(),
-        "local .vgdb must refuse creating a second vault"
+        "local .vkdb must refuse creating a second vault"
     );
 
     // 3. Secret set (KV + opaque v1/v2), get, versions, reveal
@@ -246,7 +246,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "secret",
@@ -258,7 +258,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "DB_PASS",
         ],
         &[
-            ("VAELGUARD_TEST_PASS", pw),
+            ("VAELKEEP_TEST_PASS", pw),
             ("DB_USER", "pg_app"),
             ("DB_PASS", "s3cr3t-pg-pass"),
         ],
@@ -271,7 +271,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "secret",
@@ -291,7 +291,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "secret",
@@ -312,7 +312,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "cert",
@@ -344,7 +344,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "cert",
@@ -361,18 +361,18 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
 
     // 5. Key import / get / link-key / revoke
     let ssh_seed_file = dir.path().join("deploy.key");
-    let ssh_body = vaelguard_seal::generate_key(
-        vaelguard_core::KeyKind::Ed25519,
-        vaelguard_core::KeyUsage::Ssh,
+    let ssh_body = vaelkeep_seal::generate_key(
+        vaelkeep_core::KeyKind::Ed25519,
+        vaelkeep_core::KeyUsage::Ssh,
         "deploy@test",
         false,
     )
     .expect("generate ssh key");
-    let vaelguard_core::KeyBodyFormat::Unified(ssh_material) = ssh_body.format else {
+    let vaelkeep_core::KeyBodyFormat::Unified(ssh_material) = ssh_body.format else {
         panic!("expected unified ssh key material");
     };
     let ssh_pem =
-        vaelguard_seal::encrypt_openssh_private_key_with_rounds(&ssh_material, None, 4, false)
+        vaelkeep_seal::encrypt_openssh_private_key_with_rounds(&ssh_material, None, 4, false)
             .expect("openssh pem");
     std::fs::write(&ssh_seed_file, ssh_pem.as_bytes()).unwrap();
     let out = run_cli(
@@ -380,7 +380,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "key",
@@ -404,7 +404,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "key",
@@ -424,7 +424,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "cert",
@@ -442,7 +442,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "key",
@@ -459,7 +459,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "key",
@@ -480,7 +480,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--unlock-password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "login",
@@ -496,7 +496,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "LOGIN_NOTES",
         ],
         &[
-            ("VAELGUARD_TEST_PASS", pw),
+            ("VAELKEEP_TEST_PASS", pw),
             ("LOGIN_ITEM_PW", "gh-pw-99"),
             ("LOGIN_NOTES", "work acct"),
         ],
@@ -509,7 +509,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "login",
@@ -528,7 +528,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "login",
@@ -549,7 +549,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "note",
@@ -569,7 +569,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "note",
@@ -582,29 +582,29 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     assert_ok(&out, "note reveal");
     assert_eq!(out.stdout, b"Promote replica first.");
 
-    // 8. resolve vg://... (zero trailing garbage)
+    // 8. resolve vk://... (zero trailing garbage)
     let out = run_cli(
         &[
             "--local-db",
             db_str,
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "resolve",
-            "vg://default/db/prod#password",
+            "vk://default/db/prod#password",
         ],
         &auth_envs,
         None,
     );
-    assert_ok(&out, "resolve vg://");
+    assert_ok(&out, "resolve vk://");
     assert_eq!(out.stdout, b"s3cr3t-pg-pass");
 
     // 9. local add-slot (recovery key), local list-slots, local revoke-slot
     let out = run_cli(
         &[
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -617,7 +617,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "RECOVERY_HEX",
             "--json",
         ],
-        &[("VAELGUARD_TEST_PASS", pw), ("RECOVERY_HEX", recovery_hex)],
+        &[("VAELKEEP_TEST_PASS", pw), ("RECOVERY_HEX", recovery_hex)],
         None,
     );
     assert_ok(&out, "local add-slot");
@@ -639,7 +639,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let out = run_cli(
         &[
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -661,7 +661,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--recovery-key-env",
             "RECOVERY_HEX",
             "resolve",
-            "vg://default/runbook/failover",
+            "vk://default/runbook/failover",
         ],
         &[("RECOVERY_HEX", recovery_hex)],
         None,
@@ -673,7 +673,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let out = run_cli(
         &[
             "--password-env",
-            "VAELGUARD_TEST_PASS",
+            "VAELKEEP_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -704,7 +704,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         "revoked slot must not unlock"
     );
 
-    // 11. local litestream-config (requires plain SQLite --litestream DB; VGDB1 is refused)
+    // 11. local litestream-config (requires plain SQLite --litestream DB; VKDB1 is refused)
     let ls_db_path = dir.path().join("litestream-vault.sqlite");
     let ls_db_str = ls_db_path.to_str().unwrap();
     assert_ok(
@@ -714,7 +714,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 ls_db_str,
                 "--litestream",
                 "--password-env",
-                "VAELGUARD_TEST_PASS",
+                "VAELKEEP_TEST_PASS",
                 "local",
                 "init",
             ],
@@ -743,7 +743,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let probe = build_probe(dir.path());
     let probe = probe.to_str().unwrap();
 
-    // 12. vaelguard run --env ... -- sh -c ... (proves injection + VAELGUARD_*/VG_*/VGC_* & factor env scrubbing!)
+    // 12. vaelkeep run --env ... -- sh -c ... (proves injection + VAELKEEP_*/VK_*/VKC_* & factor env scrubbing!)
     {
         let out = run_cli(
             &[
@@ -755,26 +755,26 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 kf_str,
                 "run",
                 "--env",
-                "INJECTED_SECRET=vg://default/db/prod#password",
+                "INJECTED_SECRET=vk://default/db/prod#password",
                 "--env",
-                "INJECTED_USER=vg://default/github/work#username",
+                "INJECTED_USER=vk://default/github/work#username",
                 "--",
                 probe,
                 "lifecycle",
             ],
             &[
                 ("CUSTOM_UNLOCK_PASS", pw),
-                ("VAELGUARD_TEST_PASS", pw),
-                ("VAELGUARD_API_KEY", "leak-check-api-key"),
-                ("VAELGUARD_LOCAL_DB", db_str),
-                ("VG_SECRET", "leak-vg-upper"),
-                ("vg_lower", "leak-vg-lower"),
-                ("VGC_TOKEN", "vgc_leak_upper"),
-                ("vgc_lower", "vgc_leak_lower"),
+                ("VAELKEEP_TEST_PASS", pw),
+                ("VAELKEEP_API_KEY", "leak-check-api-key"),
+                ("VAELKEEP_LOCAL_DB", db_str),
+                ("VK_SECRET", "leak-vk-upper"),
+                ("vk_lower", "leak-vk-lower"),
+                ("VKC_TOKEN", "vkc_leak_upper"),
+                ("vkc_lower", "vkc_leak_lower"),
             ],
             None,
         );
-        assert_ok(&out, "vaelguard run");
+        assert_ok(&out, "vaelkeep run");
         assert_eq!(
         out.stdout,
         b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
@@ -786,12 +786,12 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 "--local-db",
                 db_str,
                 "--password-env",
-                "VAELGUARD_TEST_PASS",
+                "VAELKEEP_TEST_PASS",
                 "--keyfile",
                 kf_str,
                 "run",
                 "--env",
-                "INJECTED_SECRET=vg://default/db/prod#password",
+                "INJECTED_SECRET=vk://default/db/prod#password",
                 "--",
                 probe,
                 "exit",
@@ -802,17 +802,17 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         assert_eq!(exit_out.status.code(), Some(42));
     }
 
-    // Reject --env destinations that start with VAELGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
+    // Reject --env destinations that start with VAELKEEP_*/VK_*/VKC_* (case-insensitive) or match factor/token env vars.
     for bad_dest in [
-        "VAELGUARD_API_KEY=vg://default/db/prod#password",
-        "vaelguard_secret=vg://default/db/prod#password",
-        "VG_SECRET=vg://default/db/prod#password",
-        "vg_secret=vg://default/db/prod#password",
-        "VGC_TOKEN=vg://default/db/prod#password",
-        "vgc_token=vg://default/db/prod#password",
-        "CUSTOM_UNLOCK_PASS=vg://default/db/prod#password",
-        "CUSTOM_REKEY_PASS=vg://default/db/prod#password",
-        "CUSTOM_AGENT_TOK=vg://default/db/prod#password",
+        "VAELKEEP_API_KEY=vk://default/db/prod#password",
+        "vaelkeep_secret=vk://default/db/prod#password",
+        "VK_SECRET=vk://default/db/prod#password",
+        "vk_secret=vk://default/db/prod#password",
+        "VKC_TOKEN=vk://default/db/prod#password",
+        "vkc_token=vk://default/db/prod#password",
+        "CUSTOM_UNLOCK_PASS=vk://default/db/prod#password",
+        "CUSTOM_REKEY_PASS=vk://default/db/prod#password",
+        "CUSTOM_AGENT_TOK=vk://default/db/prod#password",
     ] {
         let rejected = run_cli(
             &[
@@ -836,7 +836,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             &[
                 ("CUSTOM_UNLOCK_PASS", pw),
                 ("CUSTOM_REKEY_PASS", pw),
-                ("CUSTOM_AGENT_TOK", "vgc_dummy"),
+                ("CUSTOM_AGENT_TOK", "vkc_dummy"),
             ],
             None,
         );
@@ -893,8 +893,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         .to_owned();
 
     let srv_envs = [
-        ("VAELGUARD_SERVER", base_url.as_str()),
-        ("VAELGUARD_API_KEY", api_key.as_str()),
+        ("VAELKEEP_SERVER", base_url.as_str()),
+        ("VAELKEEP_API_KEY", api_key.as_str()),
     ];
 
     // 3. server status (locked) -> server unlock -> server status (unlocked)
@@ -908,13 +908,13 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "server",
             "unlock",
             "--kek-hex-env",
-            "VAELGUARD_KEK_HEX",
+            "VAELKEEP_KEK_HEX",
             "--json",
         ],
         &[
-            ("VAELGUARD_SERVER", base_url.as_str()),
-            ("VAELGUARD_API_KEY", api_key.as_str()),
-            ("VAELGUARD_KEK_HEX", kek_hex),
+            ("VAELKEEP_SERVER", base_url.as_str()),
+            ("VAELKEEP_API_KEY", api_key.as_str()),
+            ("VAELKEEP_KEK_HEX", kek_hex),
         ],
         None,
     );
@@ -951,8 +951,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "SEC_VAL",
         ],
         &[
-            ("VAELGUARD_SERVER", base_url.as_str()),
-            ("VAELGUARD_API_KEY", api_key.as_str()),
+            ("VAELKEEP_SERVER", base_url.as_str()),
+            ("VAELKEEP_API_KEY", api_key.as_str()),
             ("SEC_VAL", "remote-v1"),
         ],
         None,
@@ -970,8 +970,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "SEC_VAL",
         ],
         &[
-            ("VAELGUARD_SERVER", base_url.as_str()),
-            ("VAELGUARD_API_KEY", api_key.as_str()),
+            ("VAELKEEP_SERVER", base_url.as_str()),
+            ("VAELKEEP_API_KEY", api_key.as_str()),
             ("SEC_VAL", "remote-v2"),
         ],
         None,
@@ -1091,7 +1091,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     );
     assert_ok(&out, "sync local init");
 
-    // Mark 2 local `.vgdb` holds exactly one vault ("default"); sync maps it
+    // Mark 2 local `.vkdb` holds exactly one vault ("default"); sync maps it
     // to the remote "team-shared" vault.
     let out = run_cli(
         &[
@@ -1127,7 +1127,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         ],
         &[
             ("LOCAL_PW", local_pw),
-            ("VAELGUARD_API_KEY", api_key.as_str()),
+            ("VAELKEEP_API_KEY", api_key.as_str()),
         ],
         None,
     );
@@ -1138,7 +1138,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     assert_eq!(sync_json["conflicts"].as_array().unwrap().len(), 0);
 
     // Confirm remote has laptop/key and local has cloud/token!
-    let out = run_cli(&["resolve", "vg://team-shared/laptop/key"], &srv_envs, None);
+    let out = run_cli(&["resolve", "vk://team-shared/laptop/key"], &srv_envs, None);
     assert_ok(&out, "resolve pushed secret on remote");
     assert_eq!(out.stdout, b"local-secret-v1");
 
@@ -1149,7 +1149,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "--password-env",
             "LOCAL_PW",
             "resolve",
-            "vg://default/cloud/token",
+            "vk://default/cloud/token",
         ],
         &[("LOCAL_PW", local_pw)],
         None,
@@ -1170,7 +1170,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "1",
             "--json",
         ],
-        &[("VAELGUARD_API_KEY", api_key.as_str())],
+        &[("VAELKEEP_API_KEY", api_key.as_str())],
         None,
     );
     assert_ok(&out, "remote secret version-restore");
@@ -1180,7 +1180,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         "restore must create a new version"
     );
     let out = run_cli(
-        &["resolve", "vg://team-shared/cloud/token"],
+        &["resolve", "vk://team-shared/cloud/token"],
         &srv_envs,
         None,
     );
@@ -1199,15 +1199,15 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
     let cfg_str = xdg_cfg.to_str().unwrap();
     let data_str = xdg_data.to_str().unwrap();
 
-    let db_path = dir.path().join("run-scrub.vgdb");
-    let other_db_path = dir.path().join("other.vgdb");
-    let orphan_db_path = dir.path().join("orphan-init.vgdb");
+    let db_path = dir.path().join("run-scrub.vkdb");
+    let other_db_path = dir.path().join("other.vkdb");
+    let orphan_db_path = dir.path().join("orphan-init.vkdb");
     let db_str = db_path.to_str().unwrap();
     let other_str = other_db_path.to_str().unwrap();
     let orphan_str = orphan_db_path.to_str().unwrap();
     let pw = "cli-l4-5a-passphrase-2026";
 
-    // 0. `vg init` with invalid label must fail without creating an orphan `.vgdb` file.
+    // 0. `vk init` with invalid label must fail without creating an orphan `.vkdb` file.
     let bad_init = run_cli(
         &["--password-env", "PW", "init", orphan_str, "--label", "   "],
         &[
@@ -1221,7 +1221,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
     assert!(!bad_init.status.success());
     assert!(
         !orphan_db_path.exists(),
-        "failed vg init must not leave orphan .vgdb"
+        "failed vk init must not leave orphan .vkdb"
     );
 
     assert_ok(
@@ -1274,7 +1274,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
     let probe = build_probe(dir.path());
     let probe = probe.to_str().unwrap();
 
-    // 1. Direct `vg exec` / `vg run` scrubs loader/interpreter/tool variables from child env.
+    // 1. Direct `vk exec` / `vk run` scrubs loader/interpreter/tool variables from child env.
     {
         let run_out = run_cli(
             &[
@@ -1284,7 +1284,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
                 "PW",
                 "exec",
                 "-B",
-                "APP_TOK=vg://default/app/token",
+                "APP_TOK=vk://default/app/token",
                 "--",
                 probe,
                 "dangerous",
@@ -1303,19 +1303,19 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
             ],
             None,
         );
-        assert_ok(&run_out, "vg exec scrubs dangerous inherited env");
+        assert_ok(&run_out, "vk exec scrubs dangerous inherited env");
         assert_eq!(
             run_out.stdout,
             b"ok-secret|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
         );
     }
 
-    // 2. Direct `vg exec` rejects blocked destination env vars.
+    // 2. Direct `vk exec` rejects blocked destination env vars.
     for bad_dest in [
-        "LD_PRELOAD=vg://default/app/token",
-        "RUSTC_WORKSPACE_WRAPPER=vg://default/app/token",
-        "PYTHONSTARTUP=vg://default/app/token",
-        "PATH=vg://default/app/token",
+        "LD_PRELOAD=vk://default/app/token",
+        "RUSTC_WORKSPACE_WRAPPER=vk://default/app/token",
+        "PYTHONSTARTUP=vk://default/app/token",
+        "PATH=vk://default/app/token",
     ] {
         let rej = run_cli(
             &[
@@ -1344,7 +1344,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
         );
     }
 
-    // 3. `vg merge` rejects symlinked source .vgdb and symlinked --other-keyfile.
+    // 3. `vk merge` rejects symlinked source .vkdb and symlinked --other-keyfile.
     assert_ok(
         &run_cli(
             &[
@@ -1369,8 +1369,8 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
     );
     #[cfg(unix)]
     {
-        let sym_vgdb = dir.path().join("sym-other.vgdb");
-        std::os::unix::fs::symlink(&other_db_path, &sym_vgdb).expect("symlink vgdb");
+        let sym_vkdb = dir.path().join("sym-other.vkdb");
+        std::os::unix::fs::symlink(&other_db_path, &sym_vkdb).expect("symlink vkdb");
         let merge_sym_err = run_cli(
             &[
                 "--local-db",
@@ -1378,7 +1378,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
                 "--password-env",
                 "PW",
                 "merge",
-                sym_vgdb.to_str().unwrap(),
+                sym_vkdb.to_str().unwrap(),
                 "--other-password-env",
                 "PW",
             ],
@@ -1392,7 +1392,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
         );
         assert!(
             !merge_sym_err.status.success(),
-            "vg merge must reject symlinked source .vgdb"
+            "vk merge must reject symlinked source .vkdb"
         );
 
         let real_kf = dir.path().join("real.key");
@@ -1422,7 +1422,7 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
         );
         assert!(
             !merge_kf_err.status.success(),
-            "vg merge must reject symlinked --other-keyfile"
+            "vk merge must reject symlinked --other-keyfile"
         );
     }
 }

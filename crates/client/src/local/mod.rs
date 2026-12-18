@@ -1,11 +1,11 @@
-//! Local singleton vault client (Mark 2 `local_sqlite`, one vault per `.vgdb`).
+//! Local singleton vault client (Mark 2 `local_sqlite`, one vault per `.vkdb`).
 //!
-//! The client opens strictly with [`vaelguard_core::StoreFormat::LocalSqlite`], loads the sole
+//! The client opens strictly with [`vaelkeep_core::StoreFormat::LocalSqlite`], loads the sole
 //! `vault_scope` (`InstanceFlavor::User`) and sole `vault`, unwraps `local_mk`
 //! from a composite unlock slot, and unwraps the inner DEK from its
 //! `PrincipalKind::LocalMk` key slot. All sealed cells follow the server
-//! conventions in `server/src/vault_api/`: `VGPM2` bodies under
-//! [`ContextAad`] domains `vaelguard-mk2-{value,notes,field,attachment,cert,key}`.
+//! conventions in `server/src/vault_api/`: `VKPM2` bodies under
+//! [`ContextAad`] domains `vaelkeep-mk2-{value,notes,field,attachment,cert,key}`.
 
 pub mod agent;
 pub mod certs_keys;
@@ -26,55 +26,55 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use vaelguard_core::{
+use vaelkeep_core::{
     ActorKind, AuditOutcome, CertificateBody, Id, KeyBody, KeyBytes, PrincipalKind, SecretBytes,
     SecretText, SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput, VaultSecret,
-    VaultSecretField, VaultStore, Vgpm2Codec, Vgpm2Payload, WrappedDekBody, builtin_templates,
-    floor_micros, vgpm2_tag,
+    VaultSecretField, VaultStore, Vkpm2Codec, Vkpm2Payload, WrappedDekBody, builtin_templates,
+    floor_micros, vkpm2_tag,
 };
-use vaelguard_seal::{
+use vaelkeep_seal::{
     ContextAad, HeaderExt, KeyKind as SealKeyKind, KeyMaterial, LocalFactorInput, OpenLimits,
-    SealConfig, VgEnvelope, YubiKeyResponse,
+    SealConfig, VkEnvelope, YubiKeyResponse,
 };
-use vaelguard_store::sqlite::{RamSqlitePool, SqliteVaultStore, VaultSqlitePool};
+use vaelkeep_store::sqlite::{RamSqlitePool, SqliteVaultStore, VaultSqlitePool};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
-use crate::vgdb1_io::{DetectedContainer, Vgdb1DiskPersister, sniff_container_format};
+use crate::vkdb1_io::{DetectedContainer, Vkdb1DiskPersister, sniff_container_format};
 
 /// Maximum KDF unlock evaluations attempted during an unpinned (`slot_id = None`) unlock.
 pub(crate) const MAX_UNPINNED_KDF_TRIALS: usize = 8;
 
-/// Container format selected when initializing a new `.vgdb` database.
+/// Container format selected when initializing a new `.vkdb` database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VgdbContainerMode {
-    /// Whole-file `VGDB1` encrypted container with RAM-only SQLite (default, standard KDF).
+pub enum VkdbContainerMode {
+    /// Whole-file `VKDB1` encrypted container with RAM-only SQLite (default, standard KDF).
     #[default]
-    Vgdb1Default,
-    /// Strict `FIPS_MODE` `VGDB1` encrypted container (`FLAG_FIPS_MODE`, PBKDF2 password factors).
-    Vgdb1Fips,
+    Vkdb1Default,
+    /// Strict `FIPS_MODE` `VKDB1` encrypted container (`FLAG_FIPS_MODE`, PBKDF2 password factors).
+    Vkdb1Fips,
     /// Legacy plaintext SQLite database file (required for `--litestream`).
     PlainSqlite,
 }
 
-impl VgdbContainerMode {
-    /// Whether this mode seals the whole file as an encrypted `VGDB1` container.
+impl VkdbContainerMode {
+    /// Whether this mode seals the whole file as an encrypted `VKDB1` container.
     #[must_use]
-    pub const fn is_encrypted_vgdb1(self) -> bool {
-        matches!(self, Self::Vgdb1Default | Self::Vgdb1Fips)
+    pub const fn is_encrypted_vkdb1(self) -> bool {
+        matches!(self, Self::Vkdb1Default | Self::Vkdb1Fips)
     }
 }
 
 /// Options controlling [`LocalVaultClient::init_with_options`] /
-/// [`LocalVaultClient::init_vgdb_with_options`].
+/// [`LocalVaultClient::init_vkdb_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InitVgdbOptions {
-    /// Container encryption mode (`Vgdb1Default`, `Vgdb1Fips`, or `PlainSqlite`).
-    pub container: VgdbContainerMode,
-    /// `VGDB1` chunk cipher suite (defaults to `XChaCha20Poly1305` for standard,
+pub struct InitVkdbOptions {
+    /// Container encryption mode (`Vkdb1Default`, `Vkdb1Fips`, or `PlainSqlite`).
+    pub container: VkdbContainerMode,
+    /// `VKDB1` chunk cipher suite (defaults to `XChaCha20Poly1305` for standard,
     /// `Aes256CtrHmacSha256` for FIPS; ignored for `PlainSqlite`).
-    pub cipher_suite: Option<vaelguard_seal::Vgdb1CipherSuite>,
-    /// `VGDB1` chunk plaintext size (`4096..=1_048_576`, `% 16 == 0`, default `65_536`).
+    pub cipher_suite: Option<vaelkeep_seal::Vkdb1CipherSuite>,
+    /// `VKDB1` chunk plaintext size (`4096..=1_048_576`, `% 16 == 0`, default `65_536`).
     pub chunk_size: u32,
     /// Enable `PRAGMA wal_autocheckpoint = 0` for Litestream (`PlainSqlite` only).
     pub litestream_managed: bool,
@@ -82,14 +82,14 @@ pub struct InitVgdbOptions {
     pub fips_pbkdf2_iterations: u32,
 }
 
-impl Default for InitVgdbOptions {
+impl Default for InitVkdbOptions {
     fn default() -> Self {
         Self {
-            container: VgdbContainerMode::Vgdb1Default,
+            container: VkdbContainerMode::Vkdb1Default,
             cipher_suite: None,
-            chunk_size: vaelguard_seal::DEFAULT_VGDB1_CHUNK_SIZE,
+            chunk_size: vaelkeep_seal::DEFAULT_VKDB1_CHUNK_SIZE,
             litestream_managed: false,
-            fips_pbkdf2_iterations: vaelguard_seal::DEFAULT_FIPS_PBKDF2_ITERATIONS,
+            fips_pbkdf2_iterations: vaelkeep_seal::DEFAULT_FIPS_PBKDF2_ITERATIONS,
         }
     }
 }
@@ -217,7 +217,7 @@ pub(crate) fn to_owned_factors(factors: &[LocalFactorInput<'_>]) -> Vec<OwnedLoc
     factors.iter().map(OwnedLocalFactor::from_input).collect()
 }
 
-pub(crate) fn ensure_existing_regular_vgdb(path: &Path) -> Result<(), ClientError> {
+pub(crate) fn ensure_existing_regular_vkdb(path: &Path) -> Result<(), ClientError> {
     if path == Path::new(":memory:") {
         return Ok(());
     }
@@ -268,8 +268,8 @@ pub struct LocalVaultClient {
     pub(crate) slot_id: Option<Id>,
     pub(crate) local_mk: Option<KeyBytes>,
     pub(crate) fips_mode: bool,
-    pub(crate) container_mode: VgdbContainerMode,
-    pub(crate) persister: Option<Arc<Vgdb1DiskPersister>>,
+    pub(crate) container_mode: VkdbContainerMode,
+    pub(crate) persister: Option<Arc<Vkdb1DiskPersister>>,
     pub(crate) db_path: PathBuf,
     pub(crate) ram_pool: Option<Arc<RamSqlitePool>>,
 }
@@ -349,14 +349,14 @@ impl LocalVaultClient {
 
     /// Container mode this client was opened with.
     #[must_use]
-    pub const fn container_mode(&self) -> VgdbContainerMode {
+    pub const fn container_mode(&self) -> VkdbContainerMode {
         self.container_mode
     }
 
-    /// Whether this vault is backed by a whole-file `VGDB1` container.
+    /// Whether this vault is backed by a whole-file `VKDB1` container.
     #[must_use]
-    pub const fn is_vgdb1_container(&self) -> bool {
-        self.container_mode.is_encrypted_vgdb1()
+    pub const fn is_vkdb1_container(&self) -> bool {
+        self.container_mode.is_encrypted_vkdb1()
     }
 
     /// Filesystem path of the database (`:memory:` for in-memory stores).
@@ -382,7 +382,7 @@ impl LocalVaultClient {
         &self.store
     }
 
-    pub(crate) fn vgdb1_persister(&self) -> Option<&Arc<Vgdb1DiskPersister>> {
+    pub(crate) fn vkdb1_persister(&self) -> Option<&Arc<Vkdb1DiskPersister>> {
         self.persister.as_ref()
     }
 
@@ -401,7 +401,7 @@ impl LocalVaultClient {
         let scopes = store.list_scopes().await?;
         let scope = scopes
             .into_iter()
-            .find(|s| s.flavor == vaelguard_core::InstanceFlavor::User)
+            .find(|s| s.flavor == vaelkeep_core::InstanceFlavor::User)
             .ok_or(ClientError::Store(StoreError::CorruptSchema))?;
         let vaults = store.list_vaults(scope.id).await?;
         let vault = vaults
@@ -421,8 +421,8 @@ impl LocalVaultClient {
         slot_id: Id,
         local_mk: KeyBytes,
         fips_mode: bool,
-        container_mode: VgdbContainerMode,
-        persister: Option<Arc<Vgdb1DiskPersister>>,
+        container_mode: VkdbContainerMode,
+        persister: Option<Arc<Vkdb1DiskPersister>>,
         db_path: PathBuf,
         ram_pool: Option<Arc<RamSqlitePool>>,
     ) -> Self {
@@ -520,7 +520,7 @@ impl LocalVaultClient {
             .into_iter()
             .find(|s| {
                 s.key_id == key_id
-                    && s.layer == vaelguard_core::KeyEpochLayer::Inner
+                    && s.layer == vaelkeep_core::KeyEpochLayer::Inner
                     && s.principal_kind == PrincipalKind::LocalMk
                     && s.revoked_at.is_none()
             })
@@ -536,7 +536,7 @@ impl LocalVaultClient {
             slot.principal_id,
             slot.recipient_key_id,
         )?;
-        let (_hdr, pt) = VgEnvelope::open(
+        let (_hdr, pt) = VkEnvelope::open(
             KeyMaterial::Symmetric(mk),
             SealKeyKind::SymmetricKey,
             &self.open_limits(),
@@ -574,7 +574,7 @@ impl LocalVaultClient {
             dek_epoch: Some(epoch),
             ..HeaderExt::default()
         };
-        Ok(VgEnvelope::seal(
+        Ok(VkEnvelope::seal(
             &config,
             KeyMaterial::Symmetric(dek),
             &ext,
@@ -592,7 +592,7 @@ impl LocalVaultClient {
         seal_id: Id,
         plain: &[u8],
     ) -> Result<Vec<u8>, ClientError> {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(plain)))?;
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Value(SecretBytes::from_slice(plain)))?;
         let aad = ContextAad::secret_value(
             self.scope_id,
             self.vault_id,
@@ -613,7 +613,7 @@ impl LocalVaultClient {
         seal_id: Id,
         text: &str,
     ) -> Result<Vec<u8>, ClientError> {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Notes(SecretText::new(text)))?;
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Notes(SecretText::new(text)))?;
         let aad = ContextAad::secret_notes(
             self.scope_id,
             self.vault_id,
@@ -636,7 +636,7 @@ impl LocalVaultClient {
         seal_id: Id,
         text: &str,
     ) -> Result<Vec<u8>, ClientError> {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Field(SecretText::new(text)))?;
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Field(SecretText::new(text)))?;
         let aad = ContextAad::secret_field(
             self.scope_id,
             self.vault_id,
@@ -681,7 +681,7 @@ impl LocalVaultClient {
         seal_id: Id,
         body: CertificateBody,
     ) -> Result<Vec<u8>, ClientError> {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Certificate(body))?;
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Certificate(body))?;
         let aad = ContextAad::vault_cert(
             self.scope_id,
             self.vault_id,
@@ -702,7 +702,7 @@ impl LocalVaultClient {
         seal_id: Id,
         body: KeyBody,
     ) -> Result<Vec<u8>, ClientError> {
-        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Key(body))?;
+        let encoded = Vkpm2Codec::encode(&Vkpm2Payload::Key(body))?;
         let aad = ContextAad::vault_key(
             self.scope_id,
             self.vault_id,
@@ -722,7 +722,7 @@ impl LocalVaultClient {
         limits: &OpenLimits,
     ) -> Result<SecretBytes, ClientError> {
         let (_epoch, dek) = self.dek_for_key(key_id).await?;
-        let (_hdr, pt) = VgEnvelope::open(
+        let (_hdr, pt) = VkEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             SealKeyKind::SymmetricKey,
             limits,
@@ -751,8 +751,8 @@ impl LocalVaultClient {
         let pt = self
             .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
-        match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::VALUE)? {
-            Vgpm2Payload::Value(bytes) => Ok(bytes),
+        match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::VALUE)? {
+            Vkpm2Payload::Value(bytes) => Ok(bytes),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
         }
     }
@@ -776,8 +776,8 @@ impl LocalVaultClient {
         let pt = self
             .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
-        match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::NOTES)? {
-            Vgpm2Payload::Notes(text) => Ok(text),
+        match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::NOTES)? {
+            Vkpm2Payload::Notes(text) => Ok(text),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
         }
     }
@@ -803,8 +803,8 @@ impl LocalVaultClient {
         let pt = self
             .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
-        match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::FIELD)? {
-            Vgpm2Payload::Field(text) => Ok(text),
+        match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::FIELD)? {
+            Vkpm2Payload::Field(text) => Ok(text),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
         }
     }
@@ -850,8 +850,8 @@ impl LocalVaultClient {
         let pt = self
             .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
-        match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::CERTIFICATE)? {
-            Vgpm2Payload::Certificate(body) => Ok(body),
+        match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::CERTIFICATE)? {
+            Vkpm2Payload::Certificate(body) => Ok(body),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
         }
     }
@@ -875,8 +875,8 @@ impl LocalVaultClient {
         let pt = self
             .open_cell(key_id, aad, cipher, &self.open_limits())
             .await?;
-        match Vgpm2Codec::decode_expected(pt.expose(), vgpm2_tag::KEY)? {
-            Vgpm2Payload::Key(body) => Ok(body),
+        match Vkpm2Codec::decode_expected(pt.expose(), vkpm2_tag::KEY)? {
+            Vkpm2Payload::Key(body) => Ok(body),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
         }
     }
@@ -887,7 +887,7 @@ impl LocalVaultClient {
         &self,
         secret_type: &str,
         revision: i64,
-    ) -> Result<vaelguard_core::SecretTemplateManifest, ClientError> {
+    ) -> Result<vaelkeep_core::SecretTemplateManifest, ClientError> {
         match self.store.get_template(secret_type, revision).await {
             Ok(t) => Ok(t),
             Err(StoreError::NotFound) => builtin_templates()
@@ -909,13 +909,13 @@ impl LocalVaultClient {
     pub(crate) fn secret_key_for(
         secret: &VaultSecret,
         prefixes: &HashMap<Id, String>,
-    ) -> Option<vaelguard_core::SecretKey> {
+    ) -> Option<vaelkeep_core::SecretKey> {
         let prefix = secret.group_id.and_then(|gid| prefixes.get(&gid));
         let full = match prefix {
             Some(p) => format!("{p}/{}", secret.leaf_key.as_str()),
             None => secret.leaf_key.as_str().to_owned(),
         };
-        vaelguard_core::SecretKey::parse(&full).ok()
+        vaelkeep_core::SecretKey::parse(&full).ok()
     }
 
     pub(crate) async fn field_text(
@@ -924,10 +924,10 @@ impl LocalVaultClient {
         field: &VaultSecretField,
     ) -> Result<SecretText, ClientError> {
         match field.storage {
-            vaelguard_core::FieldStorage::Plain => Ok(SecretText::new(
+            vaelkeep_core::FieldStorage::Plain => Ok(SecretText::new(
                 field.plain_value.clone().unwrap_or_default(),
             )),
-            vaelguard_core::FieldStorage::Sealed => {
+            vaelkeep_core::FieldStorage::Sealed => {
                 let cipher = field.sealed_value.as_deref().ok_or(ClientError::NotFound)?;
                 let seal_id = field.seal_id.ok_or(ClientError::NotFound)?;
                 let key_id = field.key_id.ok_or(ClientError::NotFound)?;
@@ -948,12 +948,12 @@ pub fn generate_litestream_config(
     replica_url: &str,
 ) -> Result<String, ClientError> {
     if (db_path.exists() || std::fs::symlink_metadata(db_path).is_ok())
-        && sniff_container_format(db_path)? == DetectedContainer::Vgdb1
+        && sniff_container_format(db_path)? == DetectedContainer::Vkdb1
     {
-        let hdr = crate::vgdb1_io::read_vgdb1_header_unverified(db_path)?;
+        let hdr = crate::vkdb1_io::read_vkdb1_header_unverified(db_path)?;
         if hdr.fips_mode() {
             return Err(ClientError::FipsDisallowed(
-                "litestream replication is disallowed on FIPS VGDB1 containers",
+                "litestream replication is disallowed on FIPS VKDB1 containers",
             ));
         }
     }

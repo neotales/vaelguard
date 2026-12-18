@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
-use vaelguard_core::{ActorKind, Id};
+use vaelkeep_core::{ActorKind, Id};
 use zeroize::Zeroizing;
 
 use crate::config::AuthSettings;
@@ -1187,7 +1187,7 @@ impl VaelspireAuth {
                 .as_ref()
                 .map(|s| s.split_whitespace().map(str::to_owned).collect()),
             is_admin,
-            channel: vaelguard_core::api::AuthChannelKind::ApiKey,
+            channel: vaelkeep_core::api::AuthChannelKind::ApiKey,
             ip: None,
             user_agent: None,
             otel: None,
@@ -1321,7 +1321,7 @@ fn validate_registered(c: &Claims, s: &AuthSettings) -> Result<(), AuthFailure> 
 #[must_use]
 pub fn external_id(issuer: &str, org: &str, kind: &str, subject: &str) -> Id {
     let mut hash = Sha256::new();
-    hash.update(b"vaelguard.vaelspire.identity.v1\0");
+    hash.update(b"vaelkeep.vaelspire.identity.v1\0");
     for part in [issuer, org, kind, subject] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());

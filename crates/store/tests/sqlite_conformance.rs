@@ -1,4 +1,4 @@
-//! Integration and conformance suite for `vaelguard-store` with SQLite (Mark 2).
+//! Integration and conformance suite for `vaelkeep-store` with SQLite (Mark 2).
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -9,10 +9,10 @@ use std::sync::Arc;
 use neotales_dbapi::{Dialect, Pool as _, QueryOptions, Value};
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use rusqlite::Connection as RusqliteConn;
-use vaelguard_core::{
+use vaelkeep_core::{
     EncryptionMode, Id, InstanceFlavor, PrincipalKind, StoreError, StoreFormat, VaultStore,
 };
-use vaelguard_store::sqlite::{
+use vaelkeep_store::sqlite::{
     LocalSqliteBootstrap, OpenError, OpenOptions, SqliteVaultStore, bootstrap_local_singleton,
     open, open_with_options, open_with_pool,
 };
@@ -24,9 +24,9 @@ impl<P: neotales_dbapi::SqlitePool + 'static> shared::ResealKekStore for SqliteV
         scope_id: Id,
         vault_id: Id,
         old_key_id: Id,
-        replacements: &[vaelguard_store::DekEpochReseal],
-        now: vaelguard_core::Timestamp,
-        audit: Option<vaelguard_core::VaultAuditInput>,
+        replacements: &[vaelkeep_store::DekEpochReseal],
+        now: vaelkeep_core::Timestamp,
+        audit: Option<vaelkeep_core::VaultAuditInput>,
     ) -> Result<u64, StoreError> {
         self.apply_dek_epoch_reseal_batch(scope_id, vault_id, old_key_id, replacements, now, audit)
             .await
@@ -36,11 +36,11 @@ impl<P: neotales_dbapi::SqlitePool + 'static> shared::ResealKekStore for SqliteV
         &self,
         scope_id: Id,
         kek_id: &str,
-        plan: &vaelguard_store::ext::kek::KekRewrap,
-        wrapped: &[vaelguard_store::ext::kek::WrappedResponseRewrap],
-        now: vaelguard_core::Timestamp,
-        audit: vaelguard_core::VaultAuditInput,
-    ) -> Result<u64, vaelguard_store::ext::kek::KekRewrapError> {
+        plan: &vaelkeep_store::ext::kek::KekRewrap,
+        wrapped: &[vaelkeep_store::ext::kek::WrappedResponseRewrap],
+        now: vaelkeep_core::Timestamp,
+        audit: vaelkeep_core::VaultAuditInput,
+    ) -> Result<u64, vaelkeep_store::ext::kek::KekRewrapError> {
         self.rewrap_all_server_kek_with_wrapped(scope_id, kek_id, plan, wrapped, now, audit)
             .await
     }
@@ -132,7 +132,7 @@ async fn durable_open_both_formats_on_real_files() {
 async fn pre_mark2_family_marker_fails_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("legacy.sqlite");
-    // Craft a pre-Mark-2 database header (`vaelguard-vault/v1` family), as an
+    // Craft a pre-Mark-2 database header (`vaelkeep-vault/v1` family), as an
     // old binary would have left it (no Mark 2 CHECK constraint present).
     let conn = RusqliteConn::open(&path).expect("rusqlite open");
     conn.execute_batch(
@@ -142,7 +142,7 @@ async fn pre_mark2_family_marker_fails_closed() {
            schema_version INTEGER NOT NULL, \
            min_reader_version INTEGER NOT NULL, \
            store_format TEXT NOT NULL);\
-         INSERT INTO vault_meta VALUES (1, 'vaelguard-vault/v1', 8, 8, 'remote_server');",
+         INSERT INTO vault_meta VALUES (1, 'vaelkeep-vault/v1', 8, 8, 'remote_server');",
     )
     .expect("craft legacy header");
     drop(conn);
@@ -176,7 +176,7 @@ async fn pre_mark2_store_kind_schema_fails_corrupt_schema() {
            store_kind TEXT NOT NULL, \
            created_at INTEGER NOT NULL, \
            updated_at INTEGER NOT NULL);\
-         INSERT INTO vault_meta VALUES (1, 8, 8, 'vaelguard-vault/v1', 0, 0);",
+         INSERT INTO vault_meta VALUES (1, 8, 8, 'vaelkeep-vault/v1', 0, 0);",
     )
     .expect("craft pre-mark2 store_kind header");
     drop(conn);
@@ -226,7 +226,7 @@ async fn local_singleton_bootstrap_and_restrictions() {
     assert_eq!(
         store
             .create_scope(
-                &vaelguard_core::VaultScope {
+                &vaelkeep_core::VaultScope {
                     id: Id::now_v7(),
                     ..shared::make_scope(&ctx, InstanceFlavor::User)
                 },
@@ -371,11 +371,11 @@ async fn corrupt_acl_fails_closed_on_raw_tamper() {
     let member_id = Id::now_v7();
     store
         .upsert_member(
-            &vaelguard_core::VaultMember {
+            &vaelkeep_core::VaultMember {
                 scope_id: ctx.scope_id,
                 principal_id: member_id,
-                role: vaelguard_core::MemberRole::Member,
-                state: vaelguard_core::MemberState::Active,
+                role: vaelkeep_core::MemberRole::Member,
+                state: vaelkeep_core::MemberState::Active,
                 created_at: ctx.now,
                 updated_at: ctx.now,
                 row_version: 1,
@@ -395,19 +395,19 @@ async fn corrupt_acl_fails_closed_on_raw_tamper() {
         vec![],
     )
     .await;
-    let grant_row = vaelguard_core::VaultGrant {
+    let grant_row = vaelkeep_core::VaultGrant {
         scope_id: ctx.scope_id,
         vault_id: ctx.vault_id,
         id: Id::now_v7(),
-        grant_scope: vaelguard_core::GrantScopeKind::Secret,
+        grant_scope: vaelkeep_core::GrantScopeKind::Secret,
         group_id: None,
         secret_id: Some(secret.id),
-        principal_kind: vaelguard_core::GrantPrincipalKind::User,
+        principal_kind: vaelkeep_core::GrantPrincipalKind::User,
         principal_id: member_id,
-        effect: vaelguard_core::GrantEffect::Allow,
-        permissions: vec![vaelguard_core::VaultCapability::ReadMetadata],
+        effect: vaelkeep_core::GrantEffect::Allow,
+        permissions: vec![vaelkeep_core::VaultCapability::ReadMetadata],
         expires_at: None,
-        granted_by_kind: vaelguard_core::ActorKind::User,
+        granted_by_kind: vaelkeep_core::ActorKind::User,
         granted_by_id: Some(ctx.owner_id),
         created_at: ctx.now,
         updated_at: ctx.now,
@@ -427,12 +427,12 @@ async fn corrupt_acl_fails_closed_on_raw_tamper() {
     .expect("tamper permissions");
     drop(conn);
     let err = store
-        .evaluate_permissions(&vaelguard_core::EvalGrantRequest {
+        .evaluate_permissions(&vaelkeep_core::EvalGrantRequest {
             scope_id: ctx.scope_id,
             vault_id: ctx.vault_id,
             group_id: None,
             secret_id: Some(secret.id),
-            principal_kind: vaelguard_core::GrantPrincipalKind::User,
+            principal_kind: vaelkeep_core::GrantPrincipalKind::User,
             principal_id: member_id,
             group_ids: vec![],
             now: ctx.now,
@@ -491,7 +491,7 @@ async fn unix_permissions_symlink_rejection_and_backup() {
     let vault = backup_store
         .get_vault_by_slug(
             ctx.scope_id,
-            &vaelguard_core::VaultSlug::parse("team-prod").expect("slug"),
+            &vaelkeep_core::VaultSlug::parse("team-prod").expect("slug"),
         )
         .await
         .expect("vault in backup");

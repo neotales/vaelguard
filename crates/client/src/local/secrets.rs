@@ -1,7 +1,7 @@
 //! Secret CRUD, reveal, unified fields, tags, attachments, versions,
-//! TOTP/HOTP, passkeys, SSH-secret support, and `vg://` resolution.
+//! TOTP/HOTP, passkeys, SSH-secret support, and `vk://` resolution.
 //!
-//! Sealing follows the server conventions exactly: `VGPM2` bodies
+//! Sealing follows the server conventions exactly: `VKPM2` bodies
 //! (`Value`/`Notes`/`Field`) under `ContextAad::secret_{value,notes,field}`,
 //! raw attachment envelopes under `secret_attachment`, fresh `seal_id` per
 //! cell, and history snapshots written by the store in the same transaction.
@@ -12,19 +12,19 @@ use std::fmt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use sha2::{Digest, Sha256};
-use vaelguard_core::api::{CreateSecretDto, SecretFieldDto, SecretFieldUpdateDto, UpdateSecretDto};
-use vaelguard_core::{
+use vaelkeep_core::api::{CreateSecretDto, SecretFieldDto, SecretFieldUpdateDto, UpdateSecretDto};
+use vaelkeep_core::{
     ActorKind, AttachmentKey, CanonicalSelector, CreateSecretRequest, FieldKey, FieldStorage,
     FieldTypeHint, Id, MAX_AGGREGATE_FIELDS_BYTES, MAX_FIELDS_PER_SECRET, MAX_PAYLOAD_BYTES,
     MAX_TAGS_PER_SECRET, MAX_USERNAME_BYTES, PatchField, ROOT_UUID, SecretAddressWrite,
     SecretBytes, SecretKey, SecretText, StatefulFieldAdvanceRequest, TemplateFieldTarget,
     TemplateState, Timestamp, UpdateSecretRequest, VaultAttachment, VaultAttachmentBlob,
     VaultAttachmentMeta, VaultSecret, VaultSecretField, VaultSecretTag, VaultSecretVersion,
-    VaultSecretVersionMeta, VaultStore, VgAuthority, VgUri, parse_rfc3339_micros, resolve_selector,
+    VaultSecretVersionMeta, VaultStore, VkAuthority, VkUri, parse_rfc3339_micros, resolve_selector,
     slot_for_optional, validate_field_value, validate_icon_id, validate_plaintext_url,
     validate_uuid_v7,
 };
-use vaelguard_seal::{OtpAlgorithm, OtpAuthUri, OtpKind, SshSignatureOutput};
+use vaelkeep_seal::{OtpAlgorithm, OtpAuthUri, OtpKind, SshSignatureOutput};
 use zeroize::Zeroizing;
 
 use super::lifecycle::validate_field_text_fips;
@@ -164,7 +164,7 @@ fn parse_expires(expires_at: Option<&str>) -> Result<Option<Timestamp>, ClientEr
 
 fn validate_url(
     url: Option<&str>,
-) -> Result<(Option<String>, Option<vaelguard_core::UrlOrigin>), ClientError> {
+) -> Result<(Option<String>, Option<vaelkeep_core::UrlOrigin>), ClientError> {
     match url {
         None => Ok((None, None)),
         Some(u) => {
@@ -175,7 +175,7 @@ fn validate_url(
 }
 
 fn validate_field_text(
-    def: Option<&vaelguard_core::TemplateFieldDef>,
+    def: Option<&vaelkeep_core::TemplateFieldDef>,
     hint: FieldTypeHint,
     text: &str,
 ) -> Result<(), ClientError> {
@@ -190,7 +190,7 @@ fn validate_field_text(
 }
 
 fn check_primary_value(
-    template: &vaelguard_core::SecretTemplateManifest,
+    template: &vaelkeep_core::SecretTemplateManifest,
     plain: &[u8],
 ) -> Result<(), ClientError> {
     let Some(def) = template
@@ -232,7 +232,7 @@ fn check_primary_value(
 }
 
 fn check_primary_value_fips(
-    template: &vaelguard_core::SecretTemplateManifest,
+    template: &vaelkeep_core::SecretTemplateManifest,
     plain: &[u8],
 ) -> Result<(), ClientError> {
     let Some(def) = template
@@ -273,7 +273,7 @@ fn check_aggregate(total: usize) -> Result<(), ClientError> {
 }
 
 fn check_required_custom_fields(
-    template: &vaelguard_core::SecretTemplateManifest,
+    template: &vaelkeep_core::SecretTemplateManifest,
     rows: &[VaultSecretField],
 ) -> Result<(), ClientError> {
     for def in &template.fields {
@@ -314,7 +314,7 @@ impl LocalVaultClient {
     async fn build_field_row(
         &self,
         secret_id: Id,
-        template: &vaelguard_core::SecretTemplateManifest,
+        template: &vaelkeep_core::SecretTemplateManifest,
         dto: &SecretFieldDto,
         existing_by_key: Option<&VaultSecretField>,
     ) -> Result<(VaultSecretField, usize), ClientError> {
@@ -425,13 +425,13 @@ impl LocalVaultClient {
     async fn ssh_public_key_row(
         &self,
         secret_id: Id,
-        template: &vaelguard_core::SecretTemplateManifest,
+        template: &vaelkeep_core::SecretTemplateManifest,
         private_pem: &[u8],
         passphrase: Option<&[u8]>,
         supplied_line: Option<&str>,
         existing_public: Option<String>,
     ) -> Result<Option<VaultSecretField>, ClientError> {
-        let line = vaelguard_seal::derive_openssh_public_key_line(
+        let line = vaelkeep_seal::derive_openssh_public_key_line(
             private_pem,
             passphrase,
             None,
@@ -449,7 +449,7 @@ impl LocalVaultClient {
         let supplied = supplied_line.or(existing_public.as_deref());
         if let Some(supplied_line) = supplied {
             let matches =
-                vaelguard_seal::openssh_public_key_matches(supplied_line, &wire).unwrap_or(false);
+                vaelkeep_seal::openssh_public_key_matches(supplied_line, &wire).unwrap_or(false);
             if !matches {
                 return Err(invalid("ssh public_key mismatch"));
             }
@@ -996,7 +996,7 @@ impl LocalVaultClient {
         );
         Ok(self
             .store
-            .update_secret_metadata(vaelguard_core::UpdateSecretMetadataRequest {
+            .update_secret_metadata(vaelkeep_core::UpdateSecretMetadataRequest {
                 scope_id: self.scope_id,
                 vault_id: self.vault_id,
                 secret_id,
@@ -1524,7 +1524,7 @@ impl LocalVaultClient {
 
     // -- Attachments --------------------------------------------------------------
 
-    /// Store an encrypted attachment (raw `VG01` attachment envelope, no `VGPM2`).
+    /// Store an encrypted attachment (raw `VK01` attachment envelope, no `VKPM2`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid name, oversize plaintext, or DB failure.
@@ -1544,7 +1544,7 @@ impl LocalVaultClient {
         }
         let name_key =
             AttachmentKey::parse(name).map_err(|_| invalid("invalid attachment name"))?;
-        if (plaintext.len() as u64) > vaelguard_core::MAX_ATTACHMENT_BYTES {
+        if (plaintext.len() as u64) > vaelkeep_core::MAX_ATTACHMENT_BYTES {
             return Err(invalid("attachment too large"));
         }
         if let Some(f) = &filename
@@ -1883,13 +1883,13 @@ impl LocalVaultClient {
         &self,
         secret_id: Id,
         unix_secs: u64,
-    ) -> Result<vaelguard_seal::TotpCode, ClientError> {
+    ) -> Result<vaelkeep_seal::TotpCode, ClientError> {
         let _ = self.require_mk()?;
         let (_field, text) = self
             .find_typed_field(secret_id, FieldTypeHint::Totp, "totp")
             .await?;
         let parsed = self.parse_totp_text(&text)?;
-        Ok(vaelguard_seal::compute_totp_fips(
+        Ok(vaelkeep_seal::compute_totp_fips(
             parsed.alg,
             &parsed.secret,
             unix_secs,
@@ -1921,7 +1921,7 @@ impl LocalVaultClient {
             return Err(invalid("field is not a hotp uri"));
         }
         let counter = uri.counter.ok_or(ClientError::NotFound)?;
-        let code = vaelguard_seal::compute_hotp_fips(
+        let code = vaelkeep_seal::compute_hotp_fips(
             uri.alg,
             &uri.secret,
             counter,
@@ -1985,7 +1985,7 @@ impl LocalVaultClient {
         rp_id: &str,
     ) -> Result<Vec<VaultSecret>, ClientError> {
         let _ = self.require_mk()?;
-        vaelguard_core::validate_rp_id(rp_id).map_err(|_| invalid("invalid rp_id"))?;
+        vaelkeep_core::validate_rp_id(rp_id).map_err(|_| invalid("invalid rp_id"))?;
         let now = now_micros()?;
         let secrets = self.list_secrets(false).await?;
         let mut out = Vec::new();
@@ -2118,7 +2118,7 @@ impl LocalVaultClient {
             .as_ref()
             .filter(|p| !p.is_empty())
             .map(SecretText::as_bytes);
-        let output = vaelguard_seal::sign_ssh_message(
+        let output = vaelkeep_seal::sign_ssh_message(
             private_key.expose(),
             pp_bytes,
             &public_line,
@@ -2136,9 +2136,9 @@ impl LocalVaultClient {
         Ok(output)
     }
 
-    // -- vg:// resolution ---------------------------------------------------------------
+    // -- vk:// resolution ---------------------------------------------------------------
 
-    /// Resolve a `vg://` URI against the singleton vault.
+    /// Resolve a `vk://` URI against the singleton vault.
     ///
     /// Rejects remote `~<mount>` authorities, requires the vault slug to match
     /// the singleton vault, and resolves `#selector` through the pinned
@@ -2148,11 +2148,11 @@ impl LocalVaultClient {
     /// Returns [`ClientError::Unsupported`] for mounts, [`ClientError::NotFound`]
     /// for missing/mismatched targets, or [`ClientError`] on lock/seal failure.
     #[allow(clippy::too_many_lines)]
-    pub async fn resolve_vg_uri(&self, uri: &VgUri) -> Result<SecretBytes, ClientError> {
+    pub async fn resolve_vk_uri(&self, uri: &VkUri) -> Result<SecretBytes, ClientError> {
         let _ = self.require_mk()?;
         let slug = match uri.authority() {
-            VgAuthority::Vault(slug) => slug.as_str().to_owned(),
-            VgAuthority::Mount(_) => {
+            VkAuthority::Vault(slug) => slug.as_str().to_owned(),
+            VkAuthority::Mount(_) => {
                 return Err(ClientError::Unsupported(
                     "remote mount URIs are not supported by a local vault",
                 ));
@@ -2246,7 +2246,7 @@ impl LocalVaultClient {
 
         let audit = self.make_audit(
             Some(self.vault_id),
-            "vg.resolve",
+            "vk.resolve",
             Some("secret"),
             Some(secret.id),
             now,

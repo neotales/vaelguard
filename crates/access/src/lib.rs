@@ -20,8 +20,8 @@ pub use eval::{
 pub use scope::{
     CoreScopeResolver, ScopeError, ScopeResolver, ScopeSelection, ScopedActor, VerifiedPrincipal,
 };
-pub use vaelguard_core::{
-    AttachmentKey, CanonicalSelector, FieldKey, SecretKey, VaultSecretTag, VgSelector,
+pub use vaelkeep_core::{
+    AttachmentKey, CanonicalSelector, FieldKey, SecretKey, VaultSecretTag, VkSelector,
     resolve_selector,
 };
 
@@ -29,8 +29,8 @@ use std::collections::HashSet;
 use std::hash::Hash;
 
 use serde::{Deserialize, Serialize};
-use vaelguard_core::{
-    AgentPolicyMatcher, FieldKey as CoreFieldKey, Id, VaultSlug, VgUri, parse_tag_pair,
+use vaelkeep_core::{
+    AgentPolicyMatcher, FieldKey as CoreFieldKey, Id, VaultSlug, VkUri, parse_tag_pair,
     validate_uuid_v7,
 };
 
@@ -310,7 +310,7 @@ pub(crate) fn valid_secret_type(raw: &str) -> bool {
 /// or custom `field_key` (`[a-z][a-z0-9_]{0,63}`), or `attachment:<attachment_key>`.
 pub(crate) fn valid_field_selector(raw: &str) -> bool {
     if let Some(attachment) = raw.strip_prefix("attachment:") {
-        return vaelguard_core::AttachmentKey::parse(attachment).is_ok();
+        return vaelkeep_core::AttachmentKey::parse(attachment).is_ok();
     }
     CoreFieldKey::parse(raw).is_ok()
 }
@@ -337,7 +337,7 @@ fn valid_target(target: &str) -> bool {
             return VaultSlug::parse(slug).is_ok();
         }
     }
-    VgUri::parse(target).is_ok()
+    VkUri::parse(target).is_ok()
 }
 
 impl PolicyDocument {

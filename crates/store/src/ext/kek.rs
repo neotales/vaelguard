@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use neotales_dbapi::query::prelude::{Expr, Select, Update, col};
 use neotales_dbapi::{DbType, RowLimit};
-use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, VaultAuditInput};
+use vaelkeep_core::{Id, StoreError, StoreFormat, Timestamp, VaultAuditInput};
 
 use crate::params::{bytes, id, map_db_error, opt_bytes, read_u64, text, ts_p, u64_p};
 use crate::provider::{VaultSessionProvider, acquire_dialect_session};

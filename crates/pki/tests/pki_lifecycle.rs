@@ -2,8 +2,8 @@
 use neotales_x509::ssh_cert::{self, CertificateType};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, PublicKeyData};
 use time::{Duration, OffsetDateTime};
-use vaelguard_core::Id;
-use vaelguard_pki::*;
+use vaelkeep_core::Id;
+use vaelkeep_pki::*;
 
 const ALGORITHMS: [CaAlgorithm; 2] = [CaAlgorithm::Ed25519, CaAlgorithm::EcP256];
 
@@ -766,22 +766,22 @@ fn krl_binary_fields_and_ca_scoped_serial_list() {
 fn seal_standard_fips_context_binding_and_all_secret_debugs() {
     let tenant = Id::now_v7();
     let ca_id = Id::now_v7();
-    let kek = vaelguard_core::KeyBytes::new([42; 32]);
+    let kek = vaelkeep_core::KeyBytes::new([42; 32]);
     let ca = create_root_ca(&spec(CaAlgorithm::EcP256, None), false).unwrap();
     for fips in [false, true] {
         let sealed = seal_ca_key(&ca.private_key_pkcs8, &kek, tenant, ca_id, "x509", fips).unwrap();
-        let header = vaelguard_seal::parse_header(
+        let header = vaelkeep_seal::parse_header(
             &sealed,
-            vaelguard_seal::KeyKind::SymmetricKey,
-            &vaelguard_seal::OpenLimits::standard(),
+            vaelkeep_seal::KeyKind::SymmetricKey,
+            &vaelkeep_seal::OpenLimits::standard(),
         )
         .unwrap();
         assert_eq!(
             header.cipher_id,
             if fips {
-                vaelguard_seal::CipherId::Aes256Gcm
+                vaelkeep_seal::CipherId::Aes256Gcm
             } else {
-                vaelguard_seal::CipherId::XChaCha20Poly1305
+                vaelkeep_seal::CipherId::XChaCha20Poly1305
             }
         );
         let opened = open_ca_key(&sealed, &kek, tenant, ca_id, "x509").unwrap();

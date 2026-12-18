@@ -1,11 +1,11 @@
-//! `VGDA1` bounded binary IPC framing and secret-safe request/response codecs (`12..=262_144` bytes).
+//! `VKDA1` bounded binary IPC framing and secret-safe request/response codecs (`12..=262_144` bytes).
 //!
 //! Frame layout:
-//! `b"VGDA1"` (5B) || `payload_len: u32_le` (`12..=262_144`) || `opcode: u16_le` || `flags: u16_le` || `req_id: u64_le` || `body`
+//! `b"VKDA1"` (5B) || `payload_len: u32_le` (`12..=262_144`) || `opcode: u16_le` || `flags: u16_le` || `req_id: u64_le` || `body`
 //!
 //! Every frame is allocated in a single exact-size [`Zeroizing<Vec<u8>>`] buffer (never resized or
 //! cleared via `.clear()`). All secret-bearing fields (`Password`, `KeyFileBytes`, `Recovery`,
-//! `YubiKeyResponse`, `Fido2HmacSecret`, `OsKeyring`, `vgc_*` tokens, `daemon.token`, OTP codes,
+//! `YubiKeyResponse`, `Fido2HmacSecret`, `OsKeyring`, `vkc_*` tokens, `daemon.token`, OTP codes,
 //! clipboard secrets, revealed secrets) are encoded/decoded in binary directly into [`SecretBytes`],
 //! [`SecretText`], [`KeyBytes`], and [`YubiKeyResponse`] with zero intermediate bare `String`s.
 //! Mark 2 secret writes use `CreateSecretDto`/`UpdateSecretDto` wire wrappers and reveals use
@@ -16,22 +16,22 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use vaelguard_client::RevealedLocalSecret;
-use vaelguard_core::api::{
+use vaelkeep_client::RevealedLocalSecret;
+use vaelkeep_core::api::{
     CreateSecretDto, SecretDetailDto, SecretSummaryDto, UpdateSecretDto, VaultDto,
 };
-use vaelguard_core::{
+use vaelkeep_core::{
     FieldTypeHint, GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
     VaultAgentPolicy, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
     timestamp_to_unix_micros,
 };
-use vaelguard_seal::YubiKeyResponse;
+use vaelkeep_seal::YubiKeyResponse;
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
 
-/// 5-byte `VGDA1` IPC protocol magic header.
-pub const VGDA1_MAGIC: [u8; 5] = *b"VGDA1";
+/// 5-byte `VKDA1` IPC protocol magic header.
+pub const VKDA1_MAGIC: [u8; 5] = *b"VKDA1";
 /// Fixed prefix size before payload (`magic(5) + payload_len(4)`).
 pub const FRAME_PREFIX_LEN: usize = 9;
 /// Minimum valid `payload_len` (`opcode(2) + flags(2) + req_id(8)`).
@@ -43,23 +43,23 @@ pub const MAX_EXEC_COMBINED_OUTPUT_BYTES: usize = MAX_FRAME_PAYLOAD_BYTES - 64;
 /// Flag indicating a 32-byte `daemon.token` authentication prefix precedes the request body on `daemon.sock`.
 pub const FLAG_DAEMON_TOKEN: u16 = 0x0001;
 
-/// Closed `VGDA1` IPC opcode registry.
+/// Closed `VKDA1` IPC opcode registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Opcode {
     /// Health / unlocked DB summary.
     Ping = 0x0001,
-    /// Discover active unlock slots and hardware/keyring hints for a `.vgdb`.
+    /// Discover active unlock slots and hardware/keyring hints for a `.vkdb`.
     DiscoverUnlockSlots = 0x0002,
-    /// Unlock a `.vgdb` in daemon memory.
+    /// Unlock a `.vkdb` in daemon memory.
     UnlockDb = 0x0003,
-    /// Lock a single `.vgdb` and clear its clipboard lease.
+    /// Lock a single `.vkdb` and clear its clipboard lease.
     LockDb = 0x0004,
-    /// Lock all `.vgdb` databases and clear clipboard.
+    /// Lock all `.vkdb` databases and clear clipboard.
     LockAll = 0x0005,
     /// Gracefully shut down the daemon, wiping all keys and sockets.
     Shutdown = 0x0006,
-    /// List vaults in an unlocked `.vgdb`.
+    /// List vaults in an unlocked `.vkdb`.
     ListVaults = 0x0010,
     /// List secret metadata in a vault.
     ListSecrets = 0x0011,
@@ -83,13 +83,13 @@ pub enum Opcode {
     PolicyUpsert = 0x0031,
     /// Revoke a `vault_agent_policy`.
     PolicyRevoke = 0x0032,
-    /// Issue a new `vgc_*` agent token (returns raw token once in `SecretText`).
+    /// Issue a new `vkc_*` agent token (returns raw token once in `SecretText`).
     IssueAgentToken = 0x0033,
-    /// Execute an allowlisted command with injected `vg://` secrets via `vgc_*` token (`agent.sock`).
+    /// Execute an allowlisted command with injected `vk://` secrets via `vkc_*` token (`agent.sock`).
     AgentExec = 0x0040,
-    /// Read item metadata via `vgc_*` token (`can_read_meta`, `agent.sock`).
+    /// Read item metadata via `vkc_*` token (`can_read_meta`, `agent.sock`).
     AgentReadMeta = 0x0041,
-    /// Reveal a secret field via `vgc_*` token (`can_reveal`, `agent.sock`).
+    /// Reveal a secret field via `vkc_*` token (`can_reveal`, `agent.sock`).
     AgentReveal = 0x0042,
     /// Dedicated `ssh-agent` status (`human.sock` only).
     SshAgentStatus = 0x0050,
@@ -97,7 +97,7 @@ pub enum Opcode {
     SshAgentAttachRemote = 0x0051,
     /// Detach a remote server session from the `ssh-agent` (`human.sock` only).
     SshAgentDetachRemote = 0x0052,
-    /// Set/revoke a local `.vgdb` ssh-agent lease (`human.sock` only).
+    /// Set/revoke a local `.vkdb` ssh-agent lease (`human.sock` only).
     SshAgentSetLease = 0x0053,
     /// Success response frame.
     ResponseOk = 0x8000,
@@ -142,7 +142,7 @@ impl Opcode {
         }
     }
 
-    /// Returns `true` if this opcode is permitted on `agent.sock` (restricted to `vgc_*` tokens).
+    /// Returns `true` if this opcode is permitted on `agent.sock` (restricted to `vkc_*` tokens).
     #[must_use]
     pub const fn is_agent_allowed(self) -> bool {
         matches!(
@@ -152,7 +152,7 @@ impl Opcode {
     }
 }
 
-/// Zero-copy view of a validated `VGDA1` frame returned by [`decode_frame`].
+/// Zero-copy view of a validated `VKDA1` frame returned by [`decode_frame`].
 #[derive(PartialEq, Eq)]
 pub struct BorrowedFrame<'a> {
     /// Raw wire opcode.
@@ -176,7 +176,7 @@ impl fmt::Debug for BorrowedFrame<'_> {
     }
 }
 
-/// Owned zeroizing `VGDA1` frame read from an async stream.
+/// Owned zeroizing `VKDA1` frame read from an async stream.
 pub struct OwnedFrame {
     payload: Zeroizing<Vec<u8>>,
 }
@@ -227,7 +227,7 @@ impl fmt::Debug for OwnedFrame {
     }
 }
 
-/// Pure, pre-allocation-gated `VGDA1` frame decoder (fuzzed in `daemon_ipc_frame`).
+/// Pure, pre-allocation-gated `VKDA1` frame decoder (fuzzed in `daemon_ipc_frame`).
 ///
 /// Rejects wrong magic, `payload_len < 12`, `payload_len > 262_144`, truncated frames, and trailing bytes.
 ///
@@ -237,8 +237,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<BorrowedFrame<'_>, DaemonError> {
     if bytes.len() < FRAME_PREFIX_LEN + MIN_FRAME_PAYLOAD_BYTES {
         return Err(DaemonError::Protocol("frame shorter than minimum 21 bytes"));
     }
-    if bytes[..5] != VGDA1_MAGIC {
-        return Err(DaemonError::Protocol("invalid VGDA1 magic"));
+    if bytes[..5] != VKDA1_MAGIC {
+        return Err(DaemonError::Protocol("invalid VKDA1 magic"));
     }
     let payload_len = usize::try_from(u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]))
         .map_err(|_| DaemonError::Protocol("frame length overflow"))?;
@@ -264,7 +264,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<BorrowedFrame<'_>, DaemonError> {
     })
 }
 
-/// Encode a `VGDA1` frame into a single exact-sized [`Zeroizing<Vec<u8>>`] buffer (never resized).
+/// Encode a `VKDA1` frame into a single exact-sized [`Zeroizing<Vec<u8>>`] buffer (never resized).
 ///
 /// # Errors
 /// Returns [`DaemonError::Protocol`] if the total payload exceeds `262_144` bytes.
@@ -287,7 +287,7 @@ pub fn encode_frame(
         .map_err(|_| DaemonError::Protocol("frame payload_len overflow"))?;
 
     let mut frame = Zeroizing::new(vec![0u8; FRAME_PREFIX_LEN + payload_len]);
-    frame[..5].copy_from_slice(&VGDA1_MAGIC);
+    frame[..5].copy_from_slice(&VKDA1_MAGIC);
     frame[5..9].copy_from_slice(&payload_len_u32.to_le_bytes());
     frame[9..11].copy_from_slice(&opcode.to_le_bytes());
     frame[11..13].copy_from_slice(&flags.to_le_bytes());
@@ -301,7 +301,7 @@ pub fn encode_frame(
     Ok(frame)
 }
 
-/// Read one `VGDA1` frame from an async stream using an exact per-frame [`Zeroizing<Vec<u8>>`] allocation.
+/// Read one `VKDA1` frame from an async stream using an exact per-frame [`Zeroizing<Vec<u8>>`] allocation.
 ///
 /// # Errors
 /// Returns [`DaemonError::Protocol`] on invalid magic/bounds or [`DaemonError::Io`] on EOF/stream failure.
@@ -311,8 +311,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OwnedFra
         .read_exact(&mut *prefix)
         .await
         .map_err(|_| DaemonError::Io("failed reading frame prefix"))?;
-    if prefix[..5] != VGDA1_MAGIC {
-        return Err(DaemonError::Protocol("invalid VGDA1 magic"));
+    if prefix[..5] != VKDA1_MAGIC {
+        return Err(DaemonError::Protocol("invalid VKDA1 magic"));
     }
     let payload_len = usize::try_from(u32::from_le_bytes([
         prefix[5], prefix[6], prefix[7], prefix[8],
@@ -380,13 +380,13 @@ impl fmt::Debug for WireFactorInput {
     }
 }
 
-/// Secret environment variable binding for `AgentExec` (`vg x`).
+/// Secret environment variable binding for `AgentExec` (`vk x`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentEnvBinding {
     /// Target environment variable name in child process.
     pub env_var: String,
-    /// Canonical `vg://<vault>/<key>[#<selector>]` URI.
-    pub vg_uri: String,
+    /// Canonical `vk://<vault>/<key>[#<selector>]` URI.
+    pub vk_uri: String,
 }
 
 /// Mark 2 secret write carried by `PutSecret` (create or CAS update).
@@ -442,7 +442,7 @@ pub struct PolicyUpsertInput {
     pub tag_value: Option<String>,
     /// Allowed field names (`"*"` excludes `"private_key"`).
     pub allowed_fields: Vec<String>,
-    /// Allow `vg x` injection without revealing secret.
+    /// Allow `vk x` injection without revealing secret.
     pub can_use: bool,
     /// Allow reading non-secret metadata.
     pub can_read_meta: bool,
@@ -458,21 +458,21 @@ pub struct PolicyUpsertInput {
     pub disabled: bool,
 }
 
-/// Decoded `VGDA1` request union across `daemon.sock` and `agent.sock`.
+/// Decoded `VKDA1` request union across `daemon.sock` and `agent.sock`.
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonRequest {
     /// `0x0001 Ping`.
     Ping,
     /// `0x0002 DiscoverUnlockSlots`.
     DiscoverUnlockSlots {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Litestream journal mode.
         litestream: bool,
     },
     /// `0x0003 UnlockDb`.
     UnlockDb {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Optional explicit slot ID.
         slot_id: Option<Id>,
@@ -480,14 +480,14 @@ pub enum DaemonRequest {
         idle_ttl_secs: Option<u64>,
         /// Litestream journal mode.
         litestream: bool,
-        /// Require strict `FIPS_MODE` on the unlocked `.vgdb`.
+        /// Require strict `FIPS_MODE` on the unlocked `.vkdb`.
         require_fips: bool,
         /// `1..=8` unlock factors (zeroized).
         factors: Vec<WireFactorInput>,
     },
     /// `0x0004 LockDb`.
     LockDb {
-        /// `.vgdb` path to lock.
+        /// `.vkdb` path to lock.
         db_path: PathBuf,
     },
     /// `0x0005 LockAll`.
@@ -496,12 +496,12 @@ pub enum DaemonRequest {
     Shutdown,
     /// `0x0010 ListVaults`.
     ListVaults {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
     },
     /// `0x0011 ListSecrets`.
     ListSecrets {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -514,7 +514,7 @@ pub enum DaemonRequest {
     },
     /// `0x0012 GetSecret`.
     GetSecret {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -523,7 +523,7 @@ pub enum DaemonRequest {
     },
     /// `0x0013 RevealSecret`.
     RevealSecret {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -534,7 +534,7 @@ pub enum DaemonRequest {
     },
     /// `0x0014 PutSecret` (Mark 2 create or CAS update DTO).
     PutSecret {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -543,7 +543,7 @@ pub enum DaemonRequest {
     },
     /// `0x0015 DeleteSecret`.
     DeleteSecret {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -556,7 +556,7 @@ pub enum DaemonRequest {
     },
     /// `0x0016 ComputeOtp`.
     ComputeOtp {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -578,7 +578,7 @@ pub enum DaemonRequest {
     ClipboardClear,
     /// `0x0030 PolicyList`.
     PolicyList {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -587,7 +587,7 @@ pub enum DaemonRequest {
     },
     /// `0x0031 PolicyUpsert`.
     PolicyUpsert {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -596,7 +596,7 @@ pub enum DaemonRequest {
     },
     /// `0x0032 PolicyRevoke`.
     PolicyRevoke {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -607,7 +607,7 @@ pub enum DaemonRequest {
     },
     /// `0x0033 IssueAgentToken`.
     IssueAgentToken {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
@@ -622,13 +622,13 @@ pub enum DaemonRequest {
     },
     /// `0x0040 AgentExec` (`agent.sock` & `daemon.sock`).
     AgentExec {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// `vgc_*` agent bearer token (`SecretText`).
+        /// `vkc_*` agent bearer token (`SecretText`).
         token: SecretText,
-        /// Env var -> `vg://` secret bindings.
+        /// Env var -> `vk://` secret bindings.
         bindings: Vec<AgentEnvBinding>,
         /// Canonical absolute executable path.
         program: String,
@@ -645,25 +645,25 @@ pub enum DaemonRequest {
     },
     /// `0x0041 AgentReadMeta` (`agent.sock` & `daemon.sock`).
     AgentReadMeta {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// `vgc_*` agent bearer token (`SecretText`).
+        /// `vkc_*` agent bearer token (`SecretText`).
         token: SecretText,
-        /// `vg://` URI (without revealing secret payload).
-        vg_uri: String,
+        /// `vk://` URI (without revealing secret payload).
+        vk_uri: String,
     },
     /// `0x0042 AgentReveal` (`agent.sock` & `daemon.sock`, requires `can_reveal = true`).
     AgentReveal {
-        /// `.vgdb` path.
+        /// `.vkdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// `vgc_*` agent bearer token (`SecretText`).
+        /// `vkc_*` agent bearer token (`SecretText`).
         token: SecretText,
-        /// `vg://` URI specifying item and optional `#field`.
-        vg_uri: String,
+        /// `vk://` URI specifying item and optional `#field`.
+        vk_uri: String,
     },
     /// `0x0050 SshAgentStatus` (`human.sock` only).
     SshAgentStatus,
@@ -690,7 +690,7 @@ pub enum DaemonRequest {
     },
     /// `0x0053 SshAgentSetLease` (`human.sock` only).
     SshAgentSetLease {
-        /// Target unlocked `.vgdb` (`None` applies to all unlocked `.vgdb`s).
+        /// Target unlocked `.vkdb` (`None` applies to all unlocked `.vkdb`s).
         db_path: Option<PathBuf>,
         /// Lease TTL in seconds; `0` revokes the lease.
         lease_ttl_secs: u64,
@@ -879,26 +879,26 @@ impl fmt::Debug for DaemonRequest {
             Self::AgentReadMeta {
                 db_path,
                 vault_slug,
-                vg_uri,
+                vk_uri,
                 ..
             } => f
                 .debug_struct("DaemonRequest::AgentReadMeta")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
                 .field("token", &"[redacted]")
-                .field("vg_uri", vg_uri)
+                .field("vk_uri", vk_uri)
                 .finish(),
             Self::AgentReveal {
                 db_path,
                 vault_slug,
-                vg_uri,
+                vk_uri,
                 ..
             } => f
                 .debug_struct("DaemonRequest::AgentReveal")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
                 .field("token", &"[redacted]")
-                .field("vg_uri", vg_uri)
+                .field("vk_uri", vk_uri)
                 .finish(),
             Self::SshAgentStatus => f.write_str("DaemonRequest::SshAgentStatus"),
             Self::SshAgentAttachRemote {
@@ -928,25 +928,25 @@ impl fmt::Debug for DaemonRequest {
     }
 }
 
-/// Non-secret metadata describing an unlocked `.vgdb` held by `vaelguard-daemon`.
+/// Non-secret metadata describing an unlocked `.vkdb` held by `vaelkeep-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockedDbDto {
-    /// Canonical `.vgdb` path.
+    /// Canonical `.vkdb` path.
     pub path: PathBuf,
     /// Whether this database enforces strict `FIPS_MODE`.
     pub fips_mode: bool,
-    /// Whether this database uses the `VGDB1` whole-file encrypted container.
-    pub is_vgdb1: bool,
+    /// Whether this database uses the `VKDB1` whole-file encrypted container.
+    pub is_vkdb1: bool,
 }
 
 /// Non-secret status summary returned by `Ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingStatus {
-    /// Currently unlocked `.vgdb` paths.
+    /// Currently unlocked `.vkdb` paths.
     pub unlocked_dbs: Vec<PathBuf>,
     /// Whether an active clipboard clear lease is armed.
     pub clipboard_armed: bool,
-    /// Per-DB container/FIPS metadata for unlocked `.vgdb` sessions.
+    /// Per-DB container/FIPS metadata for unlocked `.vkdb` sessions.
     #[serde(default)]
     pub dbs: Vec<UnlockedDbDto>,
     /// Whether the daemon itself is running in strict `--fips` (`require_fips`) mode.
@@ -987,7 +987,7 @@ pub struct SshAgentStatus {
     pub socket_path: PathBuf,
     /// Whether the ssh-agent listener is enabled.
     pub enabled: bool,
-    /// Number of identities from leased local `.vgdb` databases.
+    /// Number of identities from leased local `.vkdb` databases.
     pub local_identities: usize,
     /// Attached, non-expired remote sessions.
     pub remote_sessions: Vec<SshAgentRemoteSessionDto>,
@@ -1206,13 +1206,13 @@ pub enum DaemonResponse {
     },
     /// `PolicyList` result.
     Policies(Vec<AgentPolicyDto>),
-    /// `IssueAgentToken` result (raw `vgc_*` token returned ONCE in `SecretText`).
+    /// `IssueAgentToken` result (raw `vkc_*` token returned ONCE in `SecretText`).
     IssuedToken {
         /// Token UUID.
         token_id: Id,
-        /// Public 16-char `vgc_*` lookup prefix.
+        /// Public 16-char `vkc_*` lookup prefix.
         token_prefix: String,
-        /// Raw `vgc_*` secret token (`SecretText`).
+        /// Raw `vkc_*` secret token (`SecretText`).
         raw_token: SecretText,
     },
     /// `AgentExec` child process output.
@@ -1671,7 +1671,7 @@ impl DaemonRequest {
             } => {
                 let meta: Vec<(&str, &str)> = bindings
                     .iter()
-                    .map(|b| (b.env_var.as_str(), b.vg_uri.as_str()))
+                    .map(|b| (b.env_var.as_str(), b.vk_uri.as_str()))
                     .collect();
                 let json = serde_json::to_vec(&(
                     db_path,
@@ -1704,15 +1704,15 @@ impl DaemonRequest {
                 db_path,
                 vault_slug,
                 token,
-                vg_uri,
+                vk_uri,
             }
             | Self::AgentReveal {
                 db_path,
                 vault_slug,
                 token,
-                vg_uri,
+                vk_uri,
             } => {
-                let json = serde_json::to_vec(&(db_path, vault_slug, vg_uri))
+                let json = serde_json::to_vec(&(db_path, vault_slug, vk_uri))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let tok_len = check_u16(token.as_bytes().len())?;
                 let json_len = check_u32(json.len())?;
@@ -2126,7 +2126,7 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             }
             let bindings = raw_bindings
                 .into_iter()
-                .map(|(env_var, vg_uri)| AgentEnvBinding { env_var, vg_uri })
+                .map(|(env_var, vk_uri)| AgentEnvBinding { env_var, vk_uri })
                 .collect();
             Ok(DaemonRequest::AgentExec {
                 db_path,
@@ -2146,14 +2146,14 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             let token = r.read_u16_secret_text(1, 256)?;
             let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
             r.finish()?;
-            let (db_path, vault_slug, vg_uri): (PathBuf, String, String) =
+            let (db_path, vault_slug, vk_uri): (PathBuf, String, String) =
                 serde_json::from_slice(meta_bytes)
                     .map_err(|_| DaemonError::Protocol("invalid AgentReadMeta JSON"))?;
             Ok(DaemonRequest::AgentReadMeta {
                 db_path,
                 vault_slug,
                 token,
-                vg_uri,
+                vk_uri,
             })
         }
         Opcode::AgentReveal => {
@@ -2161,14 +2161,14 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             let token = r.read_u16_secret_text(1, 256)?;
             let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
             r.finish()?;
-            let (db_path, vault_slug, vg_uri): (PathBuf, String, String) =
+            let (db_path, vault_slug, vk_uri): (PathBuf, String, String) =
                 serde_json::from_slice(meta_bytes)
                     .map_err(|_| DaemonError::Protocol("invalid AgentReveal JSON"))?;
             Ok(DaemonRequest::AgentReveal {
                 db_path,
                 vault_slug,
                 token,
-                vg_uri,
+                vk_uri,
             })
         }
         Opcode::SshAgentStatus => {
@@ -2546,7 +2546,7 @@ impl DaemonResponse {
                         _ => return Err(DaemonError::Protocol("invalid encrypted flag")),
                     };
                     let value = r.read_u32_secret_text(MAX_FRAME_PAYLOAD_BYTES)?;
-                    fields.push(vaelguard_client::RevealedLocalField {
+                    fields.push(vaelkeep_client::RevealedLocalField {
                         field_id,
                         field_key,
                         label,
@@ -2859,8 +2859,8 @@ impl<'a> BinReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelguard_client::RevealedLocalField;
-    use vaelguard_core::api::WireSecretBytes;
+    use vaelkeep_client::RevealedLocalField;
+    use vaelkeep_core::api::WireSecretBytes;
 
     #[test]
     fn revealed_secret_roundtrip_and_redacted_debug() {
@@ -2913,7 +2913,7 @@ mod tests {
     #[test]
     fn put_secret_create_roundtrip_and_redacted_debug() {
         let req = DaemonRequest::PutSecret {
-            db_path: PathBuf::from("/tmp/test.vgdb"),
+            db_path: PathBuf::from("/tmp/test.vkdb"),
             vault_slug: "default".to_owned(),
             write: SecretWriteInput::Create(CreateSecretDto {
                 key: Some("app/db".to_owned()),
